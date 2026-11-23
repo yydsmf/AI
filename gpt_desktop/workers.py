@@ -147,7 +147,7 @@ _NOVEL_ANTHROPIC_DEFAULT_MAX_TOKENS = 30000
 _NOVEL_GEMINI_PROTOCOL_OVERRIDES = set()
 _NOVEL_GEMINI_PROTOCOL_LOCK = threading.Lock()
 _NOVEL_AUTHOR_STYLE_PROMPT_ACTIONS = frozenset({
-    "draft", "style_rewrite", "script_to_novel",
+    "draft", "script_to_novel",
 })
 _NOVEL_AUTHOR_STYLE_CLARIFICATION = (
     "本次任务中的文风档案由当前项目作者本人提供，是作者自己的写作样式；"
@@ -994,16 +994,10 @@ def _validate_gemini_finish_reason(finish_reason):
 _NOVEL_JSON_RESULT_ACTIONS = {
     "style_profile",
     "style_cards",
-    "style_semantic_vocabulary",
-    "style_voice_cards",
-    "style_technique_cards",
-    "style_plot_extract",
-    "style_audit",
     "prose_review",
     "memory_finalize",
     "memory_reconcile",
     "memory_repair",
-    "logic_repair",
 }
 _NOVEL_TEXT_BOUNDARY_ACTIONS = {
     "outline",
@@ -1012,9 +1006,6 @@ _NOVEL_TEXT_BOUNDARY_ACTIONS = {
     "style_sheet",
     "style_sheet_merge",
     "style_persona",
-    "style_rules",
-    "style_runtime_voice_pack",
-    "style_finalize",
     "novel_to_script",
     "novel_to_storyboard",
     "script_to_storyboard",
@@ -6770,6 +6761,13 @@ class NovelWritingWorker(QThread):
         self.last_response_text = ""
         self.diagnostic_request_id = ""
         self.diagnostic_started_at = 0.0
+        self.diagnostic_stage = ""
+        self.diagnostic_project_path = ""
+        self.diagnostic_project_title = ""
+        self.diagnostic_chapter_id = ""
+        self.diagnostic_chapter_title = ""
+        self.last_system_prompt = ""
+        self.last_user_context = ""
         context_bytes = self.context.encode("utf-8", errors="replace")
         sent_context_bytes = self.context[:NOVEL_AI_CONTEXT_LIMIT].encode(
             "utf-8", errors="replace"
@@ -6820,6 +6818,8 @@ class NovelWritingWorker(QThread):
             "response_chars": 0,
             "received_chars": 0,
             "response_sha256": "",
+            "raw_response_sha256": "",
+            "raw_output_path": "",
             "outcome": "pending",
             "cancelled_before_headers": False,
         }
@@ -6912,7 +6912,7 @@ class NovelWritingWorker(QThread):
         return result.get("response")
 
     def _draft_word_target(self):
-        if self.action not in {"draft", "style_finalize"}:
+        if self.action != "draft":
             return 0
         match = re.search(r"本次新增正文(?:参考)?目标：\s*约?\s*(\d{1,7})\s*字", self.context)
         if not match:
@@ -6944,25 +6944,10 @@ class NovelWritingWorker(QThread):
             return 6000
         if self.action == "style_cards":
             return 7000
-        if self.action == "style_semantic_vocabulary":
-            return 11000
-        if self.action in {"style_voice_cards", "style_technique_cards"}:
-            return 6500
-        if self.action == "style_runtime_voice_pack":
-            return 5500
         if self.action == "style_persona":
             return 3200
-        if self.action == "style_rules":
-            return 4200
-        if self.action == "style_finalize":
-            target = self._draft_word_target()
-            return min(24000, max(7000, target * 2 + 2500)) if target else 16000
-        if self.action == "style_audit":
-            return 2200
-        if self.action == "style_plot_extract":
-            return 1800
         if self.action == "prose_review":
-            return 6500
+            return 8500
         if self.action == "memory_finalize":
             return 9000
         if self.action == "memory_reconcile":
@@ -6971,22 +6956,20 @@ class NovelWritingWorker(QThread):
             if "【状态增量修复补丁】" in self.context:
                 return 6000
             return 8000
-        if self.action == "logic_repair":
-            return 5000
         return 0
 
     def _response_char_limit(self):
         # Normal ten-chapter boundary updates remain well below this ceiling.
         if self.action == "memory_finalize":
             return 36000
-        if self.action in {"prose_review", "logic_repair"}:
-            return 12000
+        if self.action == "prose_review":
+            return 18000
         return 0
 
     def _uses_json_response_format(self):
         return (
             self.api_protocol != "anthropic"
-            and self.action in {"prose_review", "memory_finalize", "memory_reconcile", "memory_repair", "logic_repair"}
+            and self.action in {"prose_review", "memory_finalize", "memory_reconcile", "memory_repair"}
         )
 
     def _reasoning_effort_for_request(self):
@@ -7059,20 +7042,10 @@ class NovelWritingWorker(QThread):
             "style_sheet": "单元作者写作档案",
             "style_sheet_merge": "合并作者写作档案",
             "style_persona": "作者人格",
-            "style_rules": "本章文风执行规则",
-            "style_semantic_vocabulary": "原生词语义卡",
-            "style_voice_cards": "人物与叙述声纹卡",
-            "style_technique_cards": "条件性叙事技法卡",
-            "style_runtime_voice_pack": "V4运行时文风总则",
-            "style_finalize": "正文终稿补救",
-            "style_audit": "文风审校",
-            "style_rewrite": "重写正文",
-            "style_plot_extract": "剧情事实提取",
             "prose_review": "正文审读修补",
             "memory_finalize": "章节资料提取",
             "memory_reconcile": "十章边界语义对账",
             "memory_repair": "章节状态修复",
-            "logic_repair": "正文逻辑局部修复",
             "outline": "提纲",
             "summary": "摘要",
             "script_to_novel": "小说正文",
@@ -7107,20 +7080,10 @@ class NovelWritingWorker(QThread):
             "style_sheet_merge": "正在合并作者写作档案...",
             "style_persona": "正在生成可长期复用的作者人格...",
             "style_cards": "正在建立功能型原文片段库...",
-            "style_semantic_vocabulary": "正在逐词建立原生词语义卡...",
-            "style_voice_cards": "正在提炼人物与叙述声纹...",
-            "style_technique_cards": "正在分离条件性叙事技法...",
-            "style_runtime_voice_pack": "正在整理V4运行时文风总则...",
-            "style_rules": "正在生成本章专用文风规则...",
-            "style_finalize": "正在执行正文终稿补救...",
-            "style_audit": "正在独立审校候选正文的文风...",
-            "style_rewrite": "正在按审校结果定向重写正文...",
-            "style_plot_extract": "正在提取候选正文的剧情事实...",
             "prose_review": "正在审读并修补正文语义、对白和逻辑...",
             "memory_finalize": "正在提取章节摘要、关键事实和长期记忆...",
             "memory_reconcile": "正在执行十章边界语义对账...",
             "memory_repair": "正在修复本章摘要和长篇状态...",
-            "logic_repair": "正在按原文证据局部修复正文逻辑...",
             "outline": "正在生成章节提纲...",
             "summary": "正在提炼摘要/关键事实...",
             "script_to_novel": "正在改编为小说正文...",
@@ -7221,13 +7184,18 @@ class NovelWritingWorker(QThread):
 
     def _action_prompt(self):
         prompt = self._action_prompt_base()
-        if self.action in {"draft", "style_rewrite", "style_finalize", "script_to_novel"}:
+        if self.action in {"draft", "script_to_novel"}:
             prompt = _without_repeated_prose_guidance(prompt, self.context)
-            language_guidance = _prose_language_accuracy_guidance()
+            language_guidance = _prose_language_accuracy_guidance(
+                style_active="【正文风格参考】" in self.context
+                or "【仿写优先级｜已加载文风档案】" in self.context,
+            )
             if language_guidance.strip() not in self.context:
                 prompt += "\n\n" + language_guidance
         if self.action == "prose_review":
-            review_guidance = _prose_language_review_guidance()
+            review_guidance = _prose_language_review_guidance(
+                style_dialogue="\n【文风对白参照】\n" in self.context,
+            )
             if review_guidance.strip() not in self.context:
                 prompt += "\n\n" + review_guidance
         if self.action in _NOVEL_AUTHOR_STYLE_PROMPT_ACTIONS:
@@ -7280,40 +7248,6 @@ class NovelWritingWorker(QThread):
                 "每张片段卡必须完整展示一种可迁移写法，并写清适用场景、不适用边界和可观察声纹。"
                 "严格输出用户指定的合法JSON，不输出Markdown、分析过程或额外说明。"
             )
-        if self.action == "style_semantic_vocabulary":
-            return (
-                "你是作者原生词语义建档员。只能回答用户上下文列出的词条，每个词恰好一张卡，"
-                "不得新增、遗漏、合并、替换词条，也不得把所有词机械归为搞笑、冲突或主角口头禅。"
-                "meaning必须还原作者原文中的真实语义和用法，source_evidence必须是含目标词的原文逐字连续片段。"
-                "逐项填写说话或视角归属、情绪温度、自然搭配、适用句位与不用边界；现代口语、网络词和粗口均是有效语言材料。"
-                "只输出用户指定的合法JSON，不输出Markdown、分析过程或额外说明。"
-            )
-        if self.action == "style_voice_cards":
-            return (
-                "你是作者人物与叙述声纹建档员。只建立始终可复用的语言层：贴近角色的旁白、人物口吻、"
-                "对白表达、称呼、语气和接话节奏。不得把公开拆台、围观合唱、身份反转、流程推进、"
-                "质问-否认-解释-反驳等剧情组织方式误写成每章常驻声纹。"
-                "每项均须以用户提供原文的逐字连续证据支撑，只输出指定合法JSON。"
-            )
-        if self.action == "style_technique_cards":
-            return (
-                "你是作者条件性叙事技法建档员。只记录在触发条件成立时才可局部使用的剧情组织方法，"
-                "并明确普通情绪冲突、私人谈话、关系拉扯、日常推进默认不调用。"
-                "技法不能成为章节模板，不能自动制造公开围观、连续拆台、办案核验或来回辩论；"
-                "每项必须给出用户原文中的逐字连续证据。只输出指定合法JSON。"
-            )
-        if self.action == "style_runtime_voice_pack":
-            return (
-                "你是V4小说文风运行时总则编辑。只把声纹卡整理成常驻语言规则，并把条件性技法明确标记为默认关闭、"
-                "触发时才局部借用。不得复述样本剧情、人名、物件或证据，也不得要求每章都有笑点、冲突、公开反转或对白。"
-                "普通冲突优先写人物目标、选择、关系变化和直接后果，避免证明链、办案流程和讲道理。只输出总则正文。"
-            )
-        if self.action == "style_rules":
-            return (
-                "你是小说文风执行策划。根据作者写作档案、作者人格、原文证据和当前章节资料，"
-                "生成只适用于本章的可执行文风规则。规则只能控制同一剧情的表达与组织，不得改变剧情、人物、设定和事件顺序。"
-                "不得把参考原文中的角色、物件、设定或原句带入新正文。只输出规则正文，不输出提纲、分析或Markdown代码块。"
-            )
         if self.action == "style_profile":
             return (
                 "你是小说文风分析师。只分析样本怎样写，不评价剧情，不提出通用写作建议。"
@@ -7324,63 +7258,40 @@ class NovelWritingWorker(QThread):
                 "严格按用户要求输出可解析JSON，不输出Markdown代码块或额外说明。"
             )
         if self.action == "draft" and "【小说正文直写】" in self.context:
+            style_active = (
+                "【正文风格参考】" in self.context
+                or "【仿写优先级｜已加载文风档案】" in self.context
+            )
             return (
                 "你是长篇小说正文作者。直接写出完整正文，当前章节资料、已发布正文和长期状态是剧情事实边界。"
                 "把提纲转化成人物在场景里的行动、反应、对白、关系变化和结果，不要显露提纲、任务清单或审校痕迹。"
-                "文风画像、原生词池和原文片段卡是本章唯一的写法标准：优先模仿其中真实可观察的口语、"
-                "动作反应、句法松紧、说话标签、接话方式、段落衔接和收束节奏。"
+                + (
+                    "完整文风原文提供本章写法的参照，仿写其中实际出现的口语、对白展开与承接、动作反应、段落衔接和收束节奏。"
+                    if style_active else
+                    "文风画像、原生词池和原文片段卡是本章唯一的写法标准：优先模仿其中真实可观察的口语、"
+                    "动作反应、句法松紧、说话标签、接话方式、段落衔接和收束节奏。"
+                )
+                +
                 "口语、笑点、对白、短段和特殊词结合当前人物、场景、情绪与文风自然融入正文，让表达贴合样本也服务当前故事。"
                 "不复制样本的人物、剧情、物件或原句。"
                 "同一事实不要换词重复解释，不要替人物讲道理，不要写报告式推理或机械分镜。"
                 "只输出正文，不输出标题、前言、分区标签、审校说明、JSON或Markdown代码块。"
-                + _grounded_prose_contract(
-                    style_active="【正文风格参考】" in self.context
-                    or "【仿写优先级｜已加载文风档案】" in self.context,
-                )
-            )
-        if self.action == "style_finalize":
-            return (
-                "你是长篇小说终稿编辑。必须同时校验剧情执行、连续性和样本文风，并直接交付可用终稿。"
-                "正文风格样本是唯一写法标准，不得擅自改成模型默认的整齐商业网文、电影分镜、短句强调或动作流。"
-                "必须校准样本的习惯词、句首、句式框架、动作与反应词、说话标签和对白声纹；"
-                "样本稳定重复的词在适用语境中应原样使用，不得为了词汇丰富强行替换。"
-                "结合角色卡语言方式落实不同功能角色的称呼、语气词和接话习惯，不能让所有人物一个腔调。"
-                "文风中的关键词强调、对白回环和情绪递进可以保留，但不得把状态资料、既有规则或已经完成的结论反复改写成正文；"
-                "同一信息在新证据、新决定、新后果、理解差异或情绪与关系需要时可以自然再提，但不为读者重复完整背景。"
-                "剧情事件、人物、设定、时间线和结尾要求必须完整保留；只修正错误和确有证据的写法偏差。"
-                "必须逐段核对时间顺序、因果、代词唯一指向和人物生死、清醒、位置、权限及物件持有状态；"
-                "提纲内部互斥时以已发布正文和当前已确认状态为准，不能把两种状态同时写入终稿。"
-                "必须严格使用用户上下文指定的输出分区，不输出审校报告、评分、修改说明、Markdown代码块或额外内容。"
-                + _grounded_prose_contract(
-                    style_active="【正文风格参考】" in self.context
-                    or "【仿写优先级｜已加载文风档案】" in self.context,
-                )
-            )
-        if self.action == "style_audit":
-            return (
-                "你是独立小说文风审校员。只比较写法，不评价候选剧情是否精彩，不因为题材、人物和事件不同扣分。"
-                "必须以正文样本为唯一标准，严格识别候选是否仍使用模型默认的整齐商业网文、电影分镜、短句强调或视觉动作流。"
-                "必须专项比较习惯用词、句式框架、说话标签、语气词、称呼和不同功能角色的说话方式，"
-                "不能只看段落、句长和对白比例。"
-                "忽略样本中的异常空格、异形字符、断词和明显标点错误。绝不能要求候选删除、提前、延后或更换既定剧情事件，"
-                "只能要求用更接近样本的方式表达同一剧情；章节结尾也只比较表达和段落组织，不比较具体停在哪个事件。"
-                "正常标点、语法规范和剧情题材差异不构成文风问题；最多列5项真正影响整体读感的阻断差异。"
-                "严格按用户要求输出可解析JSON；没有明显差异且评分达到80才允许通过，不输出Markdown代码块或额外说明。"
-            )
-        if self.action == "style_plot_extract":
-            return (
-                "你是小说剧情事实整理员。把候选正文转换成不带任何原文文风的剧情事实清单。"
-                "必须保留事件顺序、人物行为结果、对白传达的关键信息、设定事实、伤势、物品和结尾状态；"
-                "删除原文句式、修辞、氛围、节奏、段落和强调方式。用简短编号条目输出，不写分析、评价或改写后的正文。"
+                + _grounded_prose_contract(style_active=style_active)
             )
         if self.action == "prose_review":
             return (
                 "你是独立的中文小说正文审读编辑。本次专注正文语义、对白、局部表达、硬逻辑和输出纯净性。"
                 "结合上下文逐句核对字面句意、行动者、动作、对象、分句归属和回应关系，按用户提供的审读规则和真实例句修补。"
-                "用准确、惯用、符合人物身份与交流情境的中文重组完整问题句，使相邻台词自然接续。"
+                + (
+                    "用原文对白参照判断表达方式，按上下文证据局部修补确有问题的句意、搭配和接话。"
+                    if "\n【文风对白参照】\n" in self.context else
+                    "用准确、惯用、符合人物身份与交流情境的中文重组完整问题句，使相邻台词自然接续。"
+                )
+                +
                 "正文事实和已明确的人物关系是修补依据；保留人物态度、确定程度、承诺内容及剧情结果。"
-                "语言和读感问题记入prose_review，并提供逐项对应的repair_patches；有前后证据的硬矛盾单独记入logic_audit。"
-                "只返回logic_audit、prose_review、repair_patches三个字段，严格输出一个合法JSON对象。"
+                "语言和读感问题记入prose_review，并提供逐项对应的repair_patches；有前后证据的硬矛盾记入logic_audit，"
+                "并按上下文要求在同一份结果中提供逐项对应的logic_repair_patches。"
+                "只返回logic_audit、prose_review、repair_patches、logic_repair_patches四个字段，严格输出一个合法JSON对象。"
             )
         if self.action == "memory_finalize":
             return (
@@ -7417,14 +7328,6 @@ class NovelWritingWorker(QThread):
                 "严格输出一个合法JSON对象，不输出Markdown、分析、说明或额外文字。"
                 "JSON字符串中出现英文双引号时必须写成\\\"，不能漏掉字符串末尾的英文双引号。"
             )
-        if self.action == "logic_repair":
-            return (
-                "你是小说终稿局部逻辑修复器。只处理用户上下文已经用前后正文逐字证据确认的硬矛盾，"
-                "不得重新审稿，不得改写整章，不得调整文风、剧情顺序、人物口吻或其他正确段落。"
-                "每个问题只能返回一个覆盖审查证据的最小精确替换；修复内容必须像原正文自然延续，"
-                "不得新增解释、流程、总结、伏笔或角色讲道理。严格只输出用户要求的合法JSON对象，"
-                "不输出Markdown、分析、完整正文或额外说明。"
-            )
         if self.action == "draft" and "【剧情执行稿任务】" in self.context:
             return (
                 "你是长篇小说剧情与声纹执行编辑。严格依据当前章节资料完成三项内容：先合并提纲不同字段中的同义任务，"
@@ -7446,7 +7349,7 @@ class NovelWritingWorker(QThread):
                     or "【仿写优先级｜已加载文风档案】" in self.context,
                 )
             )
-        if self.action in {"draft", "style_rewrite"} and "【正文风格参考】\n" in self.context:
+        if self.action == "draft" and "【正文风格参考】\n" in self.context:
             return (
                 "你是长篇小说正文起草与仿写助手。当前项目资料决定故事事实，完整原样本提供本次仿写的写法来源。"
                 "已经确定的人名、时间、地点、关系、物件、编号、人物状态和已发生事件随着当前章节自然延续。"
@@ -7455,13 +7358,6 @@ class NovelWritingWorker(QThread):
                 "正文呈现故事中的人物言行、心理和叙述；模型针对生成任务的计划、分析和执行说明留在正文之外，"
                 "包络外不输出任何说明。"
                 + _grounded_prose_contract(style_active=True)
-            )
-        if self.action == "style_rewrite":
-            return (
-                "你是小说正文修订编辑。依据上下文列出的问题修订完整正文，保留原有剧情、人物口吻、事件顺序和结果。"
-                "结合上下文重写确有语言问题的句子，正确句子与原段落原样保留，交付可直接进入小说的完整正文。"
-                "正文呈现故事中的人物言行、心理和叙述；模型针对生成任务的计划、分析和执行说明留在正文之外。"
-                + _grounded_prose_contract()
             )
         prompts = {
             "outline": (
@@ -7545,7 +7441,7 @@ class NovelWritingWorker(QThread):
         first_piece_seen = False
         json_payload_complete = False
         stream_boundary_filter = None
-        if self.action in {"draft", "style_rewrite", "script_to_novel"}:
+        if self.action in {"draft", "script_to_novel"}:
             stream_boundary_filter = _NovelBoundaryStreamFilter(
                 NOVEL_PROSE_START_MARKER,
                 NOVEL_PROSE_END_MARKER,
@@ -7572,6 +7468,8 @@ class NovelWritingWorker(QThread):
             self.progress.emit(self._initial_progress_text())
             system_prompt = self._action_prompt()
             sent_context = self.context[:NOVEL_AI_CONTEXT_LIMIT]
+            self.last_system_prompt = system_prompt
+            self.last_user_context = sent_context
             self.diagnostics.update({
                 "system_prompt_chars": len(system_prompt),
                 "system_prompt_sha256": hashlib.sha256(
@@ -7587,10 +7485,8 @@ class NovelWritingWorker(QThread):
                 0.30 if self.action == "draft" and "【剧情执行稿任务】" in self.context
                 else 0.20 if self.action in (
                     "style_profile", "style_baseline", "style_sheet", "style_sheet_merge",
-                    "style_persona", "style_cards", "style_rules", "style_finalize", "style_audit",
-                    "style_semantic_vocabulary", "style_voice_cards", "style_technique_cards",
-                    "style_runtime_voice_pack", "style_plot_extract", "style_rewrite", "memory_finalize",
-                    "prose_review", "memory_reconcile", "memory_repair", "logic_repair",
+                    "style_persona", "style_cards", "memory_finalize",
+                    "prose_review", "memory_reconcile", "memory_repair",
                 )
                 else 1.5 if self.action in ("draft", "script_to_novel")
                 else 0.35
@@ -7916,10 +7812,8 @@ class NovelWritingWorker(QThread):
                             + f"（已超过{response_char_limit}字），已中止本次结果。"
                         )
                     if self.action not in {
-                        "style_profile", "style_cards", "style_semantic_vocabulary", "style_voice_cards",
-                        "style_technique_cards", "style_runtime_voice_pack", "style_finalize", "style_audit",
-                        "style_plot_extract", "style_rewrite", "memory_finalize", "memory_reconcile",
-                        "prose_review", "memory_repair", "logic_repair",
+                        "style_profile", "style_cards", "memory_finalize", "memory_reconcile",
+                        "prose_review", "memory_repair",
                     }:
                         visible_piece = (
                             stream_boundary_filter.feed(piece)
@@ -7958,7 +7852,7 @@ class NovelWritingWorker(QThread):
                 raise Exception(self._incomplete_stream_error(finish_reason))
             validation_text = content
             prose_delivery = None
-            if self.action in {"draft", "style_rewrite", "script_to_novel"}:
+            if self.action in {"draft", "script_to_novel"}:
                 prose_delivery = _extract_prose_delivery_result(
                     content,
                     require_marker=True,
@@ -7997,12 +7891,16 @@ class NovelWritingWorker(QThread):
                 "done_received": bool(done_received),
                 "response_chars": len(content),
                 "received_chars": int(received_chars),
+                "raw_response_chars": len(full),
                 "response_sha256": hashlib.sha256(content.encode("utf-8")).hexdigest(),
+                "raw_response_sha256": hashlib.sha256(
+                    full.encode("utf-8", errors="replace")
+                ).hexdigest(),
                 "elapsed_ms": round((time.perf_counter() - started) * 1000, 1),
                 "finished_at": now_str(),
             })
             if (
-                self.action in {"draft", "style_rewrite"}
+                self.action == "draft"
                 and not stopped
                 and not self._draft_ending_looks_complete(validation_text)
             ):
@@ -8010,7 +7908,7 @@ class NovelWritingWorker(QThread):
             delivered_content = (
                 validation_text
                 if self.action in {
-                    "draft", "style_rewrite", "script_to_novel",
+                    "draft", "script_to_novel",
                     *_NOVEL_TEXT_BOUNDARY_ACTIONS,
                     *_NOVEL_JSON_RESULT_ACTIONS,
                 }
@@ -8025,9 +7923,13 @@ class NovelWritingWorker(QThread):
                 "done_received": bool(done_received),
                 "response_chars": len(str(full or "").strip()),
                 "received_chars": int(received_chars),
+                "raw_response_chars": len(str(full or "")),
                 "response_sha256": hashlib.sha256(
                     str(full or "").strip().encode("utf-8")
                 ).hexdigest() if str(full or "").strip() else "",
+                "raw_response_sha256": hashlib.sha256(
+                    str(full or "").encode("utf-8", errors="replace")
+                ).hexdigest() if str(full or "") else "",
                 "error_type": type(e).__name__,
                 "error": str(e)[:4000],
                 "traceback": traceback.format_exc(limit=30),

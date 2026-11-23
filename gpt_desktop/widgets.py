@@ -1203,6 +1203,7 @@ class ProviderModelBar(QWidget):
     provider_changed = Signal(str)
     model_changed = Signal(str)
     refresh_clicked = Signal()
+    workflow_clicked = Signal()
     settings_clicked = Signal()
 
     def __init__(self):
@@ -1234,6 +1235,12 @@ class ProviderModelBar(QWidget):
         self.refresh_btn.setToolTip("从接口重新拉取模型列表")
         layout.addWidget(self.refresh_btn)
 
+        self.workflow_btn = QPushButton("流程模型")
+        self.workflow_btn.setObjectName("ghost")
+        self.workflow_btn.setToolTip("分别配置小说各流程使用的厂商和模型")
+        self.workflow_btn.setVisible(False)
+        layout.addWidget(self.workflow_btn)
+
         self.settings_btn = QPushButton("设置")
         self.settings_btn.setObjectName("ghost")
         layout.addWidget(self.settings_btn)
@@ -1251,6 +1258,7 @@ class ProviderModelBar(QWidget):
         self.provider_combo.currentIndexChanged.connect(self._on_provider_changed)
         self.model_combo.currentTextChanged.connect(self._on_model_changed)
         self.refresh_btn.clicked.connect(self.refresh_clicked.emit)
+        self.workflow_btn.clicked.connect(self.workflow_clicked.emit)
         self.settings_btn.clicked.connect(self.settings_clicked.emit)
 
     def _on_provider_changed(self, idx):

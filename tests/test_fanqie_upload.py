@@ -1637,14 +1637,90 @@ class FanqieUploadTests(unittest.TestCase):
         self.assertEqual(browser.page.editor.value, "正文" * 80)
         self.assertEqual(submitted, [("direct_publish", True, False)])
 
-    def test_revision_waits_for_delayed_search_result_before_reporting_missing(self):
-        class FakeField:
-            def __init__(self, placeholder=""):
-                self.value = ""
-                self.placeholder = placeholder
+    def test_revision_waits_for_delayed_chapter_list_before_reporting_missing(self):
+        class FakeChapterLink:
+            def is_visible(self):
+                return True
+
+            def get_attribute(self, name):
+                return "/main/writer/book-1/publish/chapter-1/?enter_from=modifychapter" if name == "href" else ""
+
+        class FakeRow:
+            def __init__(self, link):
+                self.link = link
 
             def is_visible(self):
                 return True
+
+            def inner_text(self, timeout=None):
+                return "第1章 后台标题"
+
+            def locator(self, selector):
+                if "href*='/publish/'" in selector:
+                    return FakeLocator([self.link])
+                return FakeLocator([])
+
+        class FakeLocator:
+            def __init__(self, items):
+                self.items = items
+
+            def count(self):
+                return len(self.items)
+
+            def nth(self, index):
+                return self.items[index]
+
+        class FakePage:
+            def __init__(self):
+                self.waits = 0
+                self.editor_open = False
+                self.link = FakeChapterLink()
+                self.row = FakeRow(self.link)
+
+            def locator(self, selector):
+                if selector == "tr":
+                    return FakeLocator([self.row] if self.waits >= 2 else [])
+                return FakeLocator([])
+
+            def wait_for_timeout(self, _milliseconds):
+                self.waits += 1
+
+        browser = object.__new__(_FanqieBrowserSession)
+        browser.page = FakePage()
+
+        def navigate(url):
+            if "/publish/" in url:
+                browser.page.editor_open = True
+
+        browser._goto = navigate
+        browser._read_first_input_value = lambda _selectors: (
+            "1" if browser.page.editor_open else ""
+        )
+        browser._has_visible = lambda _selectors: browser.page.editor_open
+        browser._click_text = lambda *_args, **_kwargs: self.fail(
+            "章节列表延迟后应直接打开匹配行，不应依赖搜索入口"
+        )
+
+        self.assertTrue(
+            browser._click_existing_chapter(
+                1,
+                ("input.serial-input",),
+                title_selectors=("input[placeholder='请输入标题']",),
+                body_selectors=(".ProseMirror",),
+                work_url="https://example.test/main/writer/book-1/publish/",
+            )
+        )
+        self.assertGreaterEqual(browser.page.waits, 2)
+
+    def test_revision_dismisses_reader_correction_tip_before_delayed_search_result(self):
+        class FakeField:
+            def __init__(self, placeholder="", page=None):
+                self.value = ""
+                self.placeholder = placeholder
+                self.page = page
+
+            def is_visible(self):
+                return self.page.search_opened if self.page else True
 
             def click(self, timeout=None):
                 return None
@@ -1660,6 +1736,31 @@ class FanqieUploadTests(unittest.TestCase):
 
             def get_attribute(self, name):
                 return self.placeholder if name == "placeholder" else ""
+
+        class FakeAckButton:
+            def __init__(self, page):
+                self.page = page
+
+            def is_visible(self):
+                return self.page.notice_visible
+
+            def click(self, timeout=None):
+                self.page.notice_visible = False
+
+        class FakeNotice:
+            def __init__(self, page):
+                self.page = page
+
+            def is_visible(self):
+                return self.page.notice_visible
+
+            def inner_text(self, timeout=None):
+                return "新增读者纠错功能，可以在这里进行设置。我知道了"
+
+            def get_by_role(self, role, name="", exact=False):
+                if role == "button" and name == "我知道了":
+                    return FakeLocator([FakeAckButton(self.page)])
+                return FakeLocator([])
 
         class FakeChapterLink:
             def __init__(self):
@@ -1703,7 +1804,9 @@ class FanqieUploadTests(unittest.TestCase):
             def __init__(self):
                 self.result_ready = False
                 self.waits = 0
-                self.search = FakeField("输入章节名称或章节号")
+                self.notice_visible = True
+                self.search_opened = False
+                self.search = FakeField("输入章节名称或章节号", self)
                 self.link = FakeChapterLink()
                 self.link.page = self
                 self.row = FakeRow(self.link)
@@ -1716,6 +1819,10 @@ class FanqieUploadTests(unittest.TestCase):
             def locator(self, selector):
                 if selector == "tr":
                     return FakeLocator([self.row])
+                if selector == ".byte-popconfirm-wrapper":
+                    return FakeLocator([FakeNotice(self)] if self.notice_visible else [])
+                if selector == ".chapter-search-trigger":
+                    return FakeLocator([FakeSearchTrigger(self)])
                 if "输入章节名称或章节号" in selector:
                     return FakeLocator([self.search])
                 if "serial-input" in selector:
@@ -1737,7 +1844,9 @@ class FanqieUploadTests(unittest.TestCase):
                 return True
 
             def click(self, timeout=None):
-                return None
+                if self.page.notice_visible:
+                    raise RuntimeError("读者纠错提示遮挡搜索控件")
+                self.page.search_opened = True
 
         browser = object.__new__(_FanqieBrowserSession)
         browser.page = FakePage()
@@ -1756,6 +1865,8 @@ class FanqieUploadTests(unittest.TestCase):
         )
         self.assertGreaterEqual(browser.page.waits, 2)
         self.assertTrue(browser.page.link.opened)
+        self.assertFalse(browser.page.notice_visible)
+        self.assertTrue(browser.page.search_opened)
 
     def test_revision_waits_for_enabled_next_button(self):
         class FakeButton:

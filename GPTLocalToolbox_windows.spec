@@ -8,7 +8,10 @@ from PyInstaller.utils.hooks import collect_data_files, collect_submodules
 project_dir = Path(SPECPATH).resolve()
 icon_file = project_dir / "app_icon.ico"
 novel_resources_dir = project_dir / "gpt_desktop" / "resources" / "novel"
-novel_resource_names = ("default_style_profiles.json",)
+novel_resource_names = (
+    "default_style_profiles.json",
+    "dialogue_samples.json",
+)
 
 
 def _collect_submodules(package):

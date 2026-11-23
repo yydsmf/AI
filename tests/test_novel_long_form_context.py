@@ -2,6 +2,7 @@ import json
 import unittest
 from copy import deepcopy
 
+from gpt_desktop.novel_cache_context import split_cache_context
 from gpt_desktop.novel_utils import (
     LONG_FORM_CONTEXT_SAFETY_MARGIN,
     LONG_FORM_CONTEXT_SOFT_LIMIT,
@@ -22,27 +23,22 @@ from gpt_desktop.novel_utils import (
     _apply_chapter_logic_repair_patches,
     _apply_chapter_prose_repair_patches,
     _build_chapter_ai_context,
-    _build_chapter_logic_repair_context,
+    _build_chapter_prose_review_context,
     _build_long_form_memory_finalize_context,
     _build_long_form_memory_reconcile_context,
     _build_long_form_selection_index,
     _build_long_form_state_directory,
     _build_long_form_memory_repair_context,
-    _build_style_finalize_context,
     _format_style_cards,
-    _compact_style_finalize_source_context,
     _build_style_baseline_context,
     _build_style_cards_context,
     _build_style_execution_context,
     _build_legacy_style_execution_context,
     _build_foreshadow_notes_draft,
     _build_project_summary_draft,
-    _build_style_rewrite_context,
-    _build_style_audit_context,
     _build_style_profile_request_context,
     _build_style_profile_units,
     _build_style_reference_profile,
-    _build_style_rules_context,
     _build_style_sheet_context,
     _build_style_sheet_merge_context,
     _build_style_persona_context,
@@ -59,20 +55,16 @@ from gpt_desktop.novel_utils import (
     _new_chapter,
     _promote_character_identity,
     _normalize_project,
-    _parse_style_audit_result,
     _parse_style_cards_result,
     _parse_style_execution_result,
-    _parse_style_finalize_result,
     _parse_long_form_memory_update,
-    _parse_chapter_logic_repair_result,
+    _parse_prose_review_result,
     _parse_memory_repair_result,
     _parse_memory_reconciliation_result,
     _prose_scene_grounding_guidance,
     _prose_language_review_guidance,
     _prose_review_blocking_issues,
     _prose_review_validation_errors,
-    _parse_style_technique_cards_result,
-    _parse_style_voice_cards_result,
     _procedural_plot_guard_guidance,
     _story_conflict_pacing_guidance,
     _project_core_motive_text,
@@ -102,19 +94,11 @@ from gpt_desktop.novel_utils import (
     _normalize_long_form_structural_refs,
     _validate_long_form_memory_update,
     _strip_internal_foreshadow_status_words,
-    _normalize_semantic_style_archive,
     _select_style_reference_excerpts,
     _select_style_execution_cards,
-    _style_draft_mismatch_reasons,
-    _style_fragmentation_drift_flags,
-    _style_finalize_acceptance_errors,
-    _style_finalize_error_is_hard,
-    _style_finalize_preflight_targets,
     _repair_literal_count_claims,
     _sanitize_prose_internal_references,
     _style_cards_selected_by_plan,
-    _style_candidate_rank,
-    _style_candidate_needs_rescue,
     _style_native_vocabulary_text,
     _style_recent_vocabulary_usage_text,
     _style_text_structure,
@@ -122,6 +106,112 @@ from gpt_desktop.novel_utils import (
 
 
 class NovelLongFormContextTests(unittest.TestCase):
+    def test_selected_builtin_style_switches_draft_reference_and_review_samples(self):
+        from unittest.mock import patch
+
+        from gpt_desktop import novel_storage
+        from gpt_desktop.novel_writing_tab import NovelWritingTab
+
+        with patch.object(novel_storage, "NOVEL_STYLE_LIBRARY_FILE", ""):
+            profiles = novel_storage.load_style_profile_library()
+            self.assertEqual(len(profiles), 2)
+            tab = NovelWritingTab.__new__(NovelWritingTab)
+            tab.current_project = _normalize_project({
+                "style_reference": profiles[0]["style_reference"],
+                "style_profile_cache": {profiles[0]["reference_hash"]: {
+                    "profile": "旧文风缓存",
+                    "dialogue_samples": ["错误的旧对白样本"],
+                }},
+                "chapters": [{"title": "对白上下文同步测试", "outline": "人物完成一次完整交谈。"}],
+            })
+            final_text = ("最终正文只进入动态层。" * 5000)[:40000]
+            for index, profile in enumerate(profiles):
+                with self.subTest(profile=profile["name"]):
+                    other = profiles[1 - index]
+                    tab.current_project["style_profile_id"] = profile["id"]
+                    project = tab._ai_project_snapshot()
+                    reference = profile["style_reference"]
+                    samples = profile["cache_entry"]["dialogue_samples"]
+                    self.assertEqual(project["style_reference"], reference)
+                    self.assertEqual(list(project["style_profile_cache"]), [profile["reference_hash"]])
+
+                    expansion = _build_chapter_ai_context(project, 0, "draft")
+                    self.assertEqual(expansion.count(reference), 1)
+                    self.assertNotIn(other["style_reference"], expansion)
+                    self.assertNotIn("【原文对白场景", expansion)
+
+                    review = _build_chapter_prose_review_context(project, 0, final_text)
+                    sections = split_cache_context(review)
+                    self.assertTrue(sections["marked"])
+                    self.assertTrue(all(sample in sections["stable"] for sample in samples))
+                    self.assertTrue(all(sample not in review for sample in other["cache_entry"]["dialogue_samples"]))
+                    self.assertNotIn(reference, review)
+                    self.assertNotIn("错误的旧对白样本", review)
+                    self.assertIn(final_text, sections["dynamic"])
+                    self.assertEqual(sections["stable"], split_cache_context(
+                        _build_chapter_prose_review_context(project, 0, "另一轮正文。")
+                    )["stable"])
+                    self.assertLessEqual(len(review), LONG_FORM_CONTEXT_SOFT_LIMIT)
+
+            tab.current_project["style_profile_id"] = "__none__"
+            project = tab._ai_project_snapshot()
+            self.assertNotIn("【正文风格参考】", _build_chapter_ai_context(project, 0, "draft"))
+            self.assertNotIn("【文风对白参照】", _build_chapter_prose_review_context(project, 0, final_text))
+
+    def test_style_dialogue_samples_are_cached_fixed_material_and_not_added_to_draft(self):
+        reference = "作者完整原文。"
+        dialogue = "“你先把话说完。你刚才停在这里，我没法当作什么都没发生。”"
+        project = {
+            "style_reference": reference,
+            "style_profile_cache": {
+                "a" * 64: {
+                    "version": STYLE_SHEET_CACHE_VERSION,
+                    "status": "complete",
+                    "profile": "缓存文风",
+                    "dialogue_samples": [dialogue],
+                }
+            },
+            "chapters": [{
+                "title": "第一章",
+                "outline": "两人继续谈话。",
+                "memory_selection": {},
+            }],
+        }
+        # Use the actual reference hash, matching the project cache contract.
+        import hashlib
+        project["style_profile_cache"] = {
+            hashlib.sha256(reference.encode("utf-8")).hexdigest():
+                project["style_profile_cache"]["a" * 64]
+        }
+        project = _normalize_project(project)
+
+        review = _build_chapter_prose_review_context(project, 0, "他把门推开。")
+        sections = split_cache_context(review)
+        self.assertTrue(sections["marked"])
+        self.assertIn(dialogue, sections["stable"])
+        self.assertIn('"logic_repair_patches"', sections["dynamic"])
+        self.assertIn("他把门推开。", sections["dynamic"])
+
+        draft = _build_chapter_ai_context(project, 0, "draft")
+        self.assertNotIn(dialogue, draft)
+
+    def test_style_dialogue_cache_normalization_deduplicates_without_scanning_reference(self):
+        import hashlib
+        reference = "完整原文中没有这段对白。"
+        dialogue = "“这件事还没说完。”\n他没有立刻回答。"
+        project = _normalize_project({
+            "style_reference": reference,
+            "style_profile_cache": {
+                hashlib.sha256(reference.encode("utf-8")).hexdigest(): {
+                    "profile": "缓存文风",
+                    "dialogue_samples": [dialogue, ["这件事还没说完。", "他没有立刻回答。"], dialogue],
+                }
+            },
+        })
+        cache_entry = next(iter(project["style_profile_cache"].values()))
+        self.assertEqual(len(cache_entry["dialogue_samples"]), 2)
+        self.assertEqual(cache_entry["dialogue_samples"][0], dialogue)
+
     def test_pressure_context_can_render_only_confirmed_stage_facts(self):
         project = {
             "chapter_plan_foundation": {
@@ -2134,56 +2224,6 @@ class NovelLongFormContextTests(unittest.TestCase):
         self.assertEqual(quote, "旧账册的末页，指着缺口")
         self.assertIn(quote, body)
 
-    def test_style_finalize_compacts_duplicate_context_but_keeps_continuity_and_style(self):
-        redundant = "重复规划资料标记。" * 10000
-        padding = "用于模拟长篇中后期资料增长。" * 2000
-        original = "\n\n".join([
-            "【当前章节】\n本章唯一章节标记：城门前的铜印。\n" + padding,
-            "【当前状态快照】\n状态唯一标记：赵明仍持有密信。\n" + padding,
-            "【剧情连续性参考】\n权限与证据边界唯一标记。\n" + padding,
-            "【后章衔接点】\n下一章开头唯一衔接标记。\n" + padding,
-            "【本章相关人物】\n人物唯一标记：赵明。\n" + padding,
-            "【本章相关设定】\n设定唯一标记：城门禁制。\n" + padding,
-            "【本章相关伏笔】\n伏笔唯一标记：缺失的半页账册。\n" + padding,
-            "【正文风格参考】\n样本写法唯一标记：先写动作，再落到人物判断。\n" + padding,
-            "【重复规划资料】\n" + redundant,
-        ])
-
-        compacted = _compact_style_finalize_source_context(
-            original,
-            style_reference="样本写法唯一标记：先写动作，再落到人物判断。",
-        )
-
-        for marker in (
-            "本章唯一章节标记",
-            "状态唯一标记",
-            "权限与证据边界唯一标记",
-            "下一章开头唯一衔接标记",
-            "人物唯一标记",
-            "设定唯一标记",
-            "伏笔唯一标记",
-            "样本写法唯一标记",
-        ):
-            self.assertIn(marker, compacted)
-        self.assertNotIn("重复规划资料标记", compacted)
-        self.assertLessEqual(len(compacted), 80000)
-        self.assertLess(len(compacted), len(original) * 0.7)
-
-    def test_style_finalize_preflight_reports_concrete_short_paragraph_merges(self):
-        reference = "\n".join(
-            "样本中的连续叙述段落会把现场反馈、人物判断和下一步动作放在同一段里。"
-            "样本中的连续叙述段落会把现场反馈、人物判断和下一步动作放在同一段里。"
-            for _ in range(10)
-        )
-        candidate = "\n".join("这是一个短段。" for _ in range(100))
-
-        result = _style_finalize_preflight_targets(reference, candidate, output_target=600)
-
-        self.assertIn("至少合并", result)
-        self.assertIn("至少将", result)
-        self.assertRegex(result, r"至少合并\d+个普通段")
-        self.assertRegex(result, r"至少将\d+个普通短段并入")
-
     def _large_250_chapter_state_project(self):
         chapters = [_new_chapter(index) for index in range(250)]
         project = self._project_with_current_chapter(chapters[-1])
@@ -3155,13 +3195,6 @@ class NovelLongFormContextTests(unittest.TestCase):
         sheet_context = _build_style_sheet_context(units[0], 1, len(units))
         merge_context = _build_style_sheet_merge_context("旧档案", units[0]["sheet"], 2, len(units))
         persona_context = _build_style_persona_context("合并档案")
-        rules_context = _build_style_rules_context(
-            "【当前章节】\n主角进入神殿质问祭司。",
-            "合并档案",
-            "作者人格",
-            reference,
-        )
-
         self.assertIn("普通中文小说写法", baseline_context)
         self.assertIn("逐字证据", sheet_context)
         self.assertIn("叙述用词与句法声纹", sheet_context)
@@ -3175,8 +3208,6 @@ class NovelLongFormContextTests(unittest.TestCase):
         self.assertIn("第二人称", persona_context)
         self.assertIn("【叙述习惯词与句法声纹】", persona_context)
         self.assertIn("【功能角色说话方式】", persona_context)
-        self.assertIn("本章文风执行规则", rules_context)
-        self.assertLessEqual(len(rules_context), NOVEL_AI_CONTEXT_LIMIT)
         self.assertEqual(STYLE_SHEET_CACHE_VERSION, 3)
 
     def test_style_cards_are_exact_sample_excerpts_and_have_build_context(self):
@@ -3294,35 +3325,6 @@ class NovelLongFormContextTests(unittest.TestCase):
         self.assertNotIn("【SC01｜", formatted)
         self.assertNotIn("【SC02｜", formatted)
 
-    def test_short_chapter_finalize_keeps_conflict_voice_card_with_plot_card(self):
-        first_excerpt = "第一张原文卡用于异常显形，连续展示人物看到反馈、形成判断并继续验证。" * 8
-        second_excerpt = "第二张原文卡用于权威命令，连续展示命令对象、反馈状态和组织变化。" * 8
-        cards = [
-            {
-                "category": "异常逐步显形",
-                "title": "异常显形",
-                "source_excerpt": first_excerpt,
-            },
-            {
-                "category": "权威角色命令",
-                "title": "权威命令",
-                "source_excerpt": second_excerpt,
-            },
-        ]
-
-        context = _build_style_finalize_context(
-            "本章扩写字数：2000字",
-            "",
-            output_target=2000,
-            include_memory=False,
-            execution_text="1. 人物发现异常。\n2. 权威者下令处置。",
-            style_plan="SC01用于异常显形，SC02用于权威命令。",
-            style_cards=cards,
-        )
-
-        self.assertIn(first_excerpt, context)
-        self.assertNotIn(second_excerpt, context)
-
     def test_male_style_only_selects_scene_matched_card(self):
         excerpt = "男频原文片段持续展示人物动作、对白停顿、冲突反应和自然口语节拍。" * 10
         cards = [
@@ -3411,12 +3413,16 @@ class NovelLongFormContextTests(unittest.TestCase):
         profile = "作者文风画像。" * 800
         reference = "正文风格样本。" * 1600
 
-        context = _build_style_rules_context(original, profile, "作者人格。" * 300, reference)
+        context = _build_style_execution_context(
+            original,
+            profile_text=profile,
+            style_reference=reference,
+        )
 
         self.assertGreater(len(context), 59000)
         self.assertLessEqual(len(context), NOVEL_AI_CONTEXT_LIMIT)
-        self.assertIn("【作者写作档案】", context)
-        self.assertIn("【与本章写作功能接近的原文证据】", context)
+        self.assertIn("【仿写使用说明】", context)
+        self.assertIn("【正文风格参考】", context)
 
     def test_large_style_sample_keeps_complete_raw_text_in_draft_context(self):
         current = _new_chapter(0)
@@ -3472,289 +3478,6 @@ class NovelLongFormContextTests(unittest.TestCase):
         self.assertIn("段落功能分布", fingerprint)
         self.assertIn("高频连接/判断词", fingerprint)
 
-    def test_large_style_audit_uses_stratified_reference_without_losing_boundaries(self):
-        reference = "\n\n".join(
-            ["审校样本开头标记。"]
-            + [
-                ("“继续说话。”人物问出了新的问题。" if index % 3 == 0 else "普通叙述继续展开。" * 8)
-                for index in range(500)
-            ]
-            + ["审校样本结尾标记。"]
-        )
-        candidate = "候选正文。" * 500
-
-        context = _build_style_audit_context(reference, candidate, "完整画像", [])
-
-        self.assertLessEqual(len(context), NOVEL_AI_CONTEXT_LIMIT)
-        self.assertIn("从约", context)
-        self.assertIn("完整样本分层选取", context)
-        self.assertIn("审校样本开头标记", context)
-        self.assertIn("审校样本结尾标记", context)
-        self.assertIn(candidate, context)
-        self.assertNotIn(reference, context)
-
-    def test_style_mismatch_detects_fragmented_draft_and_builds_rewrite_context(self):
-        reference = "\n".join(
-            (f"样本第{i}段，" + "这是一段连续展开的叙述，用来交代人物关系、处境和事情的前因后果。" * 3)
-            for i in range(20)
-        )
-        fragmented = "\n".join(f"短句{i}。" for i in range(180))
-
-        reasons = _style_draft_mismatch_reasons(reference, fragmented)
-        rewrite_context = _build_style_rewrite_context(
-            "【当前章节】\n剧情资料。\n\n【风格锁定规则】\n动态规则。\n\n【正文风格参考】\n" + reference,
-            fragmented,
-            reasons,
-        )
-
-        self.assertTrue(any("段落密度偏差过大" in reason for reason in reasons))
-        self.assertTrue(any("中长段不足" in reason for reason in reasons))
-        self.assertIn("【首次正文，仅作为保留剧情的重写底稿】", rewrite_context)
-        self.assertIn("【风格验收未通过：本次必须重写】", rewrite_context)
-        self.assertIn("不得用简单合并换行应付验收", rewrite_context)
-        self.assertIn("剧情资料", rewrite_context)
-        self.assertIn("样本第0段", rewrite_context)
-        self.assertLessEqual(len(rewrite_context), NOVEL_AI_CONTEXT_LIMIT)
-
-    def test_style_profile_and_audit_context_keep_raw_sample_and_candidate(self):
-        reference = "样本长段。" * 200
-        candidate = "候选正文。" * 180
-        profile_context = _build_style_profile_request_context(reference)
-        draft_context = _append_ai_style_profile_to_context(
-            "【当前章节】\n剧情。\n\n【风格锁定规则】\n规则。\n\n【正文风格参考】\n" + reference,
-            '{"narrative_voice":"直接"}',
-        )
-        audit_context = _build_style_audit_context(
-            reference,
-            candidate,
-            '{"narrative_voice":"直接"}',
-            ["段落密度偏差过大"],
-        )
-
-        self.assertIn(reference, profile_context)
-        self.assertIn("只分析写法，不分析或复述剧情", profile_context)
-        self.assertIn("【AI文风画像】", draft_context)
-        self.assertGreater(draft_context.find("【正文风格参考】"), draft_context.find("【AI文风画像】"))
-        self.assertIn(reference, audit_context)
-        self.assertIn(candidate, audit_context)
-        self.assertIn("段落密度偏差过大", audit_context)
-        self.assertIn("如果只是合并换行", audit_context)
-
-    def test_style_finalize_context_and_parser_return_complete_chapter_bundle(self):
-        reference = "\n".join(f"样本第{i}段，人物关系和事情缘由持续展开。" for i in range(80))
-        draft = "\n".join(f"正文第{i}段，主角继续处理眼前冲突。" for i in range(70))
-        context = _build_style_finalize_context(
-            "【当前章节】\n剧情资料。\n本章扩写字数：3000字\n\n【正文风格参考】\n" + reference,
-            draft,
-            '{"narrative_voice":"直接"}',
-            reference,
-            ["对白字数占比不符"],
-            3000,
-        )
-        returned = (
-            "【终稿正文】\n<NOVEL_PROSE_START>\n终稿第一段。\n\n终稿第二段。\n<NOVEL_PROSE_END>\n\n"
-            "【终稿验收】\n"
-            '{"beat_evidence":[],"previous_chapter_repetition_check":true,'
-            '"paragraph_structure_check":true}\n\n'
-            "【实际提纲】\n1. 主角处理冲突。\n\n"
-            "【本章摘要】\n主角完成处理。\n\n"
-            "【本章需继承的关键事实】\n- 主角留在原地。\n\n"
-            "【长篇记忆更新】\n"
-            '{"long_form_memory":{"state_snapshot":{"story_time":"当夜","location":"原地"},'
-            '"active_facts":[{"id":"fact-1","fact":"主角仍在原地"}],'
-            '"state_delta":{"characters":[]},"stage_archive":null}}'
-        )
-        parsed = _parse_style_finalize_result(returned)
-
-        self.assertIn("【终稿编辑任务】", context)
-        self.assertIn("<NOVEL_PROSE_START>", context)
-        self.assertIn("<NOVEL_PROSE_END>", context)
-        self.assertNotIn("对白字数占比不符", context)
-        self.assertNotIn("终稿正文控制在2550-3450字", context)
-        self.assertIn("自然排版与句式跟随样本读感变化", context)
-        self.assertNotIn("非对白35字以内单句短段占比", context)
-        self.assertNotIn("beat_evidence", context)
-        self.assertNotIn('"opening_continuation"', context)
-        self.assertLessEqual(len(context), NOVEL_AI_CONTEXT_LIMIT)
-        self.assertTrue(parsed["parsed"])
-        self.assertEqual(parsed["text"], "终稿第一段。\n\n终稿第二段。")
-        self.assertTrue(parsed["acceptance"]["paragraph_structure_check"])
-        self.assertIn("主角留在原地", parsed["key_facts"])
-        self.assertEqual(parsed["memory_update"]["state_snapshot"]["location"], "原地")
-
-        partial = _parse_style_finalize_result(
-            "【终稿正文】\n<NOVEL_PROSE_START>\n只返回正文。\n<NOVEL_PROSE_END>\n\n"
-            "【终稿验收】\n"
-            '{"previous_chapter_repetition_check":true,"paragraph_structure_check":true}'
-        )
-        self.assertTrue(partial["parsed"])
-        self.assertEqual(partial["text"], "只返回正文。")
-
-    def test_body_only_style_finalize_context_does_not_mix_in_memory_transaction(self):
-        reference = "\n".join(
-            f"样本第{index}段，人物通过连续叙述和对白自然推进事情。"
-            for index in range(80)
-        )
-        draft = "\n".join(
-            f"初稿第{index}段，人物继续处理当前冲突。"
-            for index in range(70)
-        )
-        context = _build_style_finalize_context(
-            "【当前章节】\n剧情资料。\n本章扩写字数：3000字\n\n【正文风格参考】\n" + reference,
-            draft,
-            '{"narrative_voice":"直接"}',
-            reference,
-            ["段落密度偏差过大", "对白比例不足"],
-            3000,
-            memory_selection_index="不应进入纯正文终稿",
-            project=self._project_with_current_chapter(_new_chapter(0)),
-            chapter_index=0,
-            include_memory=False,
-        )
-
-        self.assertLessEqual(len(context), NOVEL_AI_CONTEXT_LIMIT)
-        self.assertIn("【终稿正文】", context)
-        self.assertIn("本次只负责小说正文", context)
-        self.assertNotIn("段落密度偏差过大", context)
-        self.assertNotIn("对白比例不足", context)
-        self.assertIn(draft, context)
-        self.assertNotIn("【AI资料更新与下一章选择索引】", context)
-        self.assertNotIn("【长篇记忆更新】", context)
-        self.assertNotIn("不应进入纯正文终稿", context)
-        self.assertIn("【终稿验收】", context)
-        self.assertNotIn('"long_form_memory"', context)
-
-    def test_style_finalize_severe_rescue_allows_whole_chapter_compression(self):
-        reference = "\n".join(
-            f"样本第{index}段把人物反应和事情结果自然写在一起。"
-            for index in range(80)
-        )
-        candidate = "\n\n".join(
-            f"第{index}个短段。" for index in range(180)
-        )
-        context = _build_style_finalize_context(
-            "【当前章节】\n本章扩写字数：3000字",
-            candidate,
-            "你的习惯词包括：“立刻”。",
-            reference + "她立刻离开。",
-            [
-                "终稿正文长度明显偏离目标：目标约3000字，终稿约5000字",
-                "终稿结构同时向短碎方向漂移：段落密度偏高、短段比例偏高",
-                "终稿原生词密度明显高于样本：立刻8次/软上沿1次",
-            ],
-            3000,
-            project=self._project_with_current_chapter(_new_chapter(0)),
-            chapter_index=0,
-            include_memory=False,
-            execution_text="1. 人物完成本章决定。",
-            rescue_from_candidate=True,
-        )
-
-        self.assertIn("【终稿整章压缩补救】", context)
-        self.assertIn("原来的无效换行", context)
-        self.assertIn("不能只做少量同义改写", context)
-        self.assertIn("重新统计【作者原生用词池】的全部词", context)
-        self.assertIn("不能把删掉的超密词换成另一个原生词", context)
-
-    def test_style_execution_builds_fact_ledger_and_keeps_backup_body_separate(self):
-        reference = "\n".join(
-            f"样本第{index}段，人物关系与事情缘由自然展开。随后人物继续核对新的线索。"
-            for index in range(60)
-        )
-        card_excerpt = (
-            "他没有立刻回答，而是重新看向门边留下的脚印。"
-            "如果来客真正想拿走证据，就不会在最显眼的位置停留这么久。"
-            "这说明对方还有别的目的，不过现在仍然只能把它当成一种判断。"
-            "他随后收起桌上的文件，准备通过下一次动作验证。"
-            "门外再次传来脚步声时，他没有抬头，只把最重要的那页记录压在手边。"
-            "真正的答案还没有出现，但来客下一步会先碰什么，已经足够验证他的判断。"
-        )
-        style_cards = [{
-            "id": "SC01",
-            "category": "推理与解释",
-            "title": "阶段判断后验证",
-            "use_when": "依据现场证据形成暂时判断",
-            "avoid_when": "高速战斗",
-            "voice_features": "如果……就……；这说明；随后验证",
-            "source_excerpt": card_excerpt,
-        }]
-        context = _build_legacy_style_execution_context(
-            "【当前章节】\n本章扩写字数：2000字\n本章需要保全证据并制服来客。\n\n【正文风格参考】\n" + reference,
-            "【作者人格】\n你使用连续叙述。",
-            style_cards=style_cards,
-            style_reference=reference,
-        )
-        style_plan = (
-            "主叙事模式：调查推理\n"
-            "选定片段卡：SC01，用于主角根据脚印核验证据。\n"
-            "段落执行：普通说明段每段2至4句，非对白单句短段不得连续超过2段。\n"
-            "角色声纹矩阵：主角用短问和阶段判断；来客先停顿再否认。"
-        )
-        returned = (
-            "【剧情执行清单】\n"
-            "1. 来客闯入，主角先保护证据。\n"
-            "2. 主角制服来客，结尾收到融资冻结电话。\n\n"
-            f"【本章声纹执行表】\n{style_plan}\n\n"
-            "【备用正文草稿】\n来客撞开房门。主角先护住证据，随后制服来客。"
-        )
-
-        parsed = _parse_style_execution_result(returned)
-
-        self.assertLessEqual(len(context), NOVEL_AI_CONTEXT_LIMIT)
-        self.assertIn("【剧情执行稿任务】", context)
-        self.assertIn("【AI文风画像】", context)
-        self.assertIn("按自然场景转折列出唯一剧情拍点", context)
-        self.assertNotIn("静默连续性边界", context)
-        self.assertIn("不要把观察、验证、问答和结论拆成教程步骤", context)
-        self.assertNotIn("【功能型原文片段库", context)
-        self.assertIn("严格只输出以下三个分区", context)
-        self.assertIn("只写1至2名核心人物的口吻", context)
-        self.assertNotIn("完整样本结构软参考", context)
-        self.assertIn("人物对白、冲突声纹、日常口语与喜剧习惯常驻执行", context)
-        self.assertIn("有文风时只在样本和人物都自然时保留", context)
-        self.assertIn("不是固定句式", context)
-        self.assertIn("不设置段落、短句或对白数量配额", context)
-        self.assertIn("未决任务只用于防止连续性错误，不是本章待办清单", context)
-        self.assertIn("当前章节提纲明确安排执行时", context)
-        self.assertIn("项目中的连续性事实只用于防止写错，不是额外剧情拍点", context)
-        self.assertTrue(parsed["parsed"])
-        self.assertTrue(parsed["style_plan_parsed"])
-        self.assertIn("融资冻结电话", parsed["execution"])
-        self.assertIn("SC01", parsed["style_plan"])
-        self.assertEqual(parsed["draft"], "来客撞开房门。主角先护住证据，随后制服来客。")
-
-        finalize = _build_style_finalize_context(
-            "【当前章节】\n本章需要保全证据并制服来客。\n\n【正文风格参考】\n" + reference,
-            parsed["draft"],
-            "【作者人格】\n你使用连续叙述。",
-            reference,
-            ["段落密度偏差过大"],
-            2000,
-            include_memory=False,
-            execution_text=parsed["execution"],
-            style_plan=parsed["style_plan"],
-            style_cards=style_cards,
-        )
-        self.assertIn("剧情执行清单｜只继承事实与顺序，必须从零写作", finalize)
-        self.assertIn("【文风重复与推进边界】", finalize)
-        self.assertIn("新动作、新信息、新决定、新后果", finalize)
-        self.assertIn("【本章声纹执行表｜必须逐项落实】", finalize)
-        self.assertIn("【本章选定功能片段卡", finalize)
-        self.assertIn(card_excerpt, finalize)
-        self.assertNotIn("来客撞开房门。主角先护住证据", finalize)
-        self.assertNotIn("【备用正文的本地检测结果", finalize)
-        self.assertNotIn("【首轮终稿结构预检", finalize)
-        self.assertIn("logic_continuity_check", finalize)
-        self.assertIn("把相邻拍点组织成自然场景", finalize)
-        self.assertNotIn("【输出前结构防漂移检查】", finalize)
-        self.assertIn("段落排版指标已删除", finalize)
-        self.assertIn("隐私规则或查询范围最多完整出现一处", finalize)
-
-        medium = _build_legacy_style_execution_context("本章扩写字数：5000字")
-        long = _build_legacy_style_execution_context("本章扩写字数：10000字")
-        self.assertIn("自然数量的唯一剧情拍点", medium)
-        self.assertIn("自然数量的唯一剧情拍点", long)
-
     def test_narrative_mode_blocks_procedural_cards_outside_investigation(self):
         def card(card_id, category, title):
             return {
@@ -3788,52 +3511,6 @@ class NovelLongFormContextTests(unittest.TestCase):
 
         self.assertEqual([item["id"] for item in revealed], ["SC05"])
         self.assertEqual([item["id"] for item in investigated], ["SC01"])
-
-    def test_style_context_uses_entertainment_priority_without_forced_long_reasoning(self):
-        reference = "人物先动手阻止，随后只用一句话点出危险。" * 80
-        context = _build_style_execution_context(
-            "【当前章节】\n本章扩写字数：2000字\n医院送来一批补品，主角发现异常。",
-            (
-                "【作者人格】\n【剧情组织人格】\n"
-                "你每章都按观察—假说—检验—反馈—复盘—行动推进。\n"
-                "【对白总体声纹】\n你的对白总体偏短、偏口语。\n"
-                "【格式节奏与使用边界】\n你大量把时间、判断和动作拆成一行一句。\n"
-                "【人物与场景人格】\n你高频让围观者承担群体反应。"
-            ),
-            style_reference=reference,
-        )
-
-        self.assertIn(reference, context)
-        self.assertIn("【仿写使用说明】", context)
-        self.assertIn("完整原样本", context)
-        self.assertNotIn("【AI文风画像】", context)
-        self.assertNotIn("【作者原生用词池", context)
-        self.assertNotIn("【V4 人物与叙述声纹", context)
-        self.assertNotIn("【V4 条件性叙事技法", context)
-        self.assertNotIn("观察—假说—检验—反馈—复盘—行动", context)
-        self.assertNotIn("你大量把", context)
-        self.assertNotIn("你的对白总体偏短、偏口语", context)
-        self.assertNotIn("你高频让", context)
-        self.assertNotIn("专业流程才保留", context)
-        self.assertNotIn("剧情执行清单", context)
-        self.assertNotIn("备用正文草稿", context)
-
-        finalize = _build_style_finalize_context(
-            "【当前章节】\n本章扩写字数：2000字",
-            "主角发现补品异常，当场叫停。",
-            style_reference="人物先动手阻止，随后只用一句话点出危险。" * 80,
-            output_target=2000,
-            include_memory=False,
-            execution_text="1. 主角发现异常并叫停补品。",
-            style_plan="主叙事模式：信息揭示\n本章靠异常和人物反应推进。",
-        )
-        self.assertNotIn("本章已确定主叙事模式为", finalize)
-        self.assertIn("【仿写终稿任务】", finalize)
-        self.assertIn("段落排版指标已删除", finalize)
-        self.assertNotIn("每1000字约", finalize)
-        self.assertNotIn("15字以内短段", finalize)
-        self.assertNotIn("段落节奏骨架", finalize)
-        self.assertNotIn("至少两次用45至90字", finalize)
 
     def test_female_style_runtime_keeps_voice_without_forcing_comedy_or_group_reactions(self):
         reference = "她没有解释，只把称呼压得很轻，停了一下才接话。" * 80
@@ -3980,33 +3657,35 @@ class NovelLongFormContextTests(unittest.TestCase):
         self.assertIn("采买管事急得扑向后门", repaired)
         self.assertNotIn("扑向屏风边缘", repaired)
 
-    def test_logic_repair_context_and_parser_only_exchange_exact_patches(self):
+    def test_prose_review_context_and_parser_include_exact_logic_patches(self):
         chapter = _new_chapter(0)
         chapter["title"] = "管事互咬"
         project = self._project_with_current_chapter(chapter)
-        final_text = "两扇屏风被撤下。\n采买管事扑向屏风边缘。"
-        issues = [{
-            "severity": "major",
-            "category": "object_state",
-            "earlier_quote": "两扇屏风被撤下",
-            "later_quote": "采买管事扑向屏风边缘",
-            "explanation": "已撤走的屏风不能再次被使用。",
-        }]
-
-        context = _build_chapter_logic_repair_context(project, 0, final_text, issues)
-        parsed = _parse_chapter_logic_repair_result(json.dumps({
-            "patches": [{
+        context = _build_chapter_prose_review_context(
+            project, 0, "两扇屏风被撤下。\n采买管事扑向屏风边缘。"
+        )
+        parsed = _parse_prose_review_result(json.dumps({
+            "logic_audit": {"checked": True, "issues": []},
+            "prose_review": {"checked": True, "issues": []},
+            "repair_patches": [],
+            "logic_repair_patches": [{
                 "issue_index": 1,
                 "original_quote": "采买管事扑向屏风边缘",
                 "replacement_text": "采买管事扑向后门",
             }],
         }, ensure_ascii=False))
 
-        self.assertIn("不重新审稿，不扩写、删减或重组其他段落", context)
+        self.assertIn('"logic_repair_patches"', context)
+        self.assertIn("每项硬矛盾必须在logic_repair_patches中有且仅有一个对应补丁", context)
         self.assertIn("不得补充解释、流程、总结、伏笔或新事件", context)
-        self.assertNotIn("正文风格参考", context)
         self.assertTrue(parsed["parsed"])
-        self.assertEqual(parsed["patches"][0]["issue_index"], 1)
+        self.assertEqual(parsed["logic_repair_patches"][0]["issue_index"], 1)
+
+    def test_empty_logic_audit_accepts_empty_logic_patches(self):
+        repaired, errors = _apply_chapter_logic_repair_patches("正文原样保留。", [], [])
+
+        self.assertEqual(repaired, "正文原样保留。")
+        self.assertEqual(errors, [])
 
     def test_long_form_memory_update_is_parsed_and_applied_without_local_inference(self):
         chapter = _new_chapter(0)
@@ -6328,41 +6007,6 @@ class NovelLongFormContextTests(unittest.TestCase):
 
         self.assertTrue(_apply_long_form_memory_update(project, 0, update))
         self.assertEqual(len(project["long_form_memory"]["fact_history"]), 1105)
-
-    def test_style_candidate_rank_prefers_fewer_local_style_mismatches(self):
-        reference = "\n".join("这是连续铺陈的样本段落，人物关系与事情缘由在叙述中自然展开。" for _ in range(80))
-        close = "\n".join("这是连续铺陈的候选段落，人物关系与事情缘由在叙述中自然展开。" for _ in range(80))
-        fragmented = "\n".join(f"短句{i}。" for i in range(300))
-
-        self.assertLess(_style_candidate_rank(reference, close), _style_candidate_rank(reference, fragmented))
-
-    def test_style_rescue_is_reserved_for_unusable_or_extreme_output(self):
-        reference = "样本文字。" * 300
-        self.assertFalse(_style_candidate_needs_rescue(reference, "正常正文。" * 280, 2000))
-        self.assertTrue(_style_candidate_needs_rescue(reference, "过短。" * 20, 2000))
-        self.assertTrue(_style_candidate_needs_rescue(reference, "严重超长。" * 700, 2000))
-
-    def test_style_audit_parser_requires_score_and_no_remaining_issues(self):
-        passed = _parse_style_audit_result(
-            '{"pass":true,"score":80,"summary":"接近","issues":[]}'
-        )
-        below_threshold = _parse_style_audit_result(
-            '{"pass":true,"score":79,"summary":"尚有差异","issues":[]}'
-        )
-        failed = _parse_style_audit_result(
-            "```json\n"
-            '{"pass":true,"score":90,"summary":"仍有差异","issues":['
-            '{"dimension":"段落","evidence":"偏碎","instruction":"增加长段"}]}'
-            "\n```"
-        )
-        malformed = _parse_style_audit_result("不是JSON")
-
-        self.assertTrue(passed["pass"])
-        self.assertFalse(below_threshold["pass"])
-        self.assertFalse(failed["pass"])
-        self.assertEqual(failed["issues"][0]["instruction"], "增加长段")
-        self.assertFalse(malformed["pass"])
-        self.assertEqual(malformed["score"], 0)
 
     def test_chapter_draft_context_treats_legacy_planning_fields_as_reference(self):
         current = _new_chapter(0)
@@ -9028,240 +8672,6 @@ class NovelLongFormContextTests(unittest.TestCase):
 
         self.assertTrue(any("mechanism_claims_match_body" in error for error in errors))
 
-    def test_style_finalize_acceptance_requires_every_beat_and_sample_structure(self):
-        reference = "\n".join(
-            f"样本第{index}段连续说明人物行动和事情结果。"
-            for index in range(40)
-        )
-        body_lines = [
-            f"正文第{index}段继续推进人物行动和事情结果。"
-            for index in range(38)
-        ]
-        body_lines[5] = "赵明进入仓库，并在墙后找到了暗格。"
-        body_lines[28] = "暗格打开以后，里面只剩下半页账册。"
-        body = "\n".join(body_lines)
-        execution = (
-            "1. 赵明进入仓库并找到暗格。\n"
-            "2. 暗格内只有半页账册。\n"
-            "静默继承边界：旧案卷宗仍由赵明保管。"
-        )
-        acceptance = {
-            "beat_evidence": [{
-                "beat": 1,
-                "evidence_quote": "赵明进入仓库，并在墙后找到了暗格",
-            }],
-            "previous_chapter_repetition_check": True,
-            "logic_continuity_check": True,
-            "paragraph_structure_check": True,
-        }
-
-        errors = _style_finalize_acceptance_errors(
-            execution, body, acceptance, reference, len(body)
-        )
-        self.assertEqual(errors, [])
-
-        acceptance["beat_evidence"].append({
-            "beat": 2,
-            "evidence_quote": "暗格打开以后，里面只剩下半页账册",
-        })
-        errors = _style_finalize_acceptance_errors(
-            execution, body, acceptance, reference, len(body)
-        )
-        self.assertEqual(errors, [])
-
-        errors = _style_finalize_acceptance_errors(
-            execution,
-            body,
-            acceptance,
-            reference,
-            len(body),
-            style_plan="角色声纹矩阵：赵明只使用短问。",
-        )
-        self.assertEqual(errors, [])
-        acceptance["role_voice_attribution_check"] = True
-        self.assertEqual(
-            _style_finalize_acceptance_errors(
-                execution,
-                body,
-                acceptance,
-                reference,
-                len(body),
-                style_plan="角色声纹矩阵：赵明只使用短问。",
-            ),
-            [],
-        )
-
-        acceptance.pop("logic_continuity_check")
-        errors = _style_finalize_acceptance_errors(
-            execution, body, acceptance, reference, len(body)
-        )
-        self.assertEqual(errors, [])
-        acceptance["logic_continuity_check"] = True
-
-        acceptance.pop("paragraph_structure_check")
-        errors = _style_finalize_acceptance_errors(
-            execution, body, acceptance, reference, len(body)
-        )
-        self.assertEqual(errors, [])
-
-        fragmented = "\n".join(f"短段推进{index}。" for index in range(100))
-        errors = _style_finalize_acceptance_errors(
-            execution, fragmented, acceptance, reference, len(fragmented)
-        )
-        self.assertTrue(any("段落密度" in error or "短段" in error for error in errors))
-
-    def test_style_finalize_acceptance_blocks_published_boundary_replay(self):
-        previous = _new_chapter(0)
-        previous["text"] = "医生刚把手收回。\n\n“他还没死。”\n\n滴——"
-        current = _new_chapter(1)
-        project = self._project_with_current_chapter(current)
-        project["chapters"] = [previous, current]
-        execution = "1. 章首新增变量：护士循声查看监护屏，并发现新的血氧变化。"
-        repeated_body = "滴——监护仪再次响起。\n\n护士猛地抬头，顺着声音看向监护屏。"
-        acceptance = {
-            "beat_evidence": [{
-                "beat": 1,
-                "evidence_quote": "护士猛地抬头，顺着声音看向监护屏",
-            }],
-            "opening_continuation": {
-                "first_new_sentence": "滴——监护仪再次响起",
-                "new_action_or_result": "监护仪发出新的报警",
-            },
-            "timeline_commitment_check": {
-                "prior_deadline_or_promise": "无",
-                "current_schedule": "无",
-                "compatible": True,
-            },
-            "previous_chapter_repetition_check": True,
-            "logic_continuity_check": True,
-            "paragraph_structure_check": True,
-        }
-
-        errors = _style_finalize_acceptance_errors(
-            execution,
-            repeated_body,
-            acceptance,
-            project=project,
-            chapter_index=1,
-        )
-
-        self.assertTrue(any("章首承接重复上一章已发布结尾" in error for error in errors))
-
-        clean_body = "护士猛地抬头，顺着蜂鸣声看向监护屏。\n\n屏幕上的血氧数值突然开始回升。"
-        acceptance["beat_evidence"][0]["evidence_quote"] = "护士猛地抬头，顺着蜂鸣声看向监护屏"
-        acceptance["opening_continuation"] = {
-            "first_new_sentence": "护士猛地抬头，顺着蜂鸣声看向监护屏",
-            "new_action_or_result": "护士对声音作出新反应并发现血氧回升",
-        }
-        timeline_check = acceptance.pop("timeline_commitment_check")
-        errors = _style_finalize_acceptance_errors(
-            execution,
-            clean_body,
-            acceptance,
-            project=project,
-            chapter_index=1,
-        )
-        self.assertEqual(errors, [])
-        acceptance["timeline_commitment_check"] = timeline_check
-        errors = _style_finalize_acceptance_errors(
-            execution,
-            clean_body,
-            acceptance,
-            project=project,
-            chapter_index=1,
-        )
-        self.assertEqual(errors, [])
-
-    def test_style_finalize_acceptance_does_not_force_voice_scenes_or_evidence(self):
-        execution = "1. 赵明拒绝对方索要账册，并当场指出问题。"
-        body = (
-            "“把账册交出来。”\n\n"
-            "赵明把账册按回桌上。\n\n"
-            "“不是，你当我看不懂这点把戏？”\n\n"
-            "对面的人顿时噎住。"
-        )
-        acceptance = {
-            "beat_evidence": [{
-                "beat": 1,
-                "evidence_quote": "赵明把账册按回桌上",
-            }],
-            "previous_chapter_repetition_check": True,
-            "logic_continuity_check": True,
-            "paragraph_structure_check": True,
-            "role_voice_attribution_check": True,
-        }
-        style_plan = "【常驻人物语言声纹｜每章静默执行】只校准实际说话人物。"
-
-        errors = _style_finalize_acceptance_errors(
-            execution,
-            body,
-            acceptance,
-            "样本文风。",
-            style_plan=style_plan,
-        )
-
-        self.assertEqual(errors, [])
-        self.assertNotIn("mandatory_voice_evidence", acceptance)
-
-    def test_style_finalize_acceptance_keeps_procedural_and_mechanical_checks_hard(self):
-        execution = "1. 赵明当场拒绝对方，把账册按回桌上。"
-        body = (
-            "赵明把账册按回桌上。\n\n"
-            "“这件事到此为止。”\n\n"
-            "对方刚要开口，门外已经有人推门进来。"
-        )
-        acceptance = {
-            "previous_chapter_repetition_check": True,
-            "logic_continuity_check": True,
-        }
-
-        self.assertEqual(
-            _style_finalize_acceptance_errors(execution, body, acceptance),
-            [],
-        )
-
-        acceptance["procedural_expansion_check"] = False
-        errors = _style_finalize_acceptance_errors(execution, body, acceptance)
-        self.assertTrue(any("办案式流程明显扩张" in error for error in errors))
-
-        acceptance["procedural_expansion_check"] = True
-        acceptance["mechanical_prose_check"] = False
-        errors = _style_finalize_acceptance_errors(execution, body, acceptance)
-        self.assertTrue(any("机械感明显" in error for error in errors))
-
-    def test_style_finalize_acceptance_ignores_legacy_voice_evidence(self):
-        execution = "1. 裴明拒绝对方插手路线，并接受损耗责任。"
-        body = (
-            "裴明按住路单。\n\n"
-            "“裴家的船，裴家自己选人，您最好别问。”\n\n"
-            "这话听着客气，其实是在拒绝她插手。\n\n"
-            "姜禾点头。\n\n"
-            "“不问路线。赔船，我也不问。”\n\n"
-            "裴明的笑意当场卡住。"
-        )
-        acceptance = {
-            "beat_evidence": [{
-                "beat": 1,
-                "evidence_quote": "裴家的船，裴家自己选人",
-            }],
-            "mandatory_voice_evidence": {"legacy": "ignored"},
-            "previous_chapter_repetition_check": True,
-            "logic_continuity_check": True,
-            "paragraph_structure_check": True,
-            "role_voice_attribution_check": True,
-        }
-
-        self.assertEqual(
-            _style_finalize_acceptance_errors(
-                execution,
-                body,
-                acceptance,
-                "样本文风。",
-                style_plan="【常驻人物语言声纹｜每章静默执行】只校准实际说话人物。",
-            ),
-            [],
-        )
-
     def test_style_native_vocabulary_uses_only_phrases_extracted_from_profile(self):
         reference = "弹幕问尊嘟假嘟。她气笑了，好嘛，事情继续。与此同时，旁人离开。"
         profile = "你的习惯词包括：“尊嘟假嘟”“气笑了”“好嘛”。"
@@ -9277,9 +8687,9 @@ class NovelLongFormContextTests(unittest.TestCase):
         self.assertIn("低频场景词", vocabulary)
         self.assertIn("尊嘟假嘟×1", vocabulary)
         self.assertIn("好嘛×1", vocabulary)
-        self.assertIn("不能把低频词变成每章固定口头禅", vocabulary)
+        self.assertIn("低频场景词随人物、语义和情绪自然出现", vocabulary)
         self.assertIn("优先保留这些原词", vocabulary)
-        self.assertIn("不设最低数量", vocabulary)
+        self.assertIn("整体交流读感优先于逐项覆盖", vocabulary)
 
     def test_style_native_vocabulary_uses_real_sample_frequency_tiers(self):
         reference = ("她直接回绝，又直接离开。" * 12) + "好嘛，事情又变了。"
@@ -9289,7 +8699,7 @@ class NovelLongFormContextTests(unittest.TestCase):
 
         self.assertIn("高复现原词：直接×24", vocabulary)
         self.assertIn("低频场景词：好嘛×1", vocabulary)
-        self.assertIn("任何一项的正文密度都不得明显高于完整样本", vocabulary)
+        self.assertIn("正文整体沿着完整样本的自然密度和读感展开", vocabulary)
 
         scaled = _style_native_vocabulary_text(
             profile,
@@ -9299,47 +8709,6 @@ class NovelLongFormContextTests(unittest.TestCase):
         self.assertRegex(scaled, r"直接×24（约5000字单章通常0-\d+次）")
         self.assertIn("好嘛×1（约5000字单章通常0-1次）", scaled)
         self.assertIn("软密度上沿，不是禁词或硬配额", scaled)
-
-    def test_style_finalize_acceptance_reports_only_clear_native_word_overuse(self):
-        reference = (
-            ("她看清情况以后才作决定。" * 900)
-            + ("她立刻停下。" * 10)
-            + ("她直接回绝。" * 30)
-            + "好嘛。"
-        )
-        profile = "你的习惯词包括：“立刻”“直接”“好嘛”。"
-
-        def density_errors(text):
-            errors = _style_finalize_acceptance_errors(
-                "",
-                text,
-                {},
-                reference,
-                1000,
-                profile_text=profile,
-            )
-            return [
-                error for error in errors
-                if error.startswith("终稿原生词密度明显高于样本")
-            ]
-
-        natural = ("她想清楚以后继续往前走。" * 75) + "好嘛。她立刻停下。"
-        self.assertEqual(density_errors(natural), [])
-
-        within_high_frequency_band = (
-            ("她想清楚以后继续往前走。" * 72)
-            + ("她直接回绝。" * 4)
-        )
-        self.assertEqual(density_errors(within_high_frequency_band), [])
-
-        overused = (
-            ("她想清楚以后继续往前走。" * 72)
-            + "好嘛。好嘛。好嘛。好嘛。"
-        )
-        errors = density_errors(overused)
-        self.assertEqual(len(errors), 1)
-        self.assertIn("好嘛4次/软上沿1次", errors[0])
-        self.assertIn("保留语义必要处", errors[0])
 
     def test_style_native_vocabulary_splits_grouped_voice_terms_and_skips_evidence(self):
         reference = (
@@ -9367,74 +8736,6 @@ class NovelLongFormContextTests(unittest.TestCase):
         self.assertNotIn("红色纸片", vocabulary)
         self.assertNotIn("任务×", vocabulary)
         self.assertNotIn("目标×", vocabulary)
-
-    def test_recent_style_vocabulary_usage_is_soft_density_context(self):
-        chapters = [_new_chapter(index) for index in range(4)]
-        chapters[0]["text"] = "好嘛。她直接回绝。"
-        chapters[1]["text"] = "好嘛。她直接离开。"
-        chapters[2]["text"] = "好嘛。她直接关门。"
-        project = self._project_with_current_chapter(chapters[-1])
-        project["chapters"] = chapters
-        reference = "好嘛。" + ("她直接回绝，又直接离开。" * 20)
-        profile = "你的习惯词包括：“好嘛”、“直接”。"
-
-        usage = _style_recent_vocabulary_usage_text(
-            project, 3, profile, reference
-        )
-
-        self.assertIn("已完成第1-3章", usage)
-        self.assertIn("好嘛：完整样本1次", usage)
-        self.assertIn("第1章1次、第2章1次、第3章1次", usage)
-        self.assertIn("不是禁词表", usage)
-        self.assertIn("不设置单词使用上限", usage)
-        self.assertIn("不能机械替换", usage)
-
-        execution_context = _build_style_execution_context(
-            "【当前章节】\n本章扩写字数：2000字",
-            profile_text=profile,
-            style_reference=reference,
-            project=project,
-            chapter_index=3,
-        )
-        finalize_context = _build_style_finalize_context(
-            "【当前章节】\n本章扩写字数：2000字",
-            "她准备推门。",
-            profile_text=profile,
-            style_reference=reference,
-            project=project,
-            chapter_index=3,
-            execution_text="1. 她推门进入。",
-        )
-        self.assertNotIn("【最近章节原生用词密度｜只作软校准】", execution_context)
-        self.assertIn(reference, execution_context)
-        self.assertIn("【最近章节原生用词密度｜只作软校准】", finalize_context)
-
-    def test_style_context_requires_explicit_cross_location_transition(self):
-        context = _build_style_execution_context(
-            "【当前章节】\n本章扩写字数：2000字",
-            style_reference="人物观察现场以后再作决定。" * 80,
-        )
-
-        self.assertIn("项目资料中已经确定的人名、时间、地点、关系、物件、编号、人物状态和已发生事件", context)
-        self.assertIn("保持原样延续", context)
-        self.assertIn("人物观察现场以后再作决定。" * 80, context)
-        self.assertNotIn("如需切换时空", context)
-        finalize_context = _build_style_finalize_context(
-            "【当前章节】\n本章扩写字数：2000字",
-            "人物观察现场以后再作决定。",
-            style_reference="人物观察现场以后再作决定。" * 80,
-            include_memory=False,
-            execution_text="1. 人物作出本章决定。",
-        )
-        self.assertIn("当前提纲未明确安排的事项必须保持未决", finalize_context)
-        self.assertIn("【自然表达边界】", finalize_context)
-        self.assertIn("正文必须使用自然的网络小说叙述语言", finalize_context)
-        self.assertIn("不得出现策划术语、抽象形容", finalize_context)
-        self.assertIn("情绪和气氛必须通过人物当下的动作", finalize_context)
-        self.assertIn("不要把‘能力有限、条件不足、结果受限’写成旁白金句", finalize_context)
-        self.assertIn("有文风时也不把对照句当模板", finalize_context)
-        self.assertIn("样本和人物都自然时才保留", finalize_context)
-        self.assertNotIn("空得很有存在感", finalize_context)
 
     def test_direct_style_context_uses_source_cards_without_procedural_routing(self):
         def card(card_id, category, title):
@@ -9474,166 +8775,6 @@ class NovelLongFormContextTests(unittest.TestCase):
         self.assertNotIn("“笑不出来了”不是禁用词", context)
         self.assertNotIn("【剧情执行稿任务】", context)
         self.assertNotIn("【备用正文草稿】", context)
-
-    def test_v4_voice_cards_parse_array_and_chinese_field_aliases(self):
-        style_reference = (
-            "少年抬手拦住门，声音压得很低。"
-            "别急，先看看他们到底想让谁站出来。"
-            "旁边的人冷笑一声：想屁吃呢，这账轮不到你替他们背。"
-        ) * 20
-        raw = json.dumps([
-            {
-                "id": "VC01",
-                "标题": "低声拦门",
-                "归属": "主角近身对白",
-                "声纹": "短句压住场面，先拦动作再给判断。",
-                "适用场景": "主角在危急前一秒制止同伴。",
-                "边界": "不要写成流程核验或长篇解释。",
-                "原文证据": "少年抬手拦住门，声音压得很低。",
-            },
-            {
-                "id": "VC02",
-                "标题": "口语反顶",
-                "归属": "同伴或主角反击对白",
-                "声纹": "用口语短句把锅推回去。",
-                "适用场景": "对方试图甩锅或压人时。",
-                "边界": "不要每章硬塞吵架。",
-                "原文证据": "想屁吃呢，这账轮不到你替他们背。",
-            },
-        ], ensure_ascii=False)
-
-        cards = _parse_style_voice_cards_result(raw, style_reference)
-
-        self.assertEqual(len(cards), 2)
-        self.assertEqual(cards[0]["title"], "低声拦门")
-        self.assertEqual(cards[1]["owner"], "同伴或主角反击对白")
-
-    def test_v4_technique_cards_parse_named_payload_aliases(self):
-        style_reference = (
-            "门外脚步声一停，屋里所有人都跟着闭了嘴。"
-            "她没有解释，只把盒子往桌上一推。"
-        ) * 20
-        raw = json.dumps({
-            "条件性叙事技法卡": [{
-                "id": "TC01",
-                "标题": "动作压场",
-                "触发条件": "场面已经僵住，需要用动作而不是解释推进。",
-                "写法": "先写外部动静让气氛收紧，再用一个动作改变局面。",
-                "边界": "不要展开办案式核验。",
-                "证据": "她没有解释，只把盒子往桌上一推。",
-            }]
-        }, ensure_ascii=False)
-
-        cards = _parse_style_technique_cards_result(raw, style_reference)
-
-        self.assertEqual(len(cards), 1)
-        self.assertEqual(cards[0]["title"], "动作压场")
-        self.assertIn("动作", cards[0]["use_method"])
-
-    def test_direct_style_context_injects_semantic_archive_without_sample_names_as_facts(self):
-        style_reference = (
-            "谢弥抬眼，慢吞吞来了句：好嘛，这事还能这么玩。"
-            "围观的人一下噎住，场面忽然安静。"
-        ) * 80
-        semantic_archive = {
-            "style_archive_schema": "semantic_voice_v4",
-            "semantic_archive_version": 4,
-            "runtime_voice_pack": "贴近主视角的口语化判断，不写成长篇讲理。",
-            "native_vocabulary_cards": [{
-                "term": "好嘛",
-                "meaning": "用于发现局面荒唐后的短促接话。",
-                "emotional_temperature": "轻微无语，带吐槽感。",
-                "speaker_or_viewpoint": "主视角或贴近主视角旁白。",
-                "use_when": "角色发现对方逻辑离谱但暂时不急着长篇解释。",
-                "sentence_position": "多在短句句首或反应句开头。",
-                "natural_collocations": "好嘛，这下更热闹了。",
-                "avoid_when": "沉重生死场景或正式告别时不用。",
-                "source_evidence": "谢弥抬眼，慢吞吞来了句：好嘛，这事还能这么玩。",
-            }],
-            "voice_cards": [{
-                "id": "VC01",
-                "title": "主视角短促吐槽",
-                "owner": "谢弥",
-                "voice_features": "短句反应，口语吐槽，不自证。",
-                "use_when": "主视角被离谱局面顶到眼前时。",
-                "avoid_when": "不要为了展示吐槽新增对白。",
-                "source_evidence": "谢弥抬眼，慢吞吞来了句：好嘛，这事还能这么玩。",
-            }],
-            "technique_cards": [{
-                "id": "TC01",
-                "title": "围观噎住",
-                "trigger": "现场已有围观者且一句话改变气氛。",
-                "use_method": "只写一次群体反应，立刻回到人物选择。",
-                "avoid_when": "没有公开场面时不用。",
-                "source_evidence": "围观的人一下噎住，场面忽然安静。",
-            }],
-        }
-        context = _build_style_execution_context(
-            "【当前章节】\n本章扩写字数：2000字\n女主准备拒绝家族安排。",
-            profile_text="旧画像",
-            style_reference=style_reference,
-            semantic_archive=semantic_archive,
-        )
-
-        self.assertIn(style_reference, context)
-        self.assertIn("【仿写使用说明】", context)
-        self.assertNotIn("【作者原生用词池", context)
-        self.assertNotIn("【V4 人物与叙述声纹", context)
-        self.assertNotIn("【V4 条件性叙事技法", context)
-        self.assertNotIn("【好嘛】真义", context)
-
-    def test_direct_style_context_keeps_already_normalized_semantic_archive(self):
-        style_reference = (
-            "谢弥抬眼，慢吞吞来了句：好嘛，这事还能这么玩。"
-            "围观的人一下噎住，场面忽然安静。"
-        ) * 80
-        raw_archive = {
-            "style_archive_schema": "semantic_voice_v4",
-            "semantic_archive_version": 4,
-            "runtime_voice_pack": "贴近主视角的口语化判断，不写成长篇讲理。",
-            "native_vocabulary_cards": [{
-                "term": "好嘛",
-                "meaning": "用于发现局面荒唐后的短促接话。",
-                "emotional_temperature": "轻微无语，带吐槽感。",
-                "speaker_or_viewpoint": "主视角或贴近主视角旁白。",
-                "use_when": "角色发现对方逻辑离谱但暂时不急着长篇解释。",
-                "sentence_position": "多在短句句首或反应句开头。",
-                "natural_collocations": "好嘛，这下更热闹了。",
-                "avoid_when": "沉重生死场景或正式告别时不用。",
-                "source_evidence": "谢弥抬眼，慢吞吞来了句：好嘛，这事还能这么玩。",
-            }],
-            "voice_cards": [{
-                "id": "VC01",
-                "title": "主视角短促吐槽",
-                "owner": "谢弥",
-                "voice_features": "短句反应，口语吐槽，不自证。",
-                "use_when": "主视角被离谱局面顶到眼前时。",
-                "avoid_when": "不要为了展示吐槽新增对白。",
-                "source_evidence": "谢弥抬眼，慢吞吞来了句：好嘛，这事还能这么玩。",
-            }],
-            "technique_cards": [{
-                "id": "TC01",
-                "title": "围观噎住",
-                "trigger": "现场已有围观者且一句话改变气氛。",
-                "use_method": "只写一次群体反应，立刻回到人物选择。",
-                "avoid_when": "没有公开场面时不用。",
-                "source_evidence": "围观的人一下噎住，场面忽然安静。",
-            }],
-        }
-        normalized_archive = _normalize_semantic_style_archive(raw_archive, style_reference)
-        context = _build_style_execution_context(
-            "【当前章节】\n本章扩写字数：2000字\n女主准备拒绝家族安排。",
-            profile_text="旧画像",
-            style_reference=style_reference,
-            semantic_archive=normalized_archive,
-        )
-
-        self.assertIn(style_reference, context)
-        self.assertIn("【仿写使用说明】", context)
-        self.assertNotIn("【作者原生用词池", context)
-        self.assertNotIn("【V4 人物与叙述声纹", context)
-        self.assertNotIn("【V4 条件性叙事技法", context)
-        self.assertNotIn("【好嘛】真义", context)
 
     def test_chapter_prose_repair_patches_only_accept_small_unique_replacements(self):
         body = "夏晚晴抬眼看他，没急着接话。\n\n她把杯子放回桌上，转身就走。"
@@ -9702,15 +8843,6 @@ class NovelLongFormContextTests(unittest.TestCase):
         self.assertEqual(errors, [])
         self.assertEqual(repaired, body.replace("‘照片不用替过去作证。’", replacement))
 
-    def test_rewrite_without_style_keeps_prose_task_instead_of_requesting_sample_imitation(self):
-        context = _build_style_rewrite_context(
-            "【当前章节】\n原剧情。", "原正文。", ["修正搭配不当"],
-        )
-        self.assertIn("【正文语言修订任务】", context)
-        self.assertIn("保持说话人的确定程度、承诺强度、否定范围和态度", context)
-        self.assertNotIn("风格验收未通过", context)
-        self.assertNotIn("贴近【正文风格参考】", context)
-
     def test_memory_finalize_context_excludes_prose_review_rules(self):
         chapter = _new_chapter(0)
         context = _build_long_form_memory_finalize_context({"chapters": [chapter]}, 0, "原正文。")
@@ -9720,36 +8852,6 @@ class NovelLongFormContextTests(unittest.TestCase):
         self.assertNotIn("prose_review", context)
         self.assertIn("只依据已经完成正文审读的【最终正文】", context)
         self.assertIn("输出仅包含outline、summary、key_facts、long_form_memory四个资料字段", context)
-
-    def test_style_finalize_context_omits_metrics_for_unseen_rejected_candidate(self):
-        reference = "\n".join(
-            f"人物看清第{index}处变化以后，才作出下一步决定。"
-            for index in range(80)
-        )
-        candidate = "\n\n".join(
-            f"“第{index}项核完了吗？”\n\n“核完了。”"
-            for index in range(80)
-        )
-
-        context = _build_style_finalize_context(
-            "【当前章节】\n本章扩写字数：2000字",
-            candidate,
-            style_reference=reference,
-            local_reasons=_style_draft_mismatch_reasons(reference, candidate, 2000),
-            output_target=2000,
-            include_memory=False,
-            execution_text="1. 人物完成现场核验。",
-            style_plan="常驻人物语言声纹。",
-        )
-
-        self.assertNotIn("【本章首要编辑动作】", context)
-        self.assertNotIn("【备用正文的本地检测结果", context)
-        self.assertNotIn("【首轮终稿结构预检", context)
-        self.assertIn("人物口吻", context)
-        self.assertNotRegex(context, r"至少将\d+字普通对白改写为人物化叙述")
-        self.assertNotRegex(context, r"对白总字数不得超过约\d+字")
-        self.assertIn("【仿写终稿任务】", context)
-        self.assertIn("根据【剧情执行清单】从零写出完整终稿", context)
 
     def test_memory_update_normalizes_created_foreshadow_ref_as_temporary_key(self):
         chapter = _new_chapter(0)
@@ -9786,46 +8888,6 @@ class NovelLongFormContextTests(unittest.TestCase):
             or "foreshadows引用无效：NT-001-001" in error
             for error in errors
         ))
-
-    def test_style_finalize_acceptance_uses_semantic_flow_check_not_dialogue_ratio(self):
-        reference = "\n".join(
-            f"人物观察现场变化，并根据第{index}项结果作出新的决定。"
-            for index in range(60)
-        )
-        body = "\n".join(
-            f"“第{index}项已经核完，请继续登记下一项结果。”"
-            for index in range(60)
-        )
-
-        errors = _style_finalize_acceptance_errors(
-            "",
-            body,
-            {},
-            reference,
-        )
-
-        self.assertFalse(any("对白字数占比明显高于样本" in error for error in errors))
-        errors = _style_finalize_acceptance_errors(
-            "", body, {"mechanical_prose_check": False}, reference,
-        )
-        self.assertTrue(any("正文机械感明显" in error for error in errors))
-
-    def test_style_finalize_acceptance_flags_large_length_drift(self):
-        reference = "\n".join(
-            f"样本第{index}段会把动作、判断和后果自然写在一起。"
-            for index in range(80)
-        )
-        body = "正文内容" * 1800
-
-        errors = _style_finalize_acceptance_errors(
-            "",
-            body,
-            {},
-            reference,
-            output_target=5000,
-        )
-
-        self.assertTrue(any("正文长度明显偏离目标" in error for error in errors))
 
     def test_deictic_literal_count_claims_are_normalized_before_memory_finalize(self):
         body = (
@@ -9889,71 +8951,6 @@ class NovelLongFormContextTests(unittest.TestCase):
         self.assertEqual(issues, [])
         self.assertEqual(repaired, body)
 
-    def test_style_fragmentation_guard_catches_paragraph_and_dialogue_drift_together(self):
-        reference = "\n".join(
-            (
-                f"样本第{index}段，人物先看清现场变化，再根据已经发生的结果作出决定。"
-                "叙述会把反应、判断和下一步动作自然放在同一段里。"
-            )
-            for index in range(40)
-        )
-        candidate_lines = ["“可以。”" for _ in range(60)]
-        candidate_lines.extend(f"人物停下第{index}步。" for index in range(40))
-        candidate = "\n".join(candidate_lines)
-
-        reasons = _style_draft_mismatch_reasons(reference, candidate, len(candidate))
-        errors = _style_finalize_acceptance_errors("", candidate, {}, reference)
-
-        self.assertTrue(any("结构多项同时向短碎方向漂移" in reason for reason in reasons))
-        self.assertTrue(any("终稿结构同时向短碎方向漂移" in error for error in errors))
-
-    def test_style_finalize_preflight_preserves_dialogue_while_merging_layout(self):
-        reference = "\n".join(
-            (
-                f"样本第{index}段，人物先处理眼前变化，再顺着结果采取下一步行动。"
-                + ("“先看结果再说。”" if index % 4 == 0 else "")
-            )
-            for index in range(60)
-        )
-        candidate = "\n".join(
-            f"“第{index}项可以了吗？”\n“可以。”"
-            for index in range(70)
-        )
-
-        result = _style_finalize_preflight_targets(
-            reference,
-            candidate,
-            output_target=len(candidate),
-        )
-
-        self.assertIn("交付时保持", result)
-        self.assertIn("不为命中段数删减对白、心理或情绪层次", result)
-        self.assertIn("对白不设占比、轮数或句长目标", result)
-        self.assertIn("只有重复已知内容且没有人物口吻、情绪或关系作用的流程问答才合并", result)
-        self.assertNotIn("轮对白", result)
-        self.assertNotIn("对白总字数不得超过", result)
-        self.assertNotIn("字普通对白改写为", result)
-
-    def test_dialogue_statistics_alone_do_not_fail_rewrite_or_rank_candidates(self):
-        dialogue = "\n".join(
-            "“先别走。”“你还生气？”她摸着杯沿，原先想好的话到了嘴边，又舍不得说得太重。"
-            "他等了片刻，终于把门重新合上。“我只是怕你不回来。”“我在。”"
-            for _ in range(20)
-        )
-        # Keep every layout and sentence-length measurement identical.
-        narrative = dialogue.translate(str.maketrans({"“": "他", "”": "说"}))
-        self.assertGreater(_style_text_structure(dialogue)["short_dialogue_turn_count"], 50)
-        for reference, candidate in ((narrative, dialogue), (dialogue, narrative)):
-            with self.subTest(dialogue_reference=reference == dialogue):
-                self.assertEqual(_style_fragmentation_drift_flags(reference, candidate), [])
-                self.assertEqual(_style_draft_mismatch_reasons(reference, candidate), [])
-                self.assertEqual(_style_finalize_preflight_targets(reference, candidate), "")
-                self.assertEqual(_style_finalize_acceptance_errors("", candidate, {}, reference), [])
-                self.assertEqual(
-                    _style_candidate_rank(reference, candidate),
-                    _style_candidate_rank(reference, reference),
-                )
-
     def test_draft_context_keeps_dialogue_and_psychology_with_or_without_style(self):
         for reference in ("", "作者样本：她想解释，又不知该从哪句说起。\n“先坐一会儿吧。”"):
             for existing in ("", "她推开门，看见他还在等。"):
@@ -9978,144 +8975,6 @@ class NovelLongFormContextTests(unittest.TestCase):
                     else:
                         self.assertIn("以完整场景保持有效推进和节奏起伏", context)
                         self.assertNotIn("【仿写优先级｜已加载文风档案】", context)
-
-    def test_mechanical_flow_check_remains_blocking_with_or_without_style(self):
-        body = "“确认了吗？”\n“确认了。”\n“再确认一次。”" * 30
-        for reference in ("", "人物在场景中自然交流，动作与情绪相互照应。" * 40):
-            with self.subTest(has_style=bool(reference)):
-                errors = _style_finalize_acceptance_errors(
-                    "", body, {"mechanical_prose_check": False}, reference,
-                )
-                mechanical = [error for error in errors if "正文机械感明显" in error]
-                self.assertEqual(len(mechanical), 1)
-                self.assertTrue(_style_finalize_error_is_hard(mechanical[0]))
-
-    def test_style_finalize_preflight_never_adds_dialogue_to_quiet_candidate(self):
-        reference = "\n".join(
-            f"“第{index}件事现在就处理。”人物随即转身安排后续动作。"
-            for index in range(60)
-        )
-        candidate = "\n".join(
-            (
-                f"人物处理完第{index}处变化以后，顺着现场留下的结果继续向前。"
-                "他没有额外解释，只把下一步行动落实下来。"
-            )
-            for index in range(12)
-        )
-
-        result = _style_finalize_preflight_targets(
-            reference,
-            candidate,
-            output_target=len(candidate),
-        )
-
-        self.assertNotIn("增加对白", result)
-        self.assertNotIn("补足对白", result)
-        self.assertNotIn("拆分段落", result)
-
-    def test_style_finalize_edits_structurally_valid_candidate_in_place(self):
-        reference = "\n".join(
-            f"样本第{index}段把人物反应、现场变化和下一步行动自然写在同一段里。"
-            for index in range(60)
-        )
-        candidate_lines = [
-            f"正文第{index}段把人物反应、现场变化和下一步行动自然写在同一段里。"
-            for index in range(60)
-        ]
-        candidate_lines[10] = "赵明核完账册，确认封签已经断裂，随后把证据收回手边。"
-        candidate = "\n".join(candidate_lines)
-
-        context = _build_style_finalize_context(
-            "【当前章节】\n本章扩写字数：2000字",
-            candidate,
-            style_reference=reference,
-            local_reasons=[],
-            output_target=len(candidate),
-            include_memory=False,
-            execution_text="1. 赵明核对账册并确认封签断裂。",
-            style_plan="核心声纹人物：赵明使用简短判断。",
-        )
-
-        self.assertIn("【结构已通过的备用正文底稿", context)
-        self.assertIn(candidate, context)
-        self.assertIn("【合格底稿轻量校准】", context)
-        self.assertIn("不得为了留下修改痕迹而拆段", context)
-        self.assertIn("允许原样保留合格内容", context)
-        self.assertIn("自然段落", context)
-        self.assertNotIn("终稿不得增加非空段落数", context)
-        self.assertNotIn("【剧情执行清单｜只继承事实与顺序，必须从零写作】", context)
-
-    def test_style_finalize_acceptance_blocks_non_dialogue_single_sentence_drift(self):
-        reference = "\n".join(
-            (
-                f"样本第{index}段先写现场变化，再写人物判断，最后让动作自然落到下一步。"
-                "这些内容放在同一个连续段落里。"
-            )
-            for index in range(40)
-        )
-        candidate_lines = [
-            f"正文第{index}段先写现场变化，再写人物判断，最后让动作自然落到下一步。"
-            for index in range(40)
-        ]
-        for index in range(40):
-            candidate_lines.extend([
-                f"人物看了第{index}眼。",
-                f"他随后走了第{index}步。",
-            ])
-        candidate = "\n".join(candidate_lines)
-
-        errors = _style_finalize_acceptance_errors("", candidate, {}, reference)
-
-        self.assertTrue(any("非对白短单句段" in error for error in errors))
-
-    def test_style_finalize_acceptance_requires_opening_evidence_only_for_new_later_chapter(self):
-        first = _new_chapter(0)
-        first_project = self._project_with_current_chapter(first)
-        execution = "1. 主角推开诊室门并看见病床。"
-        body = "主角推开诊室门，第一眼便看见病床上的人。"
-        acceptance = {
-            "beat_evidence": [{"beat": 1, "evidence_quote": "主角推开诊室门，第一眼便看见病床上的人"}],
-            "previous_chapter_repetition_check": True,
-            "logic_continuity_check": True,
-            "paragraph_structure_check": True,
-        }
-
-        self.assertEqual(
-            _style_finalize_acceptance_errors(
-                execution,
-                body,
-                acceptance,
-                project=first_project,
-                chapter_index=0,
-            ),
-            [],
-        )
-
-        previous = _new_chapter(0)
-        previous["text"] = "门外忽然传来一声闷响。"
-        current = _new_chapter(1)
-        project = self._project_with_current_chapter(current)
-        project["chapters"] = [previous, current]
-        errors = _style_finalize_acceptance_errors(
-            execution,
-            body,
-            acceptance,
-            project=project,
-            chapter_index=1,
-        )
-        self.assertEqual(errors, [])
-
-        current["text"] = "本章已经写出的开头。"
-        self.assertEqual(
-            _style_finalize_acceptance_errors(
-                execution,
-                body,
-                acceptance,
-                project=project,
-                chapter_index=1,
-            ),
-            [],
-        )
 
     def test_retired_conflict_and_task_ids_are_never_reissued(self):
         previous = _new_chapter(0)
@@ -10620,49 +9479,6 @@ class NovelLongFormContextTests(unittest.TestCase):
         )
         self.assertTrue(any("新增名称与已有记录" in error for error in errors))
 
-    def test_style_finalize_contains_plot_acceptance_and_previous_two_chapter_dedup(self):
-        chapters = [_new_chapter(index) for index in range(3)]
-        chapters[0].update({"title": "旧案出现", "summary": "主角取得卷宗。", "text": "他拿到了旧案卷宗。"})
-        chapters[1].update({"title": "证人开口", "summary": "证人交代线索。", "text": "证人说出了仓库地址。"})
-        chapters[2]["outline"] = (
-            "人物任务：赵明核对仓库。\n主线任务：找到失踪账册。\n"
-            "必须发生：赵明进入仓库并找到暗格。\n结尾钩子：暗格内只有半页账册。"
-        )
-        project = self._project_with_current_chapter(chapters[2])
-        project["chapters"] = chapters
-
-        context = _build_style_finalize_context(
-            "【当前章节资料】\n第三章资料",
-            "赵明来到仓库。",
-            project=project,
-            chapter_index=2,
-            include_memory=False,
-            execution_text=(
-                "1. 赵明进入仓库并找到暗格。\n"
-                "2. 暗格内只有半页账册。\n"
-                "静默继承边界：旧案卷宗仍由赵明保管。"
-            ),
-        )
-
-        self.assertIn("【终稿剧情验收清单】", context)
-        self.assertIn("【本章唯一剧情执行清单】", context)
-        self.assertIn("赵明进入仓库并找到暗格", context)
-        self.assertNotIn("人物任务：赵明核对仓库", context)
-        self.assertIn("前两章已完成内容", context)
-        self.assertIn("主角取得卷宗", context)
-        self.assertIn("证人交代线索", context)
-        self.assertIn("不得复演已经完成的冲突、解释、对话结论或结尾钩子", context)
-        self.assertIn("【章首承接硬验收】", context)
-        self.assertIn("上一章已发布结尾的最后三段", context)
-        self.assertIn('"opening_continuation"', context)
-        self.assertIn("first_new_sentence", context)
-        self.assertIn("章首新增变量", context)
-        self.assertIn('"timeline_commitment_check"', context)
-        self.assertIn("前文期限或承诺", context)
-        self.assertIn('"timeline_commitment_check"', context)
-        self.assertNotIn("摘要：主角取得卷宗", context)
-        self.assertNotIn("关键事实：", context)
-
     def test_draft_context_exposes_permission_threshold_and_evidence_boundaries(self):
         chapter = _new_chapter(0)
         chapter["title"] = "第一章 会诊"
@@ -10688,14 +9504,6 @@ class NovelLongFormContextTests(unittest.TestCase):
         self.assertIn("现实流程完整不等于剧情完整", context)
         self.assertIn("脑图来源仍未核实", context)
         self.assertIn("提纲与已发生事实冲突时保留", context)
-
-    def test_style_checks_detect_excess_single_sentence_short_paragraphs(self):
-        reference = "\n".join(("这是一段连续说明文字，保持相对完整的叙述结构和信息顺序。" * 2) for _ in range(30))
-        draft = "\n".join(f"短句{i}。" for i in range(100))
-
-        reasons = _style_draft_mismatch_reasons(reference, draft)
-
-        self.assertTrue(any("短单句段过多" in reason for reason in reasons))
 
     def test_memory_finalize_contract_is_strict_incremental_and_bounded(self):
         chapter = _new_chapter(0)

@@ -9,7 +9,10 @@ project_dir = Path(SPECPATH).resolve()
 icon_file = project_dir / "app_icon_trimmed.icns"
 app_version = "1.0.60"
 novel_resources_dir = project_dir / "gpt_desktop" / "resources" / "novel"
-novel_resource_names = ("default_style_profiles.json",)
+novel_resource_names = (
+    "default_style_profiles.json",
+    "dialogue_samples.json",
+)
 
 
 def _collect_submodules(package):

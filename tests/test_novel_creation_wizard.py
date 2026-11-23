@@ -11,7 +11,7 @@ from gpt_desktop.novel_utils import _normalize_mainline_pressure_curve
 
 
 class NovelCreationWizardPersistenceTests(unittest.TestCase):
-    def test_every_wizard_batch_requests_xhigh_except_gemini(self):
+    def test_every_wizard_batch_requests_high_for_all_models(self):
         batches = (
             ("premise", ""), ("bible", "stage_directions"),
             ("bible", "bible_core"), ("bible", "bible_assets"),
@@ -23,8 +23,7 @@ class NovelCreationWizardPersistenceTests(unittest.TestCase):
                     worker = wizard.NovelCreationWorker(
                         "https://provider.example", "key", model, step, {}, batch_kind=batch,
                     )
-                    expected = "high" if "gemini" in model else "xhigh"
-                    self.assertEqual(worker._reasoning_effort_for_request(), expected)
+                    self.assertEqual(worker._reasoning_effort_for_request(), "high")
 
     def test_stage_event_capacity_allows_two_chapters_but_rejects_three(self):
         two_chapter_stage = {

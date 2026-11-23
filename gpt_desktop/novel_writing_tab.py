@@ -42,6 +42,12 @@ from PySide6.QtWidgets import (
 
 from .core import HISTORY_DIR, clean_error_text, get_provider, load_json_file, log_debug, now_str, save_config, save_json_file
 from .model_bar_mixin import SimpleModelBarMixin
+from .novel_workflow_models import (
+    CHAPTER_ACTION_WORKFLOW_KEYS,
+    WIZARD_STEP_WORKFLOW_KEYS,
+    NovelWorkflowModelsDialog,
+    resolve_workflow_selection,
+)
 from .novel_import import (
     _MANUAL_PROJECT_MATERIAL_KEYS,
     _apply_import_candidates,
@@ -117,21 +123,17 @@ from .novel_utils import (
     _build_chapter_ai_context,
     _final_stage_climax_planning_guidance,
     _build_volume_opening_handoff_context,
-    _build_chapter_logic_repair_context,
     _build_chapter_prose_review_context,
     _build_long_form_memory_finalize_context,
     _build_long_form_memory_reconcile_context,
     _build_long_form_memory_repair_context,
     _build_long_form_selection_index,
-    _build_style_finalize_context,
     _build_style_baseline_context,
     _build_style_cards_context,
     _build_style_execution_context,
     _build_style_persona_context,
-    _build_style_audit_context,
     _build_style_profile_request_context,
     _build_style_profile_units,
-    _build_style_rewrite_context,
     _build_style_sheet_context,
     _build_style_sheet_merge_context,
     _build_manuscript_text,
@@ -206,7 +208,6 @@ from .novel_utils import (
     _normalize_series_continuation,
     _rebase_long_form_memory_for_volume_continuation,
     _volume_two_framework_template_text,
-    _normalize_semantic_style_archive,
     _normalize_project,
     _entity_naming_guidance,
     _strip_static_foreshadow_outline_fields,
@@ -217,11 +218,8 @@ from .novel_utils import (
     _project_summary_record_text,
     _project_meta_text,
     _project_summary_text,
-    _parse_style_audit_result,
     _parse_style_cards_result,
     _parse_style_execution_result,
-    _parse_style_finalize_result,
-    _parse_chapter_logic_repair_result,
     _parse_prose_review_result,
     _parse_memory_reconciliation_result,
     _parse_memory_repair_result,
@@ -245,12 +243,6 @@ from .novel_utils import (
     _local_split_chapter_title,
     _split_chapters_from_text,
     _split_manuscript_into_target_chapters,
-    _style_draft_mismatch_reasons,
-    _style_finalize_acceptance_errors,
-    _style_finalize_error_is_hard,
-    _style_candidate_needs_rescue,
-    _style_candidate_rank,
-    _style_output_target_from_context,
     _story_conflict_pacing_guidance,
     _target_words,
     FRAMEWORK_IMPORT_TYPE,
@@ -302,15 +294,9 @@ _CHAPTER_AI_RETRY_STAGES = frozenset(
         "style_sheet_merge",
         "style_persona",
         "style_cards",
-        "style_rules",
-        "style_audit",
-        "style_rewrite",
-        "style_plot_extract",
-        "style_finalize",
         "prose_review",
         "memory_finalize",
         "memory_repair",
-        "logic_repair",
         "memory_reconcile",
     }
 )
@@ -1810,7 +1796,6 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
         "memory_finalize",
         "memory_reconcile",
         "memory_repair",
-        "logic_repair",
         "memory_sync",
     })
     _MEMORY_FAILURE_EVENTS = frozenset({
@@ -1919,9 +1904,6 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
         self._chapter_ai_transient_retry_counts = {}
         self._chapter_ai_transient_retry_pending = False
         self._chapter_ai_transient_retry_token = 0
-        self._chapter_ai_last_context = ""
-        self._chapter_ai_style_retry_attempted = False
-        self._chapter_ai_style_fallback_text = ""
         self._chapter_ai_style_workflow_active = False
         self._chapter_ai_style_reference = ""
         self._chapter_ai_style_original_context = ""
@@ -1929,17 +1911,7 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
         self._chapter_ai_style_profile_cache_hash = ""
         self._chapter_ai_style_profile_cache_text = ""
         self._chapter_ai_style_profile_cache_version = 0
-        self._chapter_ai_style_candidate = ""
-        self._chapter_ai_style_finalize_count = 0
-        self._chapter_ai_style_final_bundle = {}
-        self._chapter_ai_style_rewrite_count = 0
-        self._chapter_ai_style_local_reasons = []
-        self._chapter_ai_style_output_target = 0
-        self._chapter_ai_style_plot_ledger = ""
-        self._chapter_ai_style_pending_reasons = []
         self._chapter_ai_style_cards = []
-        self._chapter_ai_style_semantic_archive = {}
-        self._chapter_ai_style_plan = ""
         self._chapter_ai_sequence_active = False
         self._chapter_ai_sequence_chapter_id = ""
         self._chapter_ai_sequence_started_outline = ""
@@ -1951,6 +1923,8 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
         self._auto_expand_restart_rewrite_notice = False
         self._chapter_ai_provider = {}
         self._chapter_ai_model = ""
+        self._chapter_ai_base_provider = {}
+        self._chapter_ai_base_model = ""
         self._status_message = ""
         self._status_stage_key = ""
         self._status_stage_label = ""
@@ -2205,8 +2179,10 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
         self.bar.provider_changed.connect(self.on_provider_changed)
         self.bar.model_changed.connect(self.on_model_changed)
         self.bar.refresh_clicked.connect(self.load_models)
+        self.bar.workflow_clicked.connect(self.open_workflow_models)
         self.bar.settings_clicked.connect(self.request_settings.emit)
         self.bar.settings_btn.setVisible(True)
+        self.bar.workflow_btn.setVisible(True)
         self.refresh_providers()
         self.refresh_ai_settings_summary()
         if self._is_detached_auto_runner:
@@ -2477,6 +2453,27 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
         if not model:
             return None, "", "请选择模型。"
         return provider, model, ""
+
+    def _novel_ai_selection_for_workflow(self, workflow_key, fallback_selection=None):
+        if fallback_selection is None:
+            fallback_selection = self._current_novel_ai_selection()
+        return resolve_workflow_selection(
+            getattr(self, "config", {}), workflow_key, fallback_selection
+        )
+
+    def _wizard_ai_selection_for_step(self, step):
+        workflow_key = WIZARD_STEP_WORKFLOW_KEYS.get(str(step or ""))
+        if not workflow_key:
+            return self._current_novel_ai_selection()
+        return self._novel_ai_selection_for_workflow(workflow_key)
+
+    def open_workflow_models(self):
+        dialog = NovelWorkflowModelsDialog(self.config, self)
+        if dialog.exec() != QDialog.Accepted:
+            return
+        self.config.setdefault("novel", {})["workflow_models"] = dialog.workflow_models()
+        save_config(self.config)
+        self.set_status_tip("流程模型配置已保存。")
 
     def _provider_proxy_mode(self, provider):
         if not provider:
@@ -12348,7 +12345,7 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
         if chapter_plan_worker is not None and chapter_plan_worker.isRunning():
             self.set_status_tip("章节规划正在生成，请稍等。")
             return
-        provider, model, error = self._current_novel_ai_selection()
+        provider, model, error = self._novel_ai_selection_for_workflow("chapter_plan")
         if error:
             self.set_ai_settings_expanded(True)
             self.set_status_tip(f"章节规划生成失败：{error}")
@@ -13230,9 +13227,6 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
                 before_chars=len(str(final_text or "")),
                 after_chars=len(candidate),
             )
-        self._chapter_ai_style_execution = ""
-        self._chapter_ai_style_plan = ""
-        self._chapter_ai_style_candidate = candidate
         self.chapter_ai_preview.setPlainText(candidate)
         self._clear_transient_chapter_ai_retry("draft")
         self._start_prose_review(candidate)
@@ -14201,7 +14195,10 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
         if plan_worker is not None and plan_worker.isRunning():
             self.set_status_tip("章节规划仍在生成，请完成后再启动自动扩写。")
             return
-        provider, model, error = self._current_novel_ai_selection()
+        default_selection = self._current_novel_ai_selection()
+        provider, model, error = self._novel_ai_selection_for_workflow(
+            "prose_expansion", default_selection
+        )
         if error:
             self._log_novel_diagnostic(
                 "auto_expand_start_failed",
@@ -14252,6 +14249,12 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
             return
         self._chapter_ai_provider = provider
         self._chapter_ai_model = model
+        if default_selection[0] and default_selection[1] and not default_selection[2]:
+            self._chapter_ai_base_provider = default_selection[0]
+            self._chapter_ai_base_model = default_selection[1]
+        else:
+            self._chapter_ai_base_provider = provider
+            self._chapter_ai_base_model = model
         self._auto_expand_all_active = True
         self._auto_expand_all_waiting_next = False
         self._auto_expand_all_total = len(pending)
@@ -14464,35 +14467,19 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
             getattr(self, "_chapter_ai_transient_retry_token", 0) or 0
         ) + 1
         self._chapter_ai_transient_retry_counts = {}
-        self._chapter_ai_style_retry_attempted = False
-        self._chapter_ai_style_fallback_text = ""
-        self._chapter_ai_last_context = ""
         self._chapter_ai_style_workflow_active = False
         self._chapter_ai_style_reference = ""
         self._chapter_ai_style_original_context = ""
         self._chapter_ai_style_profile = ""
-        self._chapter_ai_style_candidate = ""
-        self._chapter_ai_style_finalize_count = 0
-        self._chapter_ai_style_final_bundle = {}
-        self._chapter_ai_style_rewrite_count = 0
-        self._chapter_ai_style_local_reasons = []
-        self._chapter_ai_style_output_target = 0
-        self._chapter_ai_style_plot_ledger = ""
-        self._chapter_ai_style_pending_reasons = []
         self._chapter_ai_style_cards = []
-        self._chapter_ai_style_semantic_archive = {}
-        self._chapter_ai_style_plan = ""
         self._chapter_ai_style_reference_hash = ""
         self._chapter_ai_style_cache_entry = {}
         self._chapter_ai_style_build_unit_index = -1
         self._chapter_ai_style_combined_sheet = ""
         self._chapter_ai_style_persona = ""
-        self._chapter_ai_style_rules = ""
-        self._chapter_ai_style_execution = ""
         self._chapter_ai_memory_finalize_attempted = False
         self._chapter_ai_memory_repair_attempts = 0
         self._chapter_ai_last_memory_repair_signature = ""
-        self._chapter_ai_logic_repair_attempts = 0
         self._chapter_ai_memory_pending = {}
 
     @staticmethod
@@ -14736,7 +14723,6 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
         self._chapter_ai_style_workflow_active = True
         self._chapter_ai_style_reference = style_reference
         self._chapter_ai_style_original_context = str(context or "")
-        self._chapter_ai_style_output_target = _style_output_target_from_context(context)
         reference_hash = hashlib.sha256(style_reference.encode("utf-8")).hexdigest()
         self._chapter_ai_style_reference_hash = reference_hash
         project_cache = project.get("style_profile_cache", {})
@@ -14759,10 +14745,6 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
                 self._chapter_ai_style_cards = deepcopy(
                     cached_item.get("style_cards", [])
                     if isinstance(cached_item.get("style_cards"), list) else []
-                )
-                self._chapter_ai_style_semantic_archive = _normalize_semantic_style_archive(
-                    cached_item,
-                    style_reference,
                 )
             self._chapter_ai_style_profile = persisted_text
             self._chapter_ai_style_profile_cache_hash = reference_hash
@@ -14810,22 +14792,10 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
         self._continue_style_profile_build()
 
     def _start_style_profiled_draft(self):
-        self._chapter_ai_style_rules = ""
-        self._start_style_draft_with_rules()
-
-    def _start_style_draft_with_rules(self):
-        if str(self._chapter_ai_style_persona or "").strip():
-            profile = _compose_style_profile(
-                "",
-                self._chapter_ai_style_persona,
-                self._chapter_ai_style_rules,
-            )
-        else:
-            profile = _compose_style_profile(
-                self._chapter_ai_style_combined_sheet or self._chapter_ai_style_profile,
-                "",
-                self._chapter_ai_style_rules,
-            )
+        profile = _compose_style_profile(
+            self._chapter_ai_style_combined_sheet or self._chapter_ai_style_profile,
+            self._chapter_ai_style_persona,
+        )
         profile = profile or self._chapter_ai_style_profile
         self._chapter_ai_style_profile = profile
         vocabulary_profile = _compose_style_profile(
@@ -14840,7 +14810,6 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
             project=self._ai_project_snapshot(),
             chapter_index=int(getattr(self, "current_chapter_index", 0) or 0),
             vocabulary_profile_text=vocabulary_profile,
-            semantic_archive=getattr(self, "_chapter_ai_style_semantic_archive", {}),
         )
         self.chapter_ai_preview.clear()
         self.chapter_ai_stream_text = ""
@@ -15012,69 +14981,6 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
             self._save_current_project_snapshot_if_named()
         except Exception as e:
             log_debug("小说文风画像持久化失败", e)
-
-    def _start_style_candidate_finalize(
-        self, candidate, rescue=False, gate_errors=None, transient_retry=False
-    ):
-        self._chapter_ai_style_candidate = str(candidate or "").strip()
-        self._chapter_ai_style_finalize_count = int(
-            getattr(self, "_chapter_ai_style_finalize_count", 0) or 0
-        ) + 1
-        execution_text = str(getattr(self, "_chapter_ai_style_execution", "") or "").strip()
-        self._chapter_ai_style_local_reasons = _style_draft_mismatch_reasons(
-            self._chapter_ai_style_reference,
-            self._chapter_ai_style_candidate,
-            self._chapter_ai_style_output_target,
-        )
-        for reason in gate_errors or []:
-            reason = str(reason or "").strip()
-            if reason and reason not in self._chapter_ai_style_local_reasons:
-                self._chapter_ai_style_local_reasons.append(reason)
-        finalize_context = _build_style_finalize_context(
-            self._chapter_ai_style_original_context,
-            self._chapter_ai_style_candidate,
-            self._chapter_ai_style_profile,
-            self._chapter_ai_style_reference,
-            local_reasons=self._chapter_ai_style_local_reasons,
-            output_target=self._chapter_ai_style_output_target,
-            project=self._ai_project_snapshot(),
-            chapter_index=int(getattr(self, "current_chapter_index", 0) or 0),
-            include_memory=False,
-            execution_text=execution_text,
-            style_plan=str(getattr(self, "_chapter_ai_style_plan", "") or ""),
-            style_cards=getattr(self, "_chapter_ai_style_cards", []),
-            rescue_from_candidate=bool(rescue),
-            vocabulary_profile_text=(
-                _compose_style_profile(
-                    str(getattr(self, "_chapter_ai_style_combined_sheet", "") or ""),
-                    str(getattr(self, "_chapter_ai_style_persona", "") or ""),
-                )
-                or str(getattr(self, "_chapter_ai_style_profile", "") or "")
-            ),
-        )
-        self.chapter_ai_preview.setPlainText(self._chapter_ai_style_candidate)
-        self.chapter_ai_stream_text = ""
-        if rescue:
-            self._log_novel_diagnostic(
-                "style_finalize_rescue_started",
-                level="warning",
-                action="style_finalize",
-                finalize_attempt=self._chapter_ai_style_finalize_count,
-                gate_errors=[
-                    str(item or "").strip()
-                    for item in self._chapter_ai_style_local_reasons
-                    if str(item or "").strip()
-                ],
-                candidate_chars=len(self._chapter_ai_style_candidate),
-            )
-        worker_kwargs = {"transient_retry": True} if transient_retry else {}
-        self._start_chapter_ai_worker(
-            "style_finalize",
-            finalize_context,
-            "正文存在严重偏差，正在执行一次终稿补救..." if rescue else
-            "正文已生成，正在专门审校并修订正文终稿...",
-            **worker_kwargs,
-        )
 
     @staticmethod
     def _chapter_ai_checkpoint_hash(value):
@@ -15830,7 +15736,14 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
             **worker_kwargs,
         )
 
-    def _start_prose_review(self, final_text, resumed=False, transient_retry=False):
+    def _start_prose_review(
+        self,
+        final_text,
+        resumed=False,
+        transient_retry=False,
+        validation_feedback="",
+        prose_patch_rounds=0,
+    ):
         text = str(final_text or "").strip()
         if not text:
             self._fail_memory_sync("正文终稿为空，无法进行正文审读")
@@ -15884,7 +15797,7 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
             "logic_issues": [],
             "reconciliation_started": False,
             "prose_review_required": True,
-            "prose_patch_rounds": 0,
+            "prose_patch_rounds": max(0, int(prose_patch_rounds or 0)),
             "resumed_prose_review": bool(resumed),
         }
         self._store_memory_finalize_checkpoint(text, stage="prose_review")
@@ -15895,7 +15808,11 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
             context = append_cache_dynamic(
                 context,
                 "【本次是正文审读重试】\n"
-                "上一次审读结果无法解析或补丁未通过本地定位校验；本次仍只返回完整的logic_audit、prose_review和repair_patches。"
+                "上一次审读结果无法解析或补丁未通过本地定位校验；本次仍须完整返回logic_audit、prose_review、repair_patches和logic_repair_patches。"
+                + (
+                    "\n上次本地校验问题：" + str(validation_feedback or "").strip()
+                    if str(validation_feedback or "").strip() else ""
+                )
             )
         self.chapter_ai_preview.setPlainText(text)
         self.chapter_ai_stream_text = ""
@@ -15916,10 +15833,12 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
             self._fail_memory_sync("章节已切换，正文审读结果未应用")
             return
         final_text = str(pending.get("final_text", "") or "").strip()
+        source_final_text = final_text
         parsed = _parse_prose_review_result(content)
         review = parsed.get("prose_review", {}) if parsed.get("parsed") else {}
         audit = parsed.get("logic_audit", {}) if parsed.get("parsed") else {}
         patches = parsed.get("repair_patches", []) if parsed.get("parsed") else []
+        logic_patches = parsed.get("logic_repair_patches") if parsed.get("parsed") else None
         errors = []
         if not parsed.get("parsed"):
             errors.append("正文审读结果无法解析（JSON格式错误）")
@@ -15928,13 +15847,18 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
             errors.extend(_prose_review_validation_errors(review, present=True, final_text=final_text))
             if not isinstance(patches, list):
                 errors.append("repair_patches必须为数组")
+            if not isinstance(logic_patches, list):
+                errors.append("logic_repair_patches必须为数组")
         if errors:
             if self._schedule_transient_chapter_ai_retry(
                 "prose_review",
                 "；".join(errors),
                 force_retry=True,
                 retry_callback=lambda tab: tab._start_prose_review(
-                    final_text, resumed=True, transient_retry=True
+                    final_text,
+                    resumed=True,
+                    transient_retry=True,
+                    validation_feedback="；".join(errors),
                 ),
             ):
                 return
@@ -15945,26 +15869,60 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
             "prose_review": deepcopy(review),
             "prose_review_present": True,
             "repair_patches": deepcopy(patches),
+            "logic_repair_patches": deepcopy(logic_patches),
         }
         original_logic_issues = _chapter_logic_audit_blocking_issues(audit)
-        logic_quotes = {
-            str(issue.get(field, "") or "")
-            for issue in original_logic_issues
-            for field in ("earlier_quote", "later_quote")
-            if isinstance(issue, dict) and str(issue.get(field, "") or "")
-        }
+        _logic_repaired_text, logic_patch_errors = _apply_chapter_logic_repair_patches(
+            final_text, original_logic_issues, logic_patches
+        )
+        if logic_patch_errors:
+            if self._schedule_transient_chapter_ai_retry(
+                "prose_review",
+                "逻辑修补补丁校验失败：" + "；".join(logic_patch_errors),
+                force_retry=True,
+                retry_callback=lambda tab: tab._start_prose_review(
+                    final_text,
+                    resumed=True,
+                    transient_retry=True,
+                    validation_feedback="；".join(logic_patch_errors),
+                ),
+            ):
+                return
+            self._fail_memory_sync("逻辑修补补丁校验失败：" + "；".join(logic_patch_errors))
+            return
+        logic_ranges = []
+        for issue in original_logic_issues:
+            for field in ("earlier_quote", "later_quote"):
+                quote = str(issue.get(field, "") or "").strip()
+                offset = 0
+                while quote:
+                    start = final_text.find(quote, offset)
+                    if start < 0:
+                        break
+                    logic_ranges.append((start, start + len(quote)))
+                    offset = start + 1
+        for patch in logic_patches:
+            quote = str(patch.get("original_quote", "") or "").strip()
+            start = final_text.find(quote)
+            if quote and start >= 0:
+                logic_ranges.append((start, start + len(quote)))
         conflicting_patches = []
         safe_patches = []
         for patch in patches:
             before = str(patch.get("before", "") or "") if isinstance(patch, dict) else ""
-            if before and any(quote in before or before in quote for quote in logic_quotes):
+            start = final_text.find(before) if before else -1
+            patch_range = (start, start + len(before)) if start >= 0 else None
+            if patch_range and any(
+                patch_range[0] < logic_end and logic_start < patch_range[1]
+                for logic_start, logic_end in logic_ranges
+            ):
                 conflicting_patches.append(patch)
             else:
                 safe_patches.append(patch)
         if conflicting_patches:
             bundle["repair_patches"] = safe_patches
             self._log_novel_diagnostic(
-                "chapter_prose_patch_deferred_for_logic_repair",
+                "chapter_prose_patch_deferred_for_logic_patch",
                 level="info",
                 action="prose_review",
                 chapter_id=self._current_chapter_id(),
@@ -15980,32 +15938,61 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
                 "正文修复补丁校验失败：" + "；".join(patch_errors),
                 force_retry=True,
                 retry_callback=lambda tab: tab._start_prose_review(
-                    final_text, resumed=True, transient_retry=True
+                    final_text,
+                    resumed=True,
+                    transient_retry=True,
+                    validation_feedback="；".join(patch_errors),
                 ),
             ):
                 return
             self._fail_memory_sync("正文修复补丁校验失败：" + "；".join(patch_errors))
             return
-        final_text = repaired_text if patch_applied else final_text
-        logic_issues = original_logic_issues
+        prose_repaired_text = repaired_text if patch_applied else final_text
+        final_text, logic_patch_errors = _apply_chapter_logic_repair_patches(
+            prose_repaired_text, original_logic_issues, logic_patches
+        )
+        if logic_patch_errors:
+            if self._schedule_transient_chapter_ai_retry(
+                "prose_review",
+                "合并补丁校验失败：" + "；".join(logic_patch_errors),
+                force_retry=True,
+                retry_callback=lambda tab: tab._start_prose_review(
+                    source_final_text,
+                    resumed=True,
+                    transient_retry=True,
+                    validation_feedback="；".join(logic_patch_errors),
+                ),
+            ):
+                return
+            self._fail_memory_sync("合并补丁校验失败：" + "；".join(logic_patch_errors))
+            return
+        logic_patch_applied = final_text != prose_repaired_text
+        any_patch_applied = bool(patch_applied or logic_patch_applied)
+        pending["final_text"] = final_text
+        pending["bundle"] = bundle
+        pending["logic_issues"] = []
+        self._chapter_ai_memory_pending = pending
         blocking = _prose_review_blocking_issues(review, final_text)
         if blocking:
             self._fail_memory_sync("正文审读确认存在未能安全修补的正文异常，已保留恢复检查点")
             return
-        if logic_issues:
-            pending["final_text"] = final_text
-            pending["bundle"] = bundle
-            pending["logic_issues"] = logic_issues
-            self._chapter_ai_memory_pending = pending
-            self._clear_transient_chapter_ai_retry("prose_review")
-            self._start_chapter_logic_repair(final_text, bundle, logic_issues)
-            return
+        if logic_patch_applied:
+            self._log_novel_diagnostic(
+                "chapter_logic_patch_applied",
+                level="info",
+                action="prose_review",
+                issue_count=len(original_logic_issues),
+                before_sha256=self._chapter_ai_checkpoint_hash(prose_repaired_text),
+                after_sha256=self._chapter_ai_checkpoint_hash(final_text),
+                before_chars=len(prose_repaired_text),
+                after_chars=len(final_text),
+            )
         self._clear_transient_chapter_ai_retry("prose_review")
         self.chapter_ai_preview.setPlainText(final_text)
         self._start_memory_finalize(
             final_text,
-            resumed=bool(patch_applied),
-            prose_patch_applied=bool(patch_applied),
+            resumed=bool(any_patch_applied),
+            prose_patch_applied=bool(any_patch_applied),
         )
 
     def _apply_single_prose_review_patch(self, final_text, bundle, action):
@@ -16424,7 +16411,7 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
             "errors": validation_errors,
             "prose_patch_rounds": int(previous_pending.get("prose_patch_rounds", 0) or 0),
             # State repair only repairs outline, summary, facts and memory.
-            # Prose and hard-logic work have their own stages.
+            # Prose review handles both language and hard-logic corrections.
             "logic_audit_required": False,
             "prose_review_required": False,
         }
@@ -16457,115 +16444,6 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
             f"正文终稿已保留，章节资料有{len(validation_errors)}项需修复，正在处理...",
             **worker_kwargs,
         )
-
-    def _start_chapter_logic_repair(
-        self, final_text, bundle, logic_issues, transient_retry=False
-    ):
-        previous_pending = getattr(self, "_chapter_ai_memory_pending", {})
-        previous_pending = previous_pending if isinstance(previous_pending, dict) else {}
-        attempts = int(getattr(self, "_chapter_ai_logic_repair_attempts", 0) or 0) + 1
-        self._chapter_ai_logic_repair_attempts = attempts
-        issues = [deepcopy(item) for item in logic_issues if isinstance(item, dict)][:3]
-        self._chapter_ai_memory_pending = {
-            "chapter_id": self._current_chapter_id(),
-            "stage": "logic_repair",
-            "transaction_id": str(
-                previous_pending.get("transaction_id", "")
-            ) or self._next_novel_diagnostic_request_id("memory-sync"),
-            "final_text": str(final_text or "").strip(),
-            "bundle": deepcopy(bundle) if isinstance(bundle, dict) else {},
-            "errors": [],
-            "logic_audit_required": True,
-            "logic_issues": issues,
-            "prose_patch_rounds": int(
-                previous_pending.get("prose_patch_rounds", 0) or 0
-            ),
-            "prose_review_required": False,
-        }
-        if not issues:
-            self._fail_memory_sync(
-                "终稿逻辑审查仍发现明确矛盾，已停止自动写入，正文保留在恢复检查点中"
-            )
-            return
-        self._store_memory_repair_checkpoint(
-            "logic_repair",
-            final_text,
-            self._chapter_ai_memory_pending["bundle"],
-            logic_issues=issues,
-            repair_attempt=attempts,
-            status="pending",
-        )
-        self._log_novel_diagnostic(
-            "chapter_logic_repair_started",
-            level="warning",
-            action="logic_repair",
-            repair_attempt=attempts,
-            issue_count=len(issues),
-            issue_categories=[str(item.get("category", "") or "") for item in issues],
-            final_text_chars=len(str(final_text or "").strip()),
-            final_text_sha256=self._chapter_ai_checkpoint_hash(final_text),
-        )
-        context = _build_chapter_logic_repair_context(
-            self._ai_project_snapshot(),
-            self.current_chapter_index,
-            final_text,
-            issues,
-        )
-        self.chapter_ai_preview.setPlainText(str(final_text or "").strip())
-        self.chapter_ai_stream_text = ""
-        worker_kwargs = {"transient_retry": True} if transient_retry else {}
-        self._start_chapter_ai_worker(
-            "logic_repair",
-            context,
-            self._chapter_ai_retry_status("logic_repair") if transient_retry else
-            f"终稿审查发现{len(issues)}处有原文证据的逻辑矛盾，正在局部修复...",
-            **worker_kwargs,
-        )
-
-    def _handle_chapter_logic_repair_ready(self, content):
-        pending = getattr(self, "_chapter_ai_memory_pending", {})
-        if not isinstance(pending, dict) or pending.get("chapter_id") != self._current_chapter_id():
-            self._fail_memory_sync("章节已切换，局部逻辑修复结果未应用")
-            return
-        final_text = str(pending.get("final_text", "") or "").strip()
-        issues = pending.get("logic_issues", [])
-        issues = issues if isinstance(issues, list) else []
-        parsed = _parse_chapter_logic_repair_result(content)
-        repaired_text, errors = _apply_chapter_logic_repair_patches(
-            final_text,
-            issues,
-            parsed.get("patches", []) if parsed.get("parsed") else [],
-        )
-        if not parsed.get("parsed"):
-            errors.insert(0, "局部逻辑修复结果无法解析")
-        if errors:
-            if self._schedule_transient_chapter_ai_retry(
-                "logic_repair",
-                "；".join(errors),
-                force_retry=True,
-                retry_callback=lambda tab: tab._start_chapter_logic_repair(
-                    final_text,
-                    pending.get("bundle", {}),
-                    issues,
-                    transient_retry=True,
-                ),
-            ):
-                return
-            self._fail_memory_sync("；".join(errors))
-            return
-        self._log_novel_diagnostic(
-            "chapter_logic_repair_applied",
-            action="logic_repair",
-            repair_attempt=int(getattr(self, "_chapter_ai_logic_repair_attempts", 0) or 0),
-            issue_count=len(issues),
-            before_sha256=self._chapter_ai_checkpoint_hash(final_text),
-            after_sha256=self._chapter_ai_checkpoint_hash(repaired_text),
-            before_chars=len(final_text),
-            after_chars=len(repaired_text),
-        )
-        self.chapter_ai_preview.setPlainText(repaired_text)
-        self._clear_transient_chapter_ai_retry("logic_repair")
-        self._start_memory_finalize(repaired_text)
 
     def _fail_memory_sync(self, message):
         pending = getattr(self, "_chapter_ai_memory_pending", {})
@@ -16616,10 +16494,8 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
             or ""
         )
         repair_stage = ""
-        if failure_action == "prose_review":
+        if failure_action in {"prose_review", "logic_repair"}:
             repair_stage = "prose_review"
-        elif failure_action == "logic_repair" or pending.get("logic_issues"):
-            repair_stage = "logic_repair"
         elif failure_action == "memory_repair":
             repair_stage = "memory_repair"
         elif failure_action == "memory_finalize":
@@ -16639,12 +16515,7 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
                     final_text,
                     pending.get("bundle", {}) if isinstance(pending, dict) else {},
                     validation_errors=pending.get("errors", []) if isinstance(pending, dict) else [],
-                    logic_issues=pending.get("logic_issues", []) if isinstance(pending, dict) else [],
-                    repair_attempt=(
-                        getattr(self, "_chapter_ai_logic_repair_attempts", 0)
-                        if repair_stage == "logic_repair" else
-                        getattr(self, "_chapter_ai_memory_repair_attempts", 0)
-                    ),
+                    repair_attempt=getattr(self, "_chapter_ai_memory_repair_attempts", 0),
                     status="failed",
                     error=str(message or ""),
                 )
@@ -16714,13 +16585,11 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
             "prose_review": "重新启动时会继续正文审读。",
             "memory_finalize": "重新启动时会继续章节资料提取。",
             "memory_repair": "重新启动时会继续状态修复。",
-            "logic_repair": "重新启动时会继续正文逻辑修复。",
         }.get(repair_stage, "重新启动时会继续整理状态。")
         failure_status = {
             "prose_review": "正文审读失败，已保留后台恢复检查点；",
             "memory_finalize": "章节资料提取失败，正文终稿已保留在恢复检查点中；",
             "memory_repair": "章节资料修复失败，正文终稿尚未写入章节，已保留在恢复检查点中；",
-            "logic_repair": "正文逻辑修复失败，终稿已保留在恢复检查点中；",
         }.get(
             repair_stage,
             "正文终稿未写入章节：状态同步失败，已保留后台恢复检查点；",
@@ -16883,6 +16752,27 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
     def _start_chapter_ai_worker(
         self, action, context, status_text="", resume_prefix="", transient_retry=False
     ):
+        workflow_key = CHAPTER_ACTION_WORKFLOW_KEYS.get(str(action or ""))
+        if workflow_key:
+            locked_provider = getattr(self, "_chapter_ai_base_provider", None)
+            locked_model = str(getattr(self, "_chapter_ai_base_model", "") or "").strip()
+            if not locked_provider or not locked_model:
+                locked_provider = getattr(self, "_chapter_ai_provider", None)
+                locked_model = str(getattr(self, "_chapter_ai_model", "") or "").strip()
+            fallback = (
+                (locked_provider, locked_model, "")
+                if locked_provider and locked_model else None
+            )
+            provider, model, error = self._novel_ai_selection_for_workflow(
+                workflow_key, fallback
+            )
+            if error:
+                self._set_chapter_ai_actions_enabled(True)
+                self.set_status_tip(f"AI 写作失败：{error}")
+                self._show_chapter_ai_failure(error)
+                return
+            self._chapter_ai_provider = provider
+            self._chapter_ai_model = model
         self.set_chapter_ai_panel_expanded(True)
         self._status_begin_workflow("chapter_ai")
         chapter_id = self._current_chapter_id()
@@ -17298,17 +17188,33 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
             self._set_chapter_ai_actions_enabled(True)
             self._show_chapter_ai_failure("请先选择一个章节。")
             return
+        locked_provider = getattr(self, "_chapter_ai_base_provider", None)
+        locked_model = str(getattr(self, "_chapter_ai_base_model", "") or "").strip()
+        if not locked_provider or not locked_model:
+            locked_provider = getattr(self, "_chapter_ai_provider", None)
+            locked_model = str(getattr(self, "_chapter_ai_model", "") or "").strip()
         if (
             getattr(self, "_auto_expand_all_active", False)
-            and isinstance(getattr(self, "_chapter_ai_provider", None), dict)
-            and getattr(self, "_chapter_ai_provider", None)
-            and str(getattr(self, "_chapter_ai_model", "") or "").strip()
+            and isinstance(locked_provider, dict)
+            and locked_provider
+            and locked_model
         ):
-            provider = self._chapter_ai_provider
-            model = self._chapter_ai_model
+            provider = locked_provider
+            model = locked_model
             error = ""
+            self._chapter_ai_base_provider = provider
+            self._chapter_ai_base_model = model
         else:
-            provider, model, error = self._current_novel_ai_selection()
+            default_selection = self._current_novel_ai_selection()
+            provider, model, error = self._novel_ai_selection_for_workflow(
+                "prose_expansion", default_selection
+            )
+            if default_selection[0] and default_selection[1] and not default_selection[2]:
+                self._chapter_ai_base_provider = default_selection[0]
+                self._chapter_ai_base_model = default_selection[1]
+            elif not error:
+                self._chapter_ai_base_provider = provider
+                self._chapter_ai_base_model = model
         if error:
             self._set_chapter_ai_actions_enabled(True)
             self.set_ai_settings_expanded(True)
@@ -17422,14 +17328,14 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
                     self._chapter_ai_memory_pending["errors"],
                 )
             else:
-                # Resume the same three-retry stage budget after an explicit
-                # user restart; do not silently create a separate allowance.
-                resume_attempt = stored_attempt if 0 < stored_attempt <= _CHAPTER_AI_MAX_RETRIES else 0
-                self._chapter_ai_logic_repair_attempts = max(0, resume_attempt - 1)
-                self._start_chapter_logic_repair(
+                # Legacy logic-repair checkpoints resume through the combined
+                # review request; no independent logic-repair worker remains.
+                self._start_prose_review(
                     final_text,
-                    bundle,
-                    self._chapter_ai_memory_pending["logic_issues"],
+                    resumed=True,
+                    prose_patch_rounds=int(
+                        repair_checkpoint.get("prose_patch_rounds", 0) or 0
+                    ),
                 )
             return
         has_committed_marker = self._chapter_has_committed_memory_marker(chapter)
@@ -17544,7 +17450,12 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
                 return
             self._start_chapter_ai_sequence()
             return
-        provider, model, error = self._current_novel_ai_selection()
+        default_selection = self._current_novel_ai_selection()
+        workflow_key = CHAPTER_ACTION_WORKFLOW_KEYS.get(str(action or ""))
+        provider, model, error = (
+            self._novel_ai_selection_for_workflow(workflow_key, default_selection)
+            if workflow_key else default_selection
+        )
         if error:
             self.set_ai_settings_expanded(True)
             self.set_status_tip(f"AI 写作失败：{error}")
@@ -17552,6 +17463,12 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
             return
         self._chapter_ai_provider = provider
         self._chapter_ai_model = model
+        if default_selection[0] and default_selection[1] and not default_selection[2]:
+            self._chapter_ai_base_provider = default_selection[0]
+            self._chapter_ai_base_model = default_selection[1]
+        else:
+            self._chapter_ai_base_provider = provider
+            self._chapter_ai_base_model = model
         self._start_chapter_context_build(
             action,
             "direct",
@@ -17689,18 +17606,12 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
             "memory_finalize",
             "memory_reconcile",
             "memory_repair",
-            "logic_repair",
             "style_profile",
             "style_baseline",
             "style_sheet",
             "style_sheet_merge",
             "style_persona",
             "style_cards",
-            "style_rules",
-            "style_finalize",
-            "style_audit",
-            "style_rewrite",
-            "style_plot_extract",
         }:
             return False
         if action == "draft" and bool(getattr(self, "_chapter_ai_style_workflow_active", False)):
@@ -17722,58 +17633,6 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
         self.chapter_ai_preview.insertPlainText(piece)
         bar = self.chapter_ai_preview.verticalScrollBar()
         bar.setValue(bar.maximum())
-
-    def _maybe_retry_draft_for_style(self, action, final_text):
-        if action != "draft" or getattr(self, "_chapter_ai_style_retry_attempted", False):
-            return False
-        project = self._ai_project_snapshot()
-        style_reference = str(project.get("style_reference", "") or "").strip()
-        if not style_reference:
-            return False
-        original_context = str(getattr(self, "_chapter_ai_last_context", "") or "")
-        output_target = _style_output_target_from_context(original_context)
-        reasons = _style_draft_mismatch_reasons(style_reference, final_text, output_target)
-        if not reasons or not original_context:
-            return False
-        repair_context = _build_style_rewrite_context(
-            original_context,
-            final_text,
-            reasons,
-            style_reference=style_reference,
-            output_target=output_target,
-        )
-        self._chapter_ai_style_retry_attempted = True
-        self._chapter_ai_style_fallback_text = str(final_text or "").strip()
-        self._chapter_ai_resume_prefix = ""
-        self.chapter_ai_stream_text = ""
-        self.chapter_ai_preview.clear()
-        self._start_chapter_ai_worker(
-            "draft",
-            repair_context,
-            "首次正文与风格样本偏差较大，正在自动重写一次...",
-        )
-        return True
-
-    def _select_style_final_text(self, initial, revised, bundle, validate_memory=True):
-        initial = str(initial or "").strip()
-        revised = str(revised or "").strip()
-        selected = initial
-        if revised and _style_candidate_rank(
-            self._chapter_ai_style_reference, revised, self._chapter_ai_style_output_target
-        ) <= _style_candidate_rank(
-            self._chapter_ai_style_reference, initial, self._chapter_ai_style_output_target
-        ):
-            selected = revised
-        if (
-            validate_memory
-            and selected == initial
-            and revised
-            and isinstance(getattr(self, "current_project", None), dict)
-        ):
-            initial_errors = self._memory_bundle_validation_errors(initial, bundle)
-            if initial_errors and not self._memory_bundle_validation_errors(revised, bundle):
-                selected = revised
-        return selected
 
     def _apply_style_final_result(self, final_text, bundle, memory_validated=False):
         text = str(final_text or "").strip()
@@ -17941,7 +17800,7 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
         if final_text and self._chapter_ai_output_is_user_facing(action):
             self.chapter_ai_preview.setPlainText(final_text)
         if getattr(self, "_chapter_ai_stop_requested_by_user", False):
-            if action in {"prose_review", "memory_finalize", "memory_repair", "memory_reconcile", "logic_repair"}:
+            if action in {"prose_review", "memory_finalize", "memory_repair", "memory_reconcile"}:
                 pending = getattr(self, "_chapter_ai_memory_pending", {})
                 kept_final = str(pending.get("final_text", "") or "").strip() if isinstance(pending, dict) else ""
                 if kept_final:
@@ -17950,8 +17809,6 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
                 self.set_status_tip(
                     ("正文审读已中止，终稿已保留在预览和恢复检查点中；"
                      if action == "prose_review" else
-                     "正文逻辑修复已中止，终稿已保留在预览和恢复检查点中；"
-                     if action == "logic_repair" else
                      "章节资料提取已中止，正文终稿已保留在预览和恢复检查点中；"
                      if action == "memory_finalize" else
                      "章节资料修复已中止，正文终稿已保留在预览和恢复检查点中；"
@@ -17970,9 +17827,6 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
             return
         if action == "memory_repair":
             self._handle_memory_repair_ready(final_text)
-            return
-        if action == "logic_repair":
-            self._handle_chapter_logic_repair_ready(final_text)
             return
         if action == "memory_reconcile":
             self._handle_memory_reconciliation_ready(final_text)
@@ -18023,11 +17877,6 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
             self._persist_style_profile(reference_hash, final_text)
             self._start_style_profiled_draft()
             return
-        if action == "style_rules" and getattr(self, "_chapter_ai_style_workflow_active", False):
-            self._clear_transient_chapter_ai_retry(action)
-            self._chapter_ai_style_rules = final_text
-            self._start_style_draft_with_rules()
-            return
         if action == "draft":
             # Both single-chapter expansion and automatic expansion use this
             # same transaction boundary: draft -> memory_finalize -> commit.
@@ -18037,143 +17886,6 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
             # the ordinary preview-apply path.
             self._stage_chapter_ai_draft_for_memory_finalize(final_text)
             return
-        if action == "style_finalize" and getattr(self, "_chapter_ai_style_workflow_active", False):
-            bundle = _parse_style_finalize_result(final_text)
-            initial = str(getattr(self, "_chapter_ai_style_candidate", "") or "").strip()
-            revised = str(bundle.get("text", "") or "").strip()
-            if not bundle.get("parsed"):
-                rescue_candidate = revised or initial
-                if self._schedule_transient_chapter_ai_retry(
-                    "style_finalize",
-                    "终稿审校结果无法解析或缺少验收内容",
-                    force_retry=True,
-                    retry_callback=lambda tab: tab._start_style_candidate_finalize(
-                        rescue_candidate,
-                        rescue=True,
-                        gate_errors=["终稿审校结果无法解析或缺少验收内容"],
-                        transient_retry=True,
-                    ),
-                ):
-                    return
-                self.on_chapter_ai_failed("终稿审校结果无法解析或缺少验收内容")
-                return
-            if not revised and not initial:
-                if self._schedule_transient_chapter_ai_retry(
-                    "style_finalize",
-                    "终稿审校没有返回可用正文",
-                    force_retry=True,
-                    retry_callback=lambda tab: tab._start_style_candidate_finalize(
-                        initial,
-                        rescue=True,
-                        gate_errors=["终稿审校没有返回可用正文"],
-                        transient_retry=True,
-                    ),
-                ):
-                    return
-                self.on_chapter_ai_failed("终稿审校没有返回可用正文")
-                return
-            execution = str(getattr(self, "_chapter_ai_style_execution", "") or "").strip()
-            selected = (
-                revised or initial
-                if execution else
-                self._select_style_final_text(initial, revised, bundle, validate_memory=False)
-            )
-            acceptance_project = self._ai_project_snapshot()
-            acceptance_chapter_index = int(getattr(self, "current_chapter_index", 0) or 0)
-            selected_errors = _style_finalize_acceptance_errors(
-                execution,
-                selected,
-                bundle.get("acceptance", {}),
-                self._chapter_ai_style_reference,
-                self._chapter_ai_style_output_target,
-                project=acceptance_project,
-                chapter_index=acceptance_chapter_index,
-                style_plan=str(getattr(self, "_chapter_ai_style_plan", "") or ""),
-                profile_text=str(getattr(self, "_chapter_ai_style_profile", "") or ""),
-            )
-            if selected_errors and revised and selected != revised:
-                revised_errors = _style_finalize_acceptance_errors(
-                    execution,
-                    revised,
-                    bundle.get("acceptance", {}),
-                    self._chapter_ai_style_reference,
-                    self._chapter_ai_style_output_target,
-                    project=acceptance_project,
-                    chapter_index=acceptance_chapter_index,
-                    style_plan=str(getattr(self, "_chapter_ai_style_plan", "") or ""),
-                    profile_text=str(getattr(self, "_chapter_ai_style_profile", "") or ""),
-                )
-                if not revised_errors:
-                    selected = revised
-                    selected_errors = []
-            if (
-                selected_errors
-                and int(getattr(self, "_chapter_ai_style_finalize_count", 0) or 0) >= 2
-                and initial
-            ):
-                previous_errors = [
-                    str(value or "").strip()
-                    for value in getattr(self, "_chapter_ai_style_pending_reasons", [])
-                    if str(value or "").strip()
-                ]
-                previous_hard_errors = [
-                    value for value in previous_errors
-                    if _style_finalize_error_is_hard(value)
-                ]
-                current_hard_errors = [
-                    value for value in selected_errors
-                    if _style_finalize_error_is_hard(value)
-                ]
-                if current_hard_errors and not previous_hard_errors:
-                    selected = initial
-                    selected_errors = previous_errors
-            if selected_errors:
-                hard_errors = [
-                    value for value in selected_errors
-                    if _style_finalize_error_is_hard(value)
-                ]
-                style_observation_errors = [
-                    value for value in selected_errors if value not in hard_errors
-                ]
-                if style_observation_errors:
-                    self._log_novel_diagnostic(
-                        "style_structure_drift_observed",
-                        level="info",
-                        chapter_id=self._current_chapter_id(),
-                        observations=style_observation_errors,
-                        repair_triggered=False,
-                    )
-                self._chapter_ai_style_pending_reasons = list(selected_errors)
-                if hard_errors:
-                    rescue_candidate = revised or initial
-                    rescue_gate_errors = list(hard_errors)
-                    if self._schedule_transient_chapter_ai_retry(
-                        "style_finalize",
-                        "终稿验收未通过：" + "；".join(hard_errors[:6]),
-                        force_retry=True,
-                        retry_callback=lambda tab: tab._start_style_candidate_finalize(
-                            rescue_candidate,
-                            rescue=True,
-                            gate_errors=rescue_gate_errors,
-                            transient_retry=True,
-                        ),
-                    ):
-                        return
-                    self.on_chapter_ai_failed(
-                        "终稿硬验收未通过：" + "；".join(hard_errors[:6])
-                    )
-                    return
-            self._chapter_ai_style_final_bundle = bundle
-            self._chapter_ai_style_retry_attempted = True
-            self._chapter_ai_style_fallback_text = ""
-            self.chapter_ai_preview.setPlainText(selected)
-            self._clear_transient_chapter_ai_retry("style_finalize")
-            self._start_prose_review(selected)
-            return
-        if self._maybe_retry_draft_for_style(action, final_text):
-            return
-        if action == "draft":
-            self._chapter_ai_style_fallback_text = ""
         labels = {
             "outline": "提纲",
             "draft": "正文",
@@ -18261,7 +17973,7 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
         if retry_scheduled:
             return
         if getattr(self, "_auto_expand_all_active", False) and action not in {
-            "style_profile", "style_rules", "memory_reconcile"
+            "style_profile", "memory_reconcile"
         }:
             self._stop_auto_expand_all(
                 f"自动扩写已停止：第{self.current_chapter_index + 1}章生成失败，请检查后继续。"
@@ -18278,7 +17990,6 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
             self.chapter_ai_stream_text = ""
             self._chapter_ai_resume_prefix = ""
             self._chapter_ai_style_workflow_active = False
-            self._chapter_ai_style_fallback_text = ""
             self._chapter_ai_style_execution = ""
             self._chapter_ai_style_plan = ""
             self._set_partial_chapter_ai_preview_state(False)
@@ -18302,35 +18013,13 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
             self._chapter_ai_style_profile = ""
             self._start_style_profiled_draft()
             return
-        if action == "style_rules" and getattr(self, "_chapter_ai_style_workflow_active", False):
-            self._chapter_ai_style_rules = ""
-            self._start_style_draft_with_rules()
-            return
         if action == "memory_reconcile":
             self._apply_memory_reconciliation_fallback(
                 "边界语义对账调用失败，已保留原本通过校验的状态包等待下次对账：" + clean_error_text(err)
             )
             return
-        if action in {"prose_review", "memory_finalize", "memory_repair", "logic_repair"}:
+        if action in {"prose_review", "memory_finalize", "memory_repair"}:
             self._fail_memory_sync(clean_error_text(err))
-            return
-        if action in {"style_finalize", "style_audit", "style_rewrite", "style_plot_extract"} and getattr(self, "_chapter_ai_style_workflow_active", False):
-            candidate = str(getattr(self, "_chapter_ai_style_candidate", "") or "").strip()
-            self.chapter_ai_preview.setPlainText(candidate)
-            self._chapter_ai_style_workflow_active = False
-            self._set_partial_chapter_ai_preview_state(False)
-            self._reset_chapter_ai_sequence()
-            self.set_status_tip(
-                f"文风流程失败，候选正文仅保留在预览，未写入章节：{clean_error_text(err)[:100]}"
-            )
-            return
-        style_fallback = str(getattr(self, "_chapter_ai_style_fallback_text", "") or "").strip()
-        if action == "draft" and style_fallback:
-            self.chapter_ai_preview.setPlainText(style_fallback)
-            self._chapter_ai_style_fallback_text = ""
-            self._set_partial_chapter_ai_preview_state(True, action)
-            self._reset_chapter_ai_sequence()
-            self.set_status_tip("风格自动重写失败，已保留首次正文预览，可检查后决定是否应用。")
             return
         output_is_user_facing = self._chapter_ai_output_is_user_facing(action)
         kept_preview = self.chapter_ai_stream_text.strip() if output_is_user_facing else ""
@@ -19601,6 +19290,7 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
             self._current_novel_ai_selection,
             parent=self,
             draft_id=draft_id,
+            ai_selection_for_step=self._wizard_ai_selection_for_step,
         )
         self._creation_wizard_dialogs[draft_id] = dialog
         dialog.draft_saved.connect(
@@ -20033,7 +19723,9 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
             self._clear_volume_two_pending()
             self.set_status_tip("上一卷已切换或发生变化，已停止本卷创作意图分析。")
             return
-        provider, model, error = self._current_novel_ai_selection()
+        provider, model, error = self._novel_ai_selection_for_workflow(
+            "volume_continuation"
+        )
         if error:
             self._set_volume_two_running(False)
             self.set_ai_settings_expanded(True)
@@ -20239,7 +19931,9 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
             self.set_status_tip("已恢复上一卷交接摘要，等待填写本卷要求。")
             self._show_volume_two_setup_dialog()
             return
-        provider, model, error = self._current_novel_ai_selection()
+        provider, model, error = self._novel_ai_selection_for_workflow(
+            "volume_continuation"
+        )
         if error:
             self.set_ai_settings_expanded(True)
             QMessageBox.warning(self, "无法创建新卷续写", error)
@@ -20322,7 +20016,9 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
             self._clear_volume_two_pending()
             self.set_status_tip("上一卷已切换或发生变化，已停止本卷框架生成。")
             return
-        provider, model, error = self._current_novel_ai_selection()
+        provider, model, error = self._novel_ai_selection_for_workflow(
+            "volume_continuation"
+        )
         if error:
             self._clear_volume_two_pending()
             self.set_ai_settings_expanded(True)
@@ -20397,7 +20093,9 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
         if not self._volume_two_parent_is_current():
             self._clear_volume_two_pending()
             return
-        provider, model, error = self._current_novel_ai_selection()
+        provider, model, error = self._novel_ai_selection_for_workflow(
+            "volume_continuation"
+        )
         if error:
             self._set_volume_two_running(False)
             self._show_volume_two_framework_dialog(
@@ -21744,16 +21442,10 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
             "style_sheet_merge": "文风档案合并",
             "style_persona": "作者人格",
             "style_cards": "原文片段库",
-            "style_rules": "本章文风规则",
-            "style_finalize": "终稿补救",
-            "style_audit": "文风审校",
-            "style_rewrite": "定向重写",
-            "style_plot_extract": "剧情事实整理",
             "prose_review": "正文审读修补",
             "memory_finalize": "章节资料提取",
             "memory_reconcile": "十章边界对账",
             "memory_repair": "状态修复",
-            "logic_repair": "逻辑局部修复",
             "outline": "章节提纲",
             "summary": "摘要/关键事实",
             "script_to_novel": "剧本转小说",
@@ -21803,11 +21495,11 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
             ("章节资料修复失败", "章节资料修复失败", "memory_repair_failed"),
             ("章节资料修复已中止", "章节资料修复已中止", "memory_repair_aborted"),
             ("状态修复已中止", "状态修复已中止", "memory_repair_aborted"),
-            ("逻辑局部修复已中止", "逻辑局部修复已中止", "logic_repair_aborted"),
+            ("逻辑局部修复已中止", "正文审读已中止", "prose_review_aborted"),
             ("正文终稿未写入章节", "状态同步失败", "memory_failed"),
             ("AI 写作失败", "生成失败", "generation_failed"),
             ("状态整理已中止", "状态整理已中止", "memory_aborted"),
-            ("正文逻辑修复已中止", "逻辑修复已中止", "logic_repair_aborted"),
+            ("正文逻辑修复已中止", "正文审读已中止", "prose_review_aborted"),
             ("AI 辅助生成已中止", "生成已中止", "generation_aborted"),
             ("章节规划生成已中止", "规划已中止", "plan_aborted"),
             ("章节规划已全部生成", "规划完成", "plan_complete"),
@@ -21822,7 +21514,7 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
             (("章节资料提取",), "章节资料提取", "memory_finalize"),
             (("状态修复",), "状态修复", "memory_repair"),
             (("十章边界对账",), "十章边界对账", "memory_reconcile"),
-            (("正文逻辑修复", "逻辑局部修复"), "逻辑局部修复", "logic_repair"),
+            (("正文逻辑修复", "逻辑局部修复"), "正文审读修补", "prose_review"),
         )
         if any(marker in value for marker in ("未通过", "自动重试", "秒后自动重试")):
             for markers, label, key in retry_stage_patterns:
@@ -21838,20 +21530,14 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
             (("合并作者写作档案",), "文风档案合并", "style_sheet_merge"),
             (("作者人格",), "作者人格", "style_persona"),
             (("功能型原文片段库", "原文片段库"), "原文片段库", "style_cards"),
-            (("本章专用文风规则", "本章文风规则"), "本章文风规则", "style_rules"),
             (("正文直写", "文风档案已载入", "正在直接扩写正文"), "正文直写", "draft"),
-            (("终稿补救",), "终稿补救", "style_finalize_rescue"),
-            (("审校并修订正文终稿", "专门审校并修订正文终稿", "仿写终稿"), "终稿补救", "style_finalize"),
-            (("独立审校", "文风审校"), "文风审校", "style_audit"),
-            (("定向重写", "自动重写一次"), "定向重写", "style_rewrite"),
-            (("剧情事实",), "剧情事实整理", "style_plot_extract"),
             # Extraction messages may mention the completed review. Match
             # them before the broader "正文审读" pattern below.
             (("资料提取", "提取章节摘要", "提取摘要、关键事实和长期记忆", "整理摘要、关键事实和长期记忆", "章节资料"), "章节资料提取", "memory_finalize"),
             (("正文审读", "审读并修补正文语义", "正文语义"), "正文审读修补", "prose_review"),
             (("边界语义对账", "十章对账"), "十章边界对账", "memory_reconcile"),
             (("状态修复", "修复本章摘要", "正在修复"), "状态修复", "memory_repair"),
-            (("逻辑矛盾", "局部修复正文逻辑", "逻辑局部修复"), "逻辑局部修复", "logic_repair"),
+            (("逻辑矛盾", "局部修复正文逻辑", "逻辑局部修复"), "正文审读修补", "prose_review"),
             (("章节提纲", "补提纲"), "章节提纲", "outline"),
             (("摘要/关键事实", "补摘要", "提炼摘要"), "摘要/关键事实", "summary"),
             (("准备下一章",), "准备下一章", "next_chapter"),
@@ -22062,13 +21748,10 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
             "prose_review": (10, 78, 5000),
             "memory_finalize": (10, 78, 6000),
             "memory_repair": (80, 90, 5000),
-            "logic_repair": (80, 90, 3500),
             "memory_reconcile": (90, 97, 3500),
             "summary": (10, 88, 3000),
             "outline": (10, 88, 1600),
             "draft": (10, 78, 10000),
-            "style_finalize": (10, 78, 8000),
-            "style_rewrite": (10, 78, 8000),
         }
         start, end, estimated_chars = ranges.get(code, (10, 78, 6000))
         try:

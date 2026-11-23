@@ -561,7 +561,7 @@ def default_config():
             "resolution": "720p",
         },
         "agent": {"provider_id": "", "model": ""},
-        "novel": {"provider_id": "", "model": ""},
+        "novel": {"provider_id": "", "model": "", "workflow_models": {}},
         "blender": {"path": "", "width": "1280", "height": "720"},
     }
 
@@ -649,6 +649,19 @@ def normalize_config(cfg):
     cfg["agent"].setdefault("model", "")
     cfg["novel"].setdefault("provider_id", cfg["agent"].get("provider_id", ""))
     cfg["novel"].setdefault("model", cfg["agent"].get("model", ""))
+    if not isinstance(cfg["novel"].get("workflow_models"), dict):
+        cfg["novel"]["workflow_models"] = {}
+    else:
+        cfg["novel"]["workflow_models"] = {
+            str(key): {
+                "provider_id": str(value.get("provider_id", "") or "").strip(),
+                "model": str(value.get("model", "") or "").strip(),
+            }
+            for key, value in cfg["novel"]["workflow_models"].items()
+            if isinstance(value, dict)
+            and str(value.get("provider_id", "") or "").strip()
+            and str(value.get("model", "") or "").strip()
+        }
     cfg["novel"].setdefault("candidate_analysis_concurrency", 3)
     cfg["novel"].setdefault("read_aloud_rate", "+0%")
     cfg["blender"].setdefault("path", "")
@@ -785,28 +798,19 @@ _NOVEL_WRITING_REASONING_ACTIONS = {
     "style_sheet",
     "style_sheet_merge",
     "style_cards",
-    "style_semantic_vocabulary",
-    "style_voice_cards",
-    "style_technique_cards",
-    "style_runtime_voice_pack",
     "style_persona",
-    "style_rules",
-    "style_finalize",
-    "style_audit",
-    "style_rewrite",
-    "style_plot_extract",
+    "prose_review",
     "memory_finalize",
     "memory_reconcile",
     "memory_repair",
-    "logic_repair",
     "框架分类",
     "章节规划",
 }
 
 
 def novel_reasoning_effort_for_model(model):
-    """Use XHigh for novel tasks, retaining High for Gemini on any transport."""
-    return "high" if "gemini" in str(model or "").strip().lower() else "xhigh"
+    """Use High for every model in the novel-writing pipeline."""
+    return "high"
 
 
 def _reasoning_model_key(model):

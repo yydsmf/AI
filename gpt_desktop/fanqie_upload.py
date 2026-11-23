@@ -80,6 +80,7 @@ FANQIE_EDITOR_SYNC_POLL_MS = 500
 # These checks wait for stable controls, so a slower cadence reduces browser
 # queries without changing any success condition or timeout.
 FANQIE_UI_READY_POLL_MS = 500
+FANQIE_CHAPTER_LIST_READY_TIMEOUT_MS = 8000
 # Controlled input values can take a short time to reach React state.  Keep
 # the first check immediate and use a lower-cost retry cadence afterward.
 FANQIE_INPUT_SYNC_POLL_MS = 500
@@ -1984,7 +1985,9 @@ class _FanqieBrowserSession:
             rf"(?:第\s*){re.escape(chapter_number)}\s*章(?:\D|$)"
         )
 
-        def click_editor_link_in_rows(timeout_ms=0):
+        chapter_row_pattern = re.compile(r"(?:^|\s)第\s*\d+\s*章(?:\D|$)")
+
+        def click_editor_link_in_rows(timeout_ms=0, stop_when_chapter_list_ready=False):
             """Click the edit link in the row whose chapter number matches.
 
             The management page renders only 15 rows initially.  Search
@@ -1996,6 +1999,8 @@ class _FanqieBrowserSession:
             deadline = time.monotonic() + max(0.0, float(timeout_ms) / 1000.0)
             attempted_hrefs = set()
             while True:
+                chapter_list_ready = False
+                target_row_seen = False
                 try:
                     rows = self.page.locator("tr")
                     for index in range(min(rows.count(), 400)):
@@ -2006,8 +2011,11 @@ class _FanqieBrowserSession:
                             text = str(row.inner_text(timeout=1000) or "").strip()
                         except Exception:
                             continue
+                        if chapter_row_pattern.search(text):
+                            chapter_list_ready = True
                         if not number_pattern.search(text):
                             continue
+                        target_row_seen = True
                         links = row.locator("a[href*='/publish/'][href*='modifychapter']")
                         for link_index in range(min(links.count(), 4)):
                             link = links.nth(link_index)
@@ -2041,6 +2049,12 @@ class _FanqieBrowserSession:
                                 return True
                 except Exception:
                     pass
+                if (
+                    stop_when_chapter_list_ready
+                    and chapter_list_ready
+                    and not target_row_seen
+                ):
+                    return False
                 if time.monotonic() >= deadline:
                     return False
                 try:
@@ -2049,13 +2063,49 @@ class _FanqieBrowserSession:
                 except Exception:
                     time.sleep(min(FANQIE_UI_READY_POLL_MS, max(1, int((deadline - time.monotonic()) * 1000))) / 1000.0)
 
-        if click_editor_link_in_rows():
+        if click_editor_link_in_rows(
+            timeout_ms=FANQIE_CHAPTER_LIST_READY_TIMEOUT_MS,
+            stop_when_chapter_list_ready=True,
+        ):
             return True
 
         # The chapter-management page exposes a search trigger instead of
         # loading all chapters at once.  Search by the absolute number and
         # then click only the edit link in the matching result row.
-        if self._click_text(("搜索章节",), exact=True):
+        search_opened = False
+        try:
+            notices = self.page.locator(".byte-popconfirm-wrapper")
+            for index in range(min(notices.count(), 8)):
+                notice = notices.nth(index)
+                if not notice.is_visible():
+                    continue
+                notice_text = str(notice.inner_text(timeout=1000) or "")
+                if "读者纠错" not in notice_text or "我知道了" not in notice_text:
+                    continue
+                acknowledge = notice.get_by_role(
+                    "button", name="我知道了", exact=True
+                )
+                for button_index in range(min(acknowledge.count(), 4)):
+                    button = acknowledge.nth(button_index)
+                    if button.is_visible():
+                        button.click(timeout=3000)
+                        break
+                break
+        except Exception:
+            pass
+        try:
+            search_triggers = self.page.locator(".chapter-search-trigger")
+            for index in range(min(search_triggers.count(), 4)):
+                trigger = search_triggers.nth(index)
+                if trigger.is_visible():
+                    trigger.click(timeout=5000)
+                    search_opened = True
+                    break
+        except Exception:
+            pass
+        if not search_opened:
+            search_opened = self._click_text(("搜索章节",), exact=True)
+        if search_opened:
             search_selectors = (
                 "input[placeholder='输入章节名称或章节号']",
                 "input[placeholder*='章节名称']",

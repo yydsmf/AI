@@ -1630,10 +1630,10 @@ class NovelWritingStateTests(unittest.TestCase):
             "gpt_desktop.novel_writing_tab.time.time", side_effect=[1000.0, 1012.0]
         ):
             tab._track_status_message("文风档案已载入，正在直接扩写正文...")
-            tab._chapter_ai_running_action = "style_finalize"
-            tab._track_status_message("正文已生成，正在专门审校并修订正文终稿...")
+            tab._chapter_ai_running_action = "prose_review"
+            tab._track_status_message("正在审读并修补正文...")
 
-        self.assertEqual(tab._status_stage_label, "终稿补救")
+        self.assertEqual(tab._status_stage_label, "正文审读修补")
         self.assertEqual(len(tab._status_history), 1)
         self.assertEqual(tab._status_history[0]["label"], "正文直写")
         self.assertEqual(tab._status_history[0]["scope"], "第1章《祭坛醒来》")
@@ -1644,7 +1644,6 @@ class NovelWritingStateTests(unittest.TestCase):
 
     def test_status_action_labels_cover_long_form_pipeline(self):
         self.assertEqual(NovelWritingTab._status_action_label("draft"), "正文直写")
-        self.assertEqual(NovelWritingTab._status_action_label("style_finalize"), "终稿补救")
         self.assertEqual(NovelWritingTab._status_action_label("prose_review"), "正文审读修补")
         self.assertEqual(NovelWritingTab._status_action_label("memory_finalize"), "章节资料提取")
         self.assertEqual(NovelWritingTab._status_action_label("memory_reconcile"), "十章边界对账")
@@ -5395,38 +5394,6 @@ class NovelWritingStateTests(unittest.TestCase):
                     self.assertNotIn("outline", started)
                     self.assertNotIn("summary", started)
 
-    def test_fragmented_style_draft_triggers_one_automatic_rewrite(self):
-        reference = "\n".join(
-            (f"样本第{i}段，" + "人物关系与事情缘由在连续叙述里逐步展开。" * 5)
-            for i in range(20)
-        )
-        fragmented = "\n".join(f"短句{i}。" for i in range(180))
-        tab = NovelWritingTab.__new__(NovelWritingTab)
-        tab.chapter_ai_preview = _FakePlainTextEdit(fragmented)
-        tab.chapter_ai_stream_text = fragmented
-        tab._chapter_ai_resume_prefix = ""
-        tab._chapter_ai_style_retry_attempted = False
-        tab._chapter_ai_style_fallback_text = ""
-        tab._chapter_ai_last_context = (
-            "【当前章节】\n剧情资料。\n\n【风格锁定规则】\n动态规则。\n\n【正文风格参考】\n" + reference
-        )
-        tab._ai_project_snapshot = lambda: {"style_reference": reference}
-        started = []
-        tab._start_chapter_ai_worker = lambda action, context, status_text="", resume_prefix="": started.append(
-            (action, context, status_text)
-        )
-
-        retried = tab._maybe_retry_draft_for_style("draft", fragmented)
-
-        self.assertTrue(retried)
-        self.assertTrue(tab._chapter_ai_style_retry_attempted)
-        self.assertEqual(tab._chapter_ai_style_fallback_text, fragmented)
-        self.assertEqual(tab.chapter_ai_preview.toPlainText(), "")
-        self.assertEqual(started[0][0], "draft")
-        self.assertIn("【风格验收未通过：本次必须重写】", started[0][1])
-        self.assertIn("正在自动重写一次", started[0][2])
-        self.assertFalse(tab._maybe_retry_draft_for_style("draft", fragmented))
-
     def test_style_workflow_builds_full_sheet_then_runs_direct_draft_and_state_finalize(self):
         reference = "\n".join(
             (f"样本第{i}段，" + "人物关系和前因后果继续展开。" * 5)
@@ -5451,15 +5418,12 @@ class NovelWritingStateTests(unittest.TestCase):
         tab._chapter_ai_style_profile_cache_hash = ""
         tab._chapter_ai_style_profile_cache_text = ""
         tab._chapter_ai_style_workflow_active = False
-        tab._chapter_ai_style_rewrite_count = 0
-        tab._chapter_ai_style_finalize_count = 0
         tab._chapter_ai_style_local_reasons = []
         tab._chapter_ai_style_reference_hash = ""
         tab._chapter_ai_style_cache_entry = {}
         tab._chapter_ai_style_build_unit_index = -1
         tab._chapter_ai_style_combined_sheet = ""
         tab._chapter_ai_style_persona = ""
-        tab._chapter_ai_style_rules = ""
         tab._ai_project_snapshot = lambda: tab.current_project
         tab.set_chapter_ai_panel_expanded = lambda _expanded: None
         statuses = []
@@ -5518,7 +5482,7 @@ class NovelWritingStateTests(unittest.TestCase):
         self.assertIn(candidate, started[-1][1])
         self.assertNotIn("【仿写终稿任务】", started[-1][1])
         normal_actions = [item[0] for item in started if item[0] in {
-            "style_rules", "draft", "style_finalize", "prose_review", "memory_finalize"
+            "draft", "prose_review", "memory_finalize"
         }]
         self.assertEqual(normal_actions, ["draft", "prose_review"])
 
@@ -5645,368 +5609,6 @@ class NovelWritingStateTests(unittest.TestCase):
         self.assertEqual(snapshot["style_profile_cache"], {})
         self.assertEqual(tab.current_project["style_reference"], "仍需保留的项目样本。")
 
-    def test_style_finalize_starts_prose_review_before_memory_extraction(self):
-        reference = "\n".join("样本连续叙述人物关系和事情缘由，并把信息自然放在段落中。" for _ in range(70))
-        initial = "\n".join("初稿连续叙述人物关系和事情缘由，并把信息自然放在段落中。" for _ in range(70))
-        revised = "\n".join("终稿连续叙述人物关系和事情缘由，并把信息自然放在段落中。" for _ in range(70))
-        tab = NovelWritingTab.__new__(NovelWritingTab)
-        chapter = _new_chapter(0)
-        tab.current_project = {
-            "chapters": [chapter],
-            "characters": [],
-            "lore": [],
-            "foreshadow_items": [],
-            "long_form_memory": {"schema_version": "2", "revision": 0},
-        }
-        tab.current_chapter_index = 0
-        tab.chapter_ai_preview = _FakePlainTextEdit("")
-        tab.chapter_ai_stream_text = ""
-        tab.chapter_text = _FakePlainTextEdit("")
-        tab.chapter_outline = _FakePlainTextEdit("原规划提纲")
-        tab.chapter_summary = _FakePlainTextEdit("")
-        tab.chapter_key_facts = _FakePlainTextEdit("")
-        tab._chapter_ai_resume_prefix = ""
-        tab._chapter_ai_stop_requested_by_user = False
-        tab._chapter_ai_style_workflow_active = True
-        tab._chapter_ai_style_reference = reference
-        tab._chapter_ai_style_candidate = initial
-        tab._chapter_ai_style_output_target = 0
-        tab._chapter_ai_style_finalize_count = 1
-        tab._chapter_ai_sequence_started_outline = "原规划提纲"
-        tab._chapter_ai_memory_pending = {}
-        tab._chapter_ai_memory_finalize_attempted = False
-        tab.set_status_tip = lambda _text: None
-        tab._ai_project_snapshot = lambda: deepcopy(tab.current_project)
-        started = []
-        tab._start_chapter_ai_worker = lambda action, context, status_text="", resume_prefix="": started.append(
-            (action, context, status_text)
-        )
-        terminal = (
-            f"【终稿正文】\n<NOVEL_PROSE_START>\n{revised}\n<NOVEL_PROSE_END>\n\n"
-            "【终稿验收】\n"
-            '{"previous_chapter_repetition_check":true,"logic_continuity_check":true}'
-        )
-
-        tab.on_chapter_ai_ready("style_finalize", terminal)
-
-        self.assertEqual([item[0] for item in started], ["prose_review"])
-        self.assertIn("【正文审读规则与真实例句】", started[0][1])
-        self.assertIn("【最终正文】", started[0][1])
-        self.assertIn(revised, started[0][1])
-        self.assertEqual(tab.chapter_text.toPlainText(), "")
-        self.assertEqual(tab.chapter_outline.toPlainText(), "原规划提纲")
-        self.assertEqual(tab.chapter_summary.toPlainText(), "")
-        self.assertEqual(tab._chapter_ai_memory_pending["final_text"], revised)
-        self.assertFalse(tab._chapter_ai_memory_finalize_attempted)
-        checkpoint = tab.current_project["chapters"][0]["ai_generation_checkpoint"]
-        self.assertEqual(checkpoint["stage"], "prose_review")
-        self.assertEqual(checkpoint["final_text"], revised)
-        self.assertEqual(checkpoint["base_memory_revision"], 0)
-
-    def test_style_finalize_retries_once_when_plot_evidence_is_incomplete(self):
-        reference = "\n".join(
-            f"样本第{index}段连续说明人物行动和事情结果。"
-            for index in range(40)
-        )
-        body_lines = [
-            f"正文第{index}段继续推进人物行动和事情结果。"
-            for index in range(38)
-        ]
-        body_lines[5] = "赵明进入仓库，并在墙后找到了暗格。"
-        body_lines[28] = "暗格打开以后，里面只剩下半页账册。"
-        revised = "\n".join(body_lines)
-        tab = NovelWritingTab.__new__(NovelWritingTab)
-        chapter = _new_chapter(0)
-        chapter["outline"] = "赵明进入仓库找到暗格，发现半页账册。"
-        tab.current_project = {
-            "meta": {},
-            "chapters": [chapter],
-            "characters": [],
-            "lore": [],
-            "foreshadow_items": [],
-            "long_form_memory": {"schema_version": "2", "revision": 0},
-        }
-        tab.current_chapter_index = 0
-        tab.chapter_ai_preview = _FakePlainTextEdit("")
-        tab.chapter_ai_stream_text = ""
-        tab._chapter_ai_style_workflow_active = True
-        tab._chapter_ai_style_reference = reference
-        tab._chapter_ai_style_candidate = revised
-        tab._chapter_ai_style_output_target = len(revised)
-        tab._chapter_ai_style_finalize_count = 1
-        tab._chapter_ai_style_execution = (
-            "1. 赵明进入仓库并找到暗格。\n"
-            "2. 暗格内只有半页账册。\n"
-            "静默继承边界：旧案卷宗仍由赵明保管。"
-        )
-        tab._chapter_ai_style_original_context = "【当前章节】\n仓库调查。"
-        tab._chapter_ai_style_profile = ""
-        tab._chapter_ai_style_plan = ""
-        tab._chapter_ai_style_cards = []
-        tab._chapter_ai_style_pending_reasons = []
-        tab._ai_project_snapshot = lambda: deepcopy(tab.current_project)
-        started = []
-        tab._start_chapter_ai_worker = lambda action, context, status_text="", resume_prefix="": started.append(
-            (action, context, status_text)
-        )
-        terminal = (
-            f"【终稿正文】\n<NOVEL_PROSE_START>\n{revised}\n<NOVEL_PROSE_END>\n\n"
-            "【终稿验收】\n"
-            '{"beat_evidence":[{"beat":1,"evidence_quote":'
-            '"赵明进入仓库，并在墙后找到了暗格"}],'
-            '"previous_chapter_repetition_check":true,'
-            '"paragraph_structure_check":true}'
-        )
-
-        tab.on_chapter_ai_ready("style_finalize", terminal)
-
-        self.assertEqual([item[0] for item in started], ["prose_review"])
-        self.assertEqual(tab._chapter_ai_style_finalize_count, 1)
-        self.assertEqual(tab._chapter_ai_style_pending_reasons, [])
-
-    def test_style_finalize_severe_structure_mismatch_triggers_one_api_rescue(self):
-        reference = "\n".join(
-            "样本用连续段落说明人物判断、现场变化和下一步行动。" * 3
-            for _ in range(35)
-        )
-        revised_lines = [f"短段{index}。" for index in range(180)]
-        revised_lines[40] = "赵明核完账册，确认封签已经断裂。"
-        revised = "\n".join(revised_lines)
-        tab = NovelWritingTab.__new__(NovelWritingTab)
-        chapter = _new_chapter(0)
-        chapter["outline"] = "赵明核对账册并确认封签断裂。"
-        tab.current_project = {
-            "meta": {},
-            "chapters": [chapter],
-            "characters": [],
-            "lore": [],
-            "foreshadow_items": [],
-            "long_form_memory": {"schema_version": "2", "revision": 0},
-        }
-        tab.current_chapter_index = 0
-        tab.chapter_ai_preview = _FakePlainTextEdit("")
-        tab.chapter_ai_stream_text = ""
-        tab.chapter_text = _FakePlainTextEdit("")
-        tab.chapter_outline = _FakePlainTextEdit(chapter["outline"])
-        tab.chapter_summary = _FakePlainTextEdit("")
-        tab.chapter_key_facts = _FakePlainTextEdit("")
-        tab._chapter_ai_style_workflow_active = True
-        tab._chapter_ai_style_reference = reference
-        tab._chapter_ai_style_candidate = revised
-        tab._chapter_ai_style_output_target = len(revised)
-        tab._chapter_ai_style_finalize_count = 1
-        tab._chapter_ai_style_execution = "1. 赵明核对账册并确认封签断裂。"
-        tab._chapter_ai_style_original_context = "【当前章节】\n核对账册。"
-        tab._chapter_ai_style_profile = ""
-        tab._chapter_ai_style_plan = ""
-        tab._chapter_ai_style_cards = []
-        tab._chapter_ai_style_pending_reasons = []
-        tab._chapter_ai_sequence_started_outline = chapter["outline"]
-        tab._chapter_ai_memory_pending = {}
-        tab._chapter_ai_memory_finalize_attempted = False
-        tab._ai_project_snapshot = lambda: deepcopy(tab.current_project)
-        started = []
-        tab._start_chapter_ai_worker = lambda action, context, status_text="", resume_prefix="": started.append(
-            (action, context, status_text)
-        )
-        acceptance = json.dumps({
-            "beat_evidence": [{
-                "beat": 1,
-                "evidence_quote": "赵明核完账册，确认封签已经断裂",
-            }],
-            "previous_chapter_repetition_check": True,
-            "logic_continuity_check": True,
-            "paragraph_structure_check": True,
-        }, ensure_ascii=False)
-
-        tab.on_chapter_ai_ready(
-            "style_finalize",
-            f"【终稿正文】\n<NOVEL_PROSE_START>\n{revised}\n<NOVEL_PROSE_END>\n\n【终稿验收】\n{acceptance}",
-        )
-
-        self.assertEqual([item[0] for item in started], ["prose_review"])
-        self.assertEqual(tab._chapter_ai_style_finalize_count, 1)
-        self.assertTrue(any(
-            "段落" in item or "短段" in item
-            for item in tab._chapter_ai_style_pending_reasons
-        ))
-
-    def test_style_finalize_structure_rank_does_not_trigger_extra_api_rescue(self):
-        reference = "\n".join(
-            "样本用连续段落说明人物判断、现场变化和下一步行动。" * 3
-            for _ in range(35)
-        )
-        initial_lines = [
-            "初稿用连续段落说明人物判断、现场变化和下一步行动。" * 3
-            for _ in range(35)
-        ]
-        initial_lines[10] = "赵明核完账册，确认封签已经断裂，随后把证据收回手边。" * 3
-        initial = "\n".join(initial_lines)
-        revised_lines = [f"短段{index}。" for index in range(180)]
-        revised_lines[40] = "赵明核完账册，确认封签已经断裂。"
-        revised = "\n".join(revised_lines)
-        chapter = _new_chapter(0)
-        tab = NovelWritingTab.__new__(NovelWritingTab)
-        tab.current_project = {
-            "meta": {},
-            "chapters": [chapter],
-            "characters": [],
-            "lore": [],
-            "foreshadow_items": [],
-            "long_form_memory": {"schema_version": "2", "revision": 0},
-        }
-        tab.current_chapter_index = 0
-        tab.chapter_ai_preview = _FakePlainTextEdit("")
-        tab.chapter_ai_stream_text = ""
-        tab._chapter_ai_style_workflow_active = True
-        tab._chapter_ai_style_reference = reference
-        tab._chapter_ai_style_candidate = initial
-        tab._chapter_ai_style_output_target = len(initial)
-        tab._chapter_ai_style_finalize_count = 1
-        tab._chapter_ai_style_execution = "1. 赵明核对账册并确认封签断裂。"
-        tab._chapter_ai_style_original_context = "【当前章节】\n核对账册。"
-        tab._chapter_ai_style_profile = ""
-        tab._chapter_ai_style_plan = ""
-        tab._chapter_ai_style_cards = []
-        tab._chapter_ai_style_pending_reasons = []
-        tab._ai_project_snapshot = lambda: deepcopy(tab.current_project)
-        started = []
-        tab._start_chapter_ai_worker = lambda action, context, status_text="", resume_prefix="": started.append(
-            (action, context, status_text)
-        )
-        acceptance = json.dumps({
-            "beat_evidence": [{
-                "beat": 1,
-                "evidence_quote": "赵明核完账册，确认封签已经断裂",
-            }],
-            "previous_chapter_repetition_check": True,
-            "logic_continuity_check": True,
-            "paragraph_structure_check": True,
-        }, ensure_ascii=False)
-
-        tab.on_chapter_ai_ready(
-            "style_finalize",
-            f"【终稿正文】\n<NOVEL_PROSE_START>\n{revised}\n<NOVEL_PROSE_END>\n\n【终稿验收】\n{acceptance}",
-        )
-
-        self.assertEqual([item[0] for item in started], ["prose_review"])
-        self.assertEqual(tab._chapter_ai_style_finalize_count, 1)
-
-    def test_style_finalize_does_not_retry_for_missing_conditional_voice_scenes(self):
-        reference = "样本文风包含人物口语、冲突接话和日常喜剧。" * 80
-        revised = (
-            "赵明把账册按回桌上。\n\n"
-            "“不是，你真当我看不懂这点把戏？”\n\n"
-            "对面的人顿时噎住。"
-        )
-        tab = NovelWritingTab.__new__(NovelWritingTab)
-        chapter = _new_chapter(0)
-        chapter["outline"] = "赵明拒绝对方索要账册。"
-        tab.current_project = {
-            "meta": {},
-            "chapters": [chapter],
-            "characters": [],
-            "lore": [],
-            "foreshadow_items": [],
-            "long_form_memory": {"schema_version": "2", "revision": 0},
-        }
-        tab.current_chapter_index = 0
-        tab.chapter_ai_preview = _FakePlainTextEdit("")
-        tab.chapter_ai_stream_text = ""
-        tab._chapter_ai_style_workflow_active = True
-        tab._chapter_ai_style_reference = reference
-        tab._chapter_ai_style_candidate = revised
-        tab._chapter_ai_style_output_target = len(revised)
-        tab._chapter_ai_style_finalize_count = 1
-        tab._chapter_ai_style_execution = "1. 赵明拒绝对方索要账册。"
-        tab._chapter_ai_style_original_context = "【当前章节】\n赵明保护账册。"
-        tab._chapter_ai_style_profile = ""
-        tab._chapter_ai_style_plan = "【固定人物声纹基线｜每章必执行】人物对白、冲突声纹、日常口语与喜剧。"
-        tab._chapter_ai_style_cards = []
-        tab._chapter_ai_style_pending_reasons = []
-        tab._ai_project_snapshot = lambda: deepcopy(tab.current_project)
-        started = []
-        tab._start_chapter_ai_worker = lambda action, context, status_text="", resume_prefix="": started.append(
-            (action, context, status_text)
-        )
-        acceptance = json.dumps({
-            "beat_evidence": [{
-                "beat": 1,
-                "evidence_quote": "赵明把账册按回桌上",
-            }],
-            "previous_chapter_repetition_check": True,
-            "logic_continuity_check": True,
-            "paragraph_structure_check": True,
-            "role_voice_attribution_check": True,
-        }, ensure_ascii=False)
-
-        tab.on_chapter_ai_ready(
-            "style_finalize",
-            f"【终稿正文】\n<NOVEL_PROSE_START>\n{revised}\n<NOVEL_PROSE_END>\n\n【终稿验收】\n{acceptance}",
-        )
-
-        self.assertEqual([item[0] for item in started], ["prose_review"])
-        self.assertNotIn("人物对白声纹没有终稿证据", started[0][1])
-        self.assertNotIn("日常口语与喜剧没有终稿证据", started[0][1])
-        self.assertEqual(tab._chapter_ai_style_finalize_count, 1)
-
-    def test_style_finalize_extreme_dialogue_ratio_triggers_one_api_rescue(self):
-        reference = "\n".join(
-            f"人物观察第{index}处现场变化，并把判断落实为下一步行动。"
-            for index in range(70)
-        )
-        revised_lines = [
-            f"“第{index}项已经核完，请继续登记下一项结果。”"
-            for index in range(70)
-        ]
-        revised_lines[10] = "赵明核完账册，确认封签已经断裂。"
-        revised = "\n".join(revised_lines)
-        chapter = _new_chapter(0)
-        tab = NovelWritingTab.__new__(NovelWritingTab)
-        tab.current_project = {
-            "meta": {},
-            "chapters": [chapter],
-            "characters": [],
-            "lore": [],
-            "foreshadow_items": [],
-            "long_form_memory": {"schema_version": "2", "revision": 0},
-        }
-        tab.current_chapter_index = 0
-        tab.chapter_ai_preview = _FakePlainTextEdit("")
-        tab.chapter_ai_stream_text = ""
-        tab._chapter_ai_style_workflow_active = True
-        tab._chapter_ai_style_reference = reference
-        tab._chapter_ai_style_candidate = revised
-        tab._chapter_ai_style_output_target = len(revised)
-        tab._chapter_ai_style_finalize_count = 1
-        tab._chapter_ai_style_execution = "1. 赵明核对账册并确认封签断裂。"
-        tab._chapter_ai_style_original_context = "【当前章节】\n核对账册。"
-        tab._chapter_ai_style_profile = ""
-        tab._chapter_ai_style_plan = ""
-        tab._chapter_ai_style_cards = []
-        tab._chapter_ai_style_pending_reasons = []
-        tab._ai_project_snapshot = lambda: deepcopy(tab.current_project)
-        started = []
-        tab._start_chapter_ai_worker = lambda action, context, status_text="", resume_prefix="": started.append(
-            (action, context, status_text)
-        )
-        tab._start_memory_finalize = lambda text: started.append(("memory_finalize", text, ""))
-        acceptance = json.dumps({
-            "beat_evidence": [{
-                "beat": 1,
-                "evidence_quote": "赵明核完账册，确认封签已经断裂",
-            }],
-            "previous_chapter_repetition_check": True,
-            "logic_continuity_check": True,
-            "paragraph_structure_check": True,
-        }, ensure_ascii=False)
-        response = f"【终稿正文】\n<NOVEL_PROSE_START>\n{revised}\n<NOVEL_PROSE_END>\n\n【终稿验收】\n{acceptance}"
-
-        tab.on_chapter_ai_ready("style_finalize", response)
-
-        self.assertEqual([item[0] for item in started], ["prose_review"])
-        self.assertEqual(tab._chapter_ai_style_finalize_count, 1)
-
     def test_chapter_sequence_resumes_valid_memory_checkpoint_without_rewriting_body(self):
         chapter = _new_chapter(0)
         chapter["outline"] = "原规划提纲"
@@ -6102,7 +5704,7 @@ class NovelWritingStateTests(unittest.TestCase):
         self.assertEqual(started[0][2], ["state_reconciliation.checked必须为true"])
         self.assertEqual(tab.current_project["chapters"][0]["ai_generation_checkpoint"]["stage"], "memory_repair")
 
-    def test_chapter_sequence_resumes_logic_repair_checkpoint_directly(self):
+    def test_legacy_logic_repair_checkpoint_resumes_combined_prose_review(self):
         chapter = _new_chapter(0)
         chapter["outline"] = "原规划提纲"
         chapter["memory_sync_status"] = "failed"
@@ -6149,17 +5751,16 @@ class NovelWritingStateTests(unittest.TestCase):
             status="failed",
         )
         started = []
-        tab._start_chapter_logic_repair = lambda *args: started.append(args)
+        tab._start_prose_review = lambda text, **kwargs: started.append((text, kwargs))
         tab._start_memory_finalize = lambda *_args, **_kwargs: self.fail(
-            "逻辑修复检查点不应重新进入状态整理"
+            "旧逻辑修复检查点应先进入合并后的正文审读"
         )
 
         tab._start_chapter_ai_sequence()
 
         self.assertEqual(len(started), 1)
         self.assertEqual(started[0][0], final_text)
-        self.assertEqual(started[0][1], bundle)
-        self.assertEqual(started[0][2], [issue])
+        self.assertTrue(started[0][1]["resumed"])
         self.assertEqual(tab.current_project["chapters"][0]["ai_generation_checkpoint"]["stage"], "logic_repair")
 
     def test_stale_repair_checkpoint_restarts_state_finalize_for_existing_body(self):
@@ -6396,12 +5997,12 @@ class NovelWritingStateTests(unittest.TestCase):
         self.assertEqual(completions, [True])
         self.assertEqual([item[0] for item in started], ["memory_finalize"])
 
-    def test_prose_review_hard_logic_issue_starts_local_repair_before_memory_extraction(self):
+    def test_prose_review_applies_hard_logic_patch_before_memory_extraction(self):
         chapter = _new_chapter(0)
         tab = NovelWritingTab.__new__(NovelWritingTab)
         tab.current_project = {"chapters": [chapter]}
         tab.current_chapter_index = 0
-        final_text = "两扇屏风被撤下。\n采买管事扑向屏风边缘。"
+        final_text = "她抬头看向门外，风从走廊尽头吹来。\n两扇屏风被撤下。\n采买管事扑向屏风边缘。"
         tab._chapter_ai_memory_pending = {
             "chapter_id": chapter["id"],
             "final_text": final_text,
@@ -6410,15 +6011,15 @@ class NovelWritingStateTests(unittest.TestCase):
         }
         tab._log_novel_diagnostic = lambda *_args, **_kwargs: None
         tab._clear_transient_chapter_ai_retry = lambda *_args, **_kwargs: None
-        started = []
-        tab._start_chapter_logic_repair = lambda text, bundle, issues: started.append(
-            (text, bundle, issues)
-        )
-        tab._start_memory_repair = lambda *_args, **_kwargs: self.fail(
-            "有效逻辑审查不应进入状态格式修复"
-        )
+        tab._store_memory_finalize_checkpoint = lambda *_args, **_kwargs: None
+        tab.chapter_ai_preview = _FakePlainTextEdit(final_text)
+        finalized = []
+        tab._start_memory_finalize = lambda text, **kwargs: finalized.append((text, kwargs))
+        failures = []
+        tab._fail_memory_sync = lambda message: failures.append(message)
+        tab._schedule_transient_chapter_ai_retry = lambda *_args, **_kwargs: False
         tab._memory_bundle_validation_errors = lambda *_args, **_kwargs: self.fail(
-            "发现硬矛盾后不应校验将被丢弃的旧正文状态"
+            "正文逻辑修补后应直接进入章节资料整理"
         )
         result = json.dumps({
             "logic_audit": {
@@ -6432,18 +6033,33 @@ class NovelWritingStateTests(unittest.TestCase):
                 }],
             },
             "prose_review": {"checked": True, "issues": []},
-            "repair_patches": [],
-            "outline": "1. 屏风被撤下。",
-            "summary": "管事试图逃走。",
-            "key_facts": ["屏风已经撤下。"],
-            "long_form_memory": {"schema_version": 2},
+            "repair_patches": [{
+                "before": "她抬头看向门外，风从走廊尽头吹来。",
+                "after": "她抬头望向门外，风从走廊尽头吹来。",
+                "reason": "局部搭配调整",
+            }, {
+                "before": "两扇屏风被撤下",
+                "after": "两扇屏风被搬走",
+                "reason": "普通修补不得覆盖逻辑审计证据",
+            }],
+            "logic_repair_patches": [{
+                "issue_index": 1,
+                "original_quote": "采买管事扑向屏风边缘",
+                "replacement_text": "采买管事扑向后门",
+            }],
         }, ensure_ascii=False)
 
         tab._handle_prose_review_ready(result)
 
-        self.assertEqual(len(started), 1)
-        self.assertEqual(started[0][0], final_text)
-        self.assertEqual(started[0][2][0]["category"], "object_state")
+        self.assertEqual(failures, [])
+        self.assertEqual(
+            finalized,
+            [("她抬头望向门外，风从走廊尽头吹来。\n两扇屏风被撤下。\n采买管事扑向后门。", {
+                "resumed": True,
+                "prose_patch_applied": True,
+            })],
+        )
+        self.assertEqual(tab.chapter_ai_preview.toPlainText(), finalized[0][0])
 
     def test_memory_finalize_extracts_data_without_review_response_fields(self):
         chapter = _new_chapter(0)
@@ -6621,14 +6237,12 @@ class NovelWritingStateTests(unittest.TestCase):
         tab._store_memory_finalize_checkpoint = lambda *_args, **_kwargs: None
         finalized = []
         tab._start_memory_finalize = lambda text, **kwargs: finalized.append((text, kwargs))
-        tab._start_chapter_logic_repair = lambda *_args, **_kwargs: self.fail(
-            "无逻辑矛盾时不应进入逻辑修复"
-        )
 
         tab._handle_prose_review_ready(json.dumps({
             "logic_audit": {"checked": True, "issues": []},
             "prose_review": {"checked": True, "issues": ["明确语言问题"]},
             "repair_patches": [{"before": original, "after": repaired, "reason": "句意不清"}],
+            "logic_repair_patches": [],
         }, ensure_ascii=False))
 
         self.assertEqual(finalized, [(repaired, {"resumed": True, "prose_patch_applied": True})])
@@ -6734,6 +6348,7 @@ class NovelWritingStateTests(unittest.TestCase):
                 }],
             },
             "repair_patches": [],
+            "logic_repair_patches": [],
             "outline": "她看向门外。",
             "summary": "她看向门外。",
             "key_facts": ["她看向门外。"],
@@ -6743,46 +6358,6 @@ class NovelWritingStateTests(unittest.TestCase):
         self.assertEqual(len(failures), 1)
         self.assertIn("未能安全修补", failures[0])
         self.assertEqual(chapter.get("text", ""), "")
-
-    def test_local_logic_repair_restarts_independent_memory_finalize(self):
-        chapter = _new_chapter(0)
-        tab = NovelWritingTab.__new__(NovelWritingTab)
-        tab.current_project = {"chapters": [chapter]}
-        tab.current_chapter_index = 0
-        final_text = "两扇屏风被撤下。\n采买管事扑向屏风边缘。"
-        issue = {
-            "severity": "major",
-            "category": "object_state",
-            "earlier_quote": "两扇屏风被撤下",
-            "later_quote": "采买管事扑向屏风边缘",
-            "explanation": "屏风已经撤走，后文不能继续扑向屏风。",
-        }
-        tab._chapter_ai_memory_pending = {
-            "chapter_id": chapter["id"],
-            "final_text": final_text,
-            "bundle": {},
-            "logic_issues": [issue],
-        }
-        tab._chapter_ai_logic_repair_attempts = 1
-        tab.chapter_ai_preview = _FakePlainTextEdit(final_text)
-        tab._log_novel_diagnostic = lambda *_args, **_kwargs: None
-        failures = []
-        tab._fail_memory_sync = lambda message: failures.append(message)
-        restarted = []
-        tab._start_memory_finalize = lambda text: restarted.append(text)
-        response = json.dumps({
-            "patches": [{
-                "issue_index": 1,
-                "original_quote": "采买管事扑向屏风边缘",
-                "replacement_text": "采买管事扑向后门",
-            }],
-        }, ensure_ascii=False)
-
-        tab._handle_chapter_logic_repair_ready(response)
-
-        self.assertEqual(failures, [])
-        self.assertEqual(restarted, ["两扇屏风被撤下。\n采买管事扑向后门。"])
-        self.assertEqual(tab.chapter_ai_preview.toPlainText(), restarted[0])
 
     def test_tenth_chapter_valid_memory_starts_optional_semantic_reconciliation(self):
         chapters = [_new_chapter(index) for index in range(10)]
@@ -7026,59 +6601,6 @@ class NovelWritingStateTests(unittest.TestCase):
         self.assertEqual(stopped, [])
         self.assertEqual(len(fallback), 1)
         self.assertIn("已保留原本通过校验的状态包等待下次对账", fallback[0])
-
-    def test_style_finalize_selects_revised_body_when_only_it_matches_memory_evidence(self):
-        chapter = _new_chapter(0)
-        tab = NovelWritingTab.__new__(NovelWritingTab)
-        tab.current_project = {
-            "chapters": [chapter],
-            "characters": [],
-            "lore": [],
-            "foreshadow_items": [],
-            "long_form_memory": {"schema_version": "2", "revision": 0},
-        }
-        tab.current_chapter_index = 0
-        initial = "赵明站在门口观察四周。" * 80
-        revised = initial + ("他继续确认周围情况。" * 120) + "赵明亲手取出旧案卷宗。"
-        tab._chapter_ai_style_reference = initial
-        tab._chapter_ai_style_output_target = len(initial)
-        bundle = {
-            "outline": "赵明取出旧案卷宗。",
-            "summary": "赵明取得旧案卷宗。",
-            "key_facts": "赵明已经取得旧案卷宗。",
-            "memory_update": {
-                "schema_version": 2,
-                "base_revision": 0,
-                "state_patch": {},
-                "state_retirements": {},
-                "fact_updates": [{
-                    "operation": "add",
-                    "key": "NF1",
-                    "scope": "object:old_case_file:ownership",
-                    "fact": "赵明已经取得旧案卷宗",
-                    "evidence_quote": "赵明亲手取出旧案卷宗",
-                }],
-                **self._strict_memory_controls(["NF1"], [{
-                    "event": "赵明取得旧案卷宗",
-                    "category": "key_object",
-                    "evidence_quote": "赵明亲手取出旧案卷宗",
-                    "storage": {
-                        "fact_refs": ["NF1"], "character_refs": [], "lore_refs": [],
-                        "foreshadow_refs": [], "object_keys": [], "conflict_refs": [],
-                        "task_refs": [],
-                    },
-                }]),
-                "record_updates": {"characters": [], "lore": []},
-                "foreshadow_updates": [],
-                "current_chapter_character_refs": [],
-                "stage_archive": None,
-                "next_chapter_memory": {},
-            },
-        }
-
-        selected = tab._select_style_final_text(initial, revised, bundle)
-
-        self.assertEqual(selected, revised)
 
     def test_invalid_style_memory_starts_repair_and_commits_once_after_valid_result(self):
         chapter = _new_chapter(0)
@@ -7819,70 +7341,6 @@ class NovelWritingStateTests(unittest.TestCase):
         self.assertEqual(button.text, "扩写正文并补提纲和摘要")
         self.assertIn("丢弃未完成预览", button.tooltip)
 
-    def test_transient_style_finalize_failure_schedules_retry_without_stopping_sequence(self):
-        chapter = _new_chapter(0)
-        tab = NovelWritingTab.__new__(NovelWritingTab)
-        tab.current_project = {"chapters": [chapter]}
-        tab.current_chapter_index = 0
-        tab._chapter_ai_running_action = "style_finalize"
-        tab._chapter_ai_running_context = "同一份终稿审校上下文"
-        tab._chapter_ai_running_status_text = "正在执行终稿审校..."
-        tab._chapter_ai_running_chapter_id = chapter["id"]
-        tab._chapter_ai_transient_retry_counts = {}
-        tab._chapter_ai_transient_retry_pending = False
-        tab._chapter_ai_transient_retry_token = 0
-        tab._chapter_ai_stop_requested_by_user = False
-        tab._chapter_ai_style_workflow_active = True
-        tab._chapter_ai_sequence_active = True
-        tab._auto_expand_all_active = True
-        statuses = []
-        scheduled = []
-        tab.set_status_tip = lambda text: statuses.append(text)
-
-        with patch(
-            "gpt_desktop.novel_writing_tab.QTimer.singleShot",
-            side_effect=lambda delay, callback: scheduled.append((delay, callback)),
-        ):
-            tab.on_chapter_ai_failed("Upstream request failed")
-
-        self.assertTrue(tab._chapter_ai_sequence_active)
-        self.assertTrue(tab._auto_expand_all_active)
-        self.assertTrue(tab._chapter_ai_transient_retry_pending)
-        self.assertEqual(scheduled[0][0], 10000)
-        self.assertIn("自动重试", statuses[-1])
-
-    def test_transient_style_finalize_retry_reuses_same_action_and_context(self):
-        chapter = _new_chapter(0)
-        tab = NovelWritingTab.__new__(NovelWritingTab)
-        tab.current_project = {"chapters": [chapter]}
-        tab.current_chapter_index = 0
-        tab._chapter_ai_running_context = "不能重建的终稿审校上下文"
-        tab._chapter_ai_running_status_text = "正在执行终稿审校..."
-        tab._chapter_ai_running_chapter_id = chapter["id"]
-        tab._chapter_ai_transient_retry_counts = {}
-        tab._chapter_ai_transient_retry_pending = False
-        tab._chapter_ai_transient_retry_token = 0
-        tab._chapter_ai_stop_requested_by_user = False
-        tab._chapter_ai_style_workflow_active = True
-        tab.writing_worker = None
-        tab.set_status_tip = lambda _text: None
-        started = []
-        tab._start_chapter_ai_worker = lambda action, context, status="", **kwargs: started.append(
-            (action, context, status, kwargs)
-        )
-        scheduled = []
-
-        with patch(
-            "gpt_desktop.novel_writing_tab.QTimer.singleShot",
-            side_effect=lambda delay, callback: scheduled.append((delay, callback)),
-        ):
-            self.assertTrue(tab._schedule_transient_chapter_ai_retry("style_finalize", "timeout"))
-            scheduled[0][1]()
-
-        self.assertEqual(started[0][0], "style_finalize")
-        self.assertEqual(started[0][1], "不能重建的终稿审校上下文")
-        self.assertTrue(started[0][3]["transient_retry"])
-
     def test_transient_chapter_ai_retry_is_capped_at_three_with_fixed_delays(self):
         chapter = _new_chapter(0)
         tab = NovelWritingTab.__new__(NovelWritingTab)
@@ -7898,13 +7356,13 @@ class NovelWritingStateTests(unittest.TestCase):
         tab.set_status_tip = lambda _text: None
 
         with patch("gpt_desktop.novel_writing_tab.QTimer.singleShot") as single_shot:
-            self.assertTrue(tab._schedule_transient_chapter_ai_retry("style_finalize", "接口错误 503"))
+            self.assertTrue(tab._schedule_transient_chapter_ai_retry("memory_repair", "接口错误 503"))
             tab._chapter_ai_transient_retry_pending = False
-            self.assertTrue(tab._schedule_transient_chapter_ai_retry("style_finalize", "接口错误 503"))
+            self.assertTrue(tab._schedule_transient_chapter_ai_retry("memory_repair", "接口错误 503"))
             tab._chapter_ai_transient_retry_pending = False
-            self.assertTrue(tab._schedule_transient_chapter_ai_retry("style_finalize", "接口错误 503"))
+            self.assertTrue(tab._schedule_transient_chapter_ai_retry("memory_repair", "接口错误 503"))
             tab._chapter_ai_transient_retry_pending = False
-            self.assertFalse(tab._schedule_transient_chapter_ai_retry("style_finalize", "接口错误 503"))
+            self.assertFalse(tab._schedule_transient_chapter_ai_retry("memory_repair", "接口错误 503"))
 
         self.assertEqual(single_shot.call_count, 3)
         self.assertEqual([call.args[0] for call in single_shot.call_args_list], [10000, 20000, 30000])
@@ -7952,17 +7410,17 @@ class NovelWritingStateTests(unittest.TestCase):
         error = "AI 没有返回有效内容。 finish_reason=stop"
 
         with patch("gpt_desktop.novel_writing_tab.QTimer.singleShot") as single_shot:
-            self.assertTrue(tab._schedule_transient_chapter_ai_retry("style_finalize", error))
+            self.assertTrue(tab._schedule_transient_chapter_ai_retry("memory_repair", error))
             tab._chapter_ai_transient_retry_pending = False
-            self.assertTrue(tab._schedule_transient_chapter_ai_retry("style_finalize", error))
+            self.assertTrue(tab._schedule_transient_chapter_ai_retry("memory_repair", error))
             tab._chapter_ai_transient_retry_pending = False
-            self.assertTrue(tab._schedule_transient_chapter_ai_retry("style_finalize", error))
+            self.assertTrue(tab._schedule_transient_chapter_ai_retry("memory_repair", error))
             tab._chapter_ai_transient_retry_pending = False
-            self.assertFalse(tab._schedule_transient_chapter_ai_retry("style_finalize", error))
+            self.assertFalse(tab._schedule_transient_chapter_ai_retry("memory_repair", error))
 
         self.assertEqual(single_shot.call_count, 3)
         self.assertEqual([call.args[0] for call in single_shot.call_args_list], [10000, 20000, 30000])
-        self.assertIn("终稿补救未通过", statuses[0])
+        self.assertIn("状态修复未通过", statuses[0])
         self.assertIn("（1/3）", statuses[0])
 
     def test_oversized_memory_output_uses_same_three_retry_budget(self):
@@ -8090,7 +7548,7 @@ class NovelWritingStateTests(unittest.TestCase):
         tab = NovelWritingTab.__new__(NovelWritingTab)
         tab._chapter_ai_stop_requested_by_user = False
 
-        self.assertFalse(tab._schedule_transient_chapter_ai_retry("style_finalize", "返回格式无法解析"))
+        self.assertFalse(tab._schedule_transient_chapter_ai_retry("memory_repair", "返回格式无法解析"))
 
     def test_clearing_failed_draft_preview_keeps_full_rewrite_button(self):
         chapter = _new_chapter(0)

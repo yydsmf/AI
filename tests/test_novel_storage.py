@@ -1,6 +1,7 @@
 import os
 import hashlib
 import json
+import re
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -10,6 +11,33 @@ from gpt_desktop.core import load_json_file, save_json_file
 
 
 class NovelStorageTests(unittest.TestCase):
+    def test_builtin_style_profiles_include_manual_dialogue_samples(self):
+        with patch.object(novel_storage, "NOVEL_STYLE_LIBRARY_FILE", ""):
+            profiles = novel_storage.load_style_profile_library()
+        self.assertEqual(len(profiles), 2)
+        for profile in profiles:
+            with self.subTest(profile=profile["name"]):
+                female = profile["name"].startswith("女频")
+                samples = profile["cache_entry"]["dialogue_samples"]
+                self.assertEqual(len(samples), 29 if female else 21)
+                for sample in samples:
+                    self.assertNotRegex(sample, r"(?m)^第\d+章|见原文行号|原文范围：|【(?!医生】)")
+                bodies = [re.sub(r"\s+|〔略去中间内容〕|〔原文跨章〕", "", sample) for sample in samples]
+                self.assertEqual(sum(map(len, bodies)), 10500 if female else 16348)
+                self.assertEqual(max(map(len, bodies)), 1130 if female else 2530)
+
+    def test_builtin_dialogue_samples_replace_stale_project_cache_values(self):
+        profiles = novel_storage.load_style_profile_library()
+        for profile in profiles:
+            reference_hash = profile["reference_hash"]
+            expected = profile["cache_entry"]["dialogue_samples"]
+            updated = novel_storage._attach_builtin_style_dialogue_samples(
+                reference_hash,
+                {"profile": "existing profile", "dialogue_samples": ["old partial sample"]},
+            )
+            self.assertEqual(updated["profile"], "existing profile")
+            self.assertEqual(updated["dialogue_samples"], expected)
+
     def test_empty_stopped_raw_output_does_not_replace_existing_response(self):
         with tempfile.TemporaryDirectory() as tmp:
             old_dir = novel_storage.NOVEL_RAW_OUTPUT_DIR
@@ -514,10 +542,6 @@ class NovelStorageTests(unittest.TestCase):
                         continue
                     self.assertGreater(len(item.get("style_reference", "")), 20000)
                     self.assertEqual(item.get("cache_entry", {}).get("status"), "complete")
-                    self.assertEqual(
-                        item.get("cache_entry", {}).get("style_archive_schema"),
-                        "semantic_voice_v4",
-                    )
             finally:
                 novel_storage.NOVEL_STYLE_LIBRARY_FILE = old_library
 

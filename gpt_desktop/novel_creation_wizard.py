@@ -6959,7 +6959,14 @@ class NovelCreationWizardDialog(QDialog):
 
     draft_saved = Signal(str)
 
-    def __init__(self, ai_selection, project_name_hint="", parent=None, draft_id=""):
+    def __init__(
+        self,
+        ai_selection,
+        project_name_hint="",
+        parent=None,
+        draft_id="",
+        ai_selection_for_step=None,
+    ):
         super().__init__(parent)
         # macOS keeps the minimize control disabled for a child QDialog even
         # when WindowMinimizeButtonHint is present. Treat the wizard as an
@@ -6986,6 +6993,9 @@ class NovelCreationWizardDialog(QDialog):
             maximum_height=1080,
         )
         self.ai_selection = ai_selection if callable(ai_selection) else (lambda: (None, "", "请选择模型。"))
+        self.ai_selection_for_step = (
+            ai_selection_for_step if callable(ai_selection_for_step) else None
+        )
         self.project_name_hint = _as_text(project_name_hint)
         self.draft_id = _as_text(draft_id) or _new_creation_wizard_draft_id()
         self.created_at = ""
@@ -8874,7 +8884,10 @@ class NovelCreationWizardDialog(QDialog):
                 if stage_index < first_missing:
                     stage_index = first_missing
         state = self._generation_state(step)
-        provider, model, error = self.ai_selection()
+        if self.ai_selection_for_step is not None:
+            provider, model, error = self.ai_selection_for_step(step)
+        else:
+            provider, model, error = self.ai_selection()
         if error:
             QMessageBox.warning(self, "新建向导", error)
             return

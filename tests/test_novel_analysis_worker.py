@@ -12,7 +12,6 @@ from gpt_desktop.novel_utils import (
     _build_style_execution_context,
     _grounded_prose_contract,
     _new_chapter,
-    _parse_style_finalize_result,
     _prose_dialogue_naturalness_guidance,
     _prose_scene_grounding_guidance,
     _prose_language_accuracy_guidance,
@@ -41,9 +40,6 @@ class NovelAnalysisWorkerTests(unittest.TestCase):
         for action, marker in (
             ("draft", "【小说正文直写】"),
             ("draft", ""),
-            ("style_rewrite", ""),
-            ("style_rewrite", "【正文风格参考】\n作者样本。"),
-            ("style_finalize", "【终稿编辑任务】"),
             ("script_to_novel", ""),
         ):
             for in_context in (False, True):
@@ -68,9 +64,6 @@ class NovelAnalysisWorkerTests(unittest.TestCase):
                     self.assertNotIn("不必每句出现", combined)
                     self.assertNotIn("不为增加数量而硬加", combined)
                     self.assertNotIn("不得为了展示文风硬塞口语", combined)
-                    if action == "style_rewrite" and not marker:
-                        self.assertIn("小说正文修订编辑", combined)
-                        self.assertNotIn("章节策划助手", combined)
                     if "【正文风格参考】\n" in marker:
                         self.assertIn("优先调用完整样本中", combined)
                         self.assertNotIn("对白结合人物身份、关系和现场情绪自然使用语气词", combined)
@@ -91,6 +84,7 @@ class NovelAnalysisWorkerTests(unittest.TestCase):
         self.assertIn("直接核对字面句意是否表达人物本意", combined)
         self.assertIn("对白按人物身份、关系和现场情绪呈现为自然口语", combined)
         self.assertIn("在repair_patches中提供逐项对应", combined)
+        self.assertIn("logic_repair_patches四个字段", combined)
         self.assertIn("修补保留说话人、事实、人物决定、确定程度、承诺强度、否定范围和剧情结果", combined)
         self.assertNotIn("不为增加数量而硬加", combined)
         self.assertNotIn("不改写正文的读感诊断", combined)
@@ -128,15 +122,36 @@ class NovelAnalysisWorkerTests(unittest.TestCase):
                         self.assertEqual(combined.count("不得出现策划术语、抽象形容、文学化意象、空泛比喻"), 1)
                         self.assertEqual(combined.count(_prose_scene_grounding_guidance().strip()), 1)
                         self.assertEqual(combined.count("【仿写优先级｜已加载文风档案】"), int(bool(reference)))
-                        self.assertEqual(combined.count(_prose_dialogue_naturalness_guidance().strip()), 1)
+                        self.assertEqual(combined.count(_prose_dialogue_naturalness_guidance().strip()), int(not reference))
+                        self.assertEqual(combined.count("【文风对白仿写重点】"), int(bool(reference)))
                         self.assertIn("人物需要解释、表达看法、拒绝、讥讽或不满时", combined)
                         self.assertIn("不要用‘决定’‘选择’‘不代表’等抽象结论代替具体的人、物、动作、心理和反应", combined)
                         self.assertIn("不要求每次心理变化立即变成行动", combined)
                         if reference:
                             self.assertIn(reference, context)
+                            self.assertIn("尤其对照原文中的长对白", combined)
+                            self.assertNotIn("短答、停顿和修辞也按语境保留", combined)
+
+    def test_prose_review_uses_sample_guidance_without_generic_dialogue_rules(self):
+        reference = "作者完整原文。"
+        dialogue = "“话我还没说完。”她扶住门。\n\n“你刚才答应的不是这件事。”"
+        context = _build_chapter_prose_review_context({
+            "style_reference": reference,
+            "style_profile_cache": {hashlib.sha256(reference.encode()).hexdigest(): {
+                "dialogue_samples": [dialogue],
+            }},
+            "chapters": [_new_chapter(0)],
+        }, 0, "他停了一下。")
+        worker = NovelWritingWorker("http://example.test", "key", "model", "prose_review", context)
+        combined = worker._action_prompt() + "\n" + context
+        self.assertIn(dialogue, combined)
+        self.assertEqual(combined.count("【正文语言审读与局部修补】"), 1)
+        self.assertIn("保留已写出的长段展开、重复、回环、改口及不对称、不工整的接话", combined)
+        self.assertNotIn("【对白自然回应】", combined)
+        self.assertNotIn("使相邻台词自然接续", combined)
 
     def test_prose_prompt_fallback_keeps_complete_contract_without_built_context(self):
-        for action in ("draft", "style_rewrite", "style_finalize", "script_to_novel"):
+        for action in ("draft", "script_to_novel"):
             with self.subTest(action=action):
                 worker = NovelWritingWorker("http://example.test", "key", "model", action, "当前章节资料。")
                 prompt = worker._action_prompt()
@@ -278,16 +293,15 @@ class NovelAnalysisWorkerTests(unittest.TestCase):
         self.assertTrue(workers_module._remove_anthropic_cache_options(payload))
         self.assertEqual(payload["system"], "系统")
 
-    def test_all_novel_analysis_and_writing_actions_request_xhigh_except_gemini(self):
+    def test_all_novel_analysis_and_writing_actions_request_high_for_all_models(self):
         for model in ("gpt-6.1-sol", "claude-opus-5-5[次]", "gemini-3.8-flash-high", "unknown-model"):
             with self.subTest(model=model):
-                expected = "high" if "gemini" in model else "xhigh"
                 analysis = NovelAnalysisWorker("https://provider.example", "key", model, "context")
-                self.assertEqual(analysis._reasoning_effort_for_request(), expected)
+                self.assertEqual(analysis._reasoning_effort_for_request(), "high")
                 for action in ("draft", "outline", "summary", "memory_finalize", "memory_reconcile",
-                               "memory_repair", "logic_repair", "style_audit", "new_auxiliary_action"):
+                               "memory_repair", "prose_review", "new_auxiliary_action"):
                     worker = NovelWritingWorker("https://provider.example", "key", model, action, "context")
-                    self.assertEqual(worker._reasoning_effort_for_request(), expected)
+                    self.assertEqual(worker._reasoning_effort_for_request(), "high")
 
     def test_anthropic_native_xhigh_respects_supported_model_versions(self):
         cases = (
@@ -403,7 +417,7 @@ class NovelAnalysisWorkerTests(unittest.TestCase):
             outline_worker._action_prompt(),
         )
 
-    def test_novel_writing_reasoning_is_xhigh_except_gemini_for_all_requested_actions(self):
+    def test_novel_writing_reasoning_is_high_for_all_requested_actions_and_models(self):
         actions = (
             "draft",
             "outline",
@@ -413,44 +427,35 @@ class NovelAnalysisWorkerTests(unittest.TestCase):
             "style_sheet",
             "style_sheet_merge",
             "style_cards",
-            "style_semantic_vocabulary",
-            "style_voice_cards",
-            "style_technique_cards",
-            "style_runtime_voice_pack",
             "style_persona",
-            "style_rules",
-            "style_finalize",
-            "style_audit",
-            "style_rewrite",
-            "style_plot_extract",
             "memory_finalize",
             "memory_reconcile",
             "memory_repair",
-            "logic_repair",
+            "prose_review",
         )
         for action in actions:
             with self.subTest(action=action):
                 self.assertEqual(
                     reasoning_effort_for_model("unknown-model", "", action),
-                    "xhigh",
+                    "high",
                 )
                 self.assertEqual(
                     reasoning_effort_for_model("gemini-3.8-flash", "", action),
                     "high",
                 )
 
-    def test_framework_and_chapter_planning_reasoning_is_xhigh_except_gemini(self):
+    def test_framework_and_chapter_planning_reasoning_is_high_for_all_models(self):
         for action in ("框架分类", "章节规划"):
             with self.subTest(action=action):
                 self.assertEqual(
                     reasoning_effort_for_model(
                         "gpt-5.6-sol", "https://api.dxmcs.xin", action
                     ),
-                    "xhigh",
+                    "high",
                 )
                 self.assertEqual(
                     reasoning_effort_for_model("unknown-model", "", action),
-                    "xhigh",
+                    "high",
                 )
                 self.assertEqual(
                     reasoning_effort_for_model("gemini-3.8-flash", "", action),
@@ -1367,8 +1372,8 @@ class NovelAnalysisWorkerTests(unittest.TestCase):
         self.assertEqual(parsed["characters"], [])
         self.assertEqual(worker.diagnostics["api_call_count"], 1)
         self.assertEqual(worker.diagnostics["response_models"], ["gpt-5.6-sol"])
-        self.assertEqual(session.last_payload["reasoning_effort"], "xhigh")
-        self.assertEqual(worker.diagnostics["reasoning_effort_requested"], "xhigh")
+        self.assertEqual(session.last_payload["reasoning_effort"], "high")
+        self.assertEqual(worker.diagnostics["reasoning_effort_requested"], "high")
         attempt = worker.diagnostics["attempts"][0]
         self.assertEqual(attempt["requested_model"], "gpt-5.6-sol")
         self.assertEqual(attempt["response_model"], "gpt-5.6-sol")
@@ -1599,7 +1604,7 @@ class NovelAnalysisWorkerTests(unittest.TestCase):
             "cache_control": {"type": "ephemeral"},
         }])
         self.assertEqual(session.last_payload["messages"], [{"role": "user", "content": "context"}])
-        self.assertEqual(session.last_payload["output_config"], {"effort": "xhigh"})
+        self.assertEqual(session.last_payload["output_config"], {"effort": "high"})
         self.assertEqual(session.last_payload["thinking"], {"type": "adaptive"})
         self.assertNotIn("temperature", session.last_payload)
         self.assertNotIn("response_format", session.last_payload)
@@ -1684,7 +1689,7 @@ class NovelAnalysisWorkerTests(unittest.TestCase):
         self.assertEqual(parsed["characters"], [])
         self.assertEqual(session.args[0], "https://provider.example/v1/messages")
         self.assertIn("x-api-key", session.kwargs["headers"])
-        self.assertEqual(session.kwargs["json"]["output_config"], {"effort": "xhigh"})
+        self.assertEqual(session.kwargs["json"]["output_config"], {"effort": "high"})
         self.assertNotIn("temperature", session.kwargs["json"])
         self.assertNotIn("response_format", session.kwargs["json"])
         self.assertNotIn("reasoning_effort", session.kwargs["json"])
@@ -1768,7 +1773,7 @@ class NovelAnalysisWorkerTests(unittest.TestCase):
         self.assertEqual(session.last_url, "https://provider.example/v1/messages")
         self.assertIn("x-api-key", session.last_headers)
         self.assertNotIn("Authorization", session.last_headers)
-        self.assertEqual(session.last_payload["output_config"], {"effort": "xhigh"})
+        self.assertEqual(session.last_payload["output_config"], {"effort": "high"})
         self.assertEqual(session.last_payload["system"], [{
             "type": "text",
             "text": workers_module._with_novel_language_guidance("系统提示词"),
@@ -1778,21 +1783,6 @@ class NovelAnalysisWorkerTests(unittest.TestCase):
         self.assertNotIn("response_format", session.last_payload)
         self.assertNotIn("reasoning_effort", session.last_payload)
         self.assertEqual(worker.diagnostics["api_protocol"], "anthropic")
-
-    def test_style_finalize_parser_requires_the_inner_prose_boundary(self):
-        acceptance = '{"paragraph_structure_check":true}'
-        bounded = _parse_style_finalize_result(
-            "【终稿正文】\n<NOVEL_PROSE_START>终稿正文。<NOVEL_PROSE_END>\n\n"
-            f"【终稿验收】\n{acceptance}"
-        )
-        unbounded = _parse_style_finalize_result(
-            "【终稿正文】\n终稿正文。\n\n"
-            f"【终稿验收】\n{acceptance}"
-        )
-
-        self.assertEqual(bounded["text"], "终稿正文。")
-        self.assertEqual(unbounded["text"], "")
-        self.assertFalse(unbounded["parsed"])
 
     def test_boundary_stream_filter_handles_fragmented_markers_without_leaking_them(self):
         stream_filter = workers_module._NovelBoundaryStreamFilter(
@@ -2021,7 +2011,6 @@ class NovelAnalysisWorkerTests(unittest.TestCase):
         for action, marker in (
             ("draft", "【小说正文直写】"),
             ("draft", "【剧情执行稿任务】"),
-            ("style_finalize", "【终稿编辑任务】"),
         ):
             for has_style in (False, True):
                 with self.subTest(action=action, marker=marker, has_style=has_style):
@@ -2038,8 +2027,6 @@ class NovelAnalysisWorkerTests(unittest.TestCase):
                     self.assertIn("心理、动作和对白可以按场景需要交错、穿插", prompt)
                     self.assertIn("不要求每次心理变化立即变成行动", prompt)
                     self.assertEqual("【仿写优先级｜已加载文风档案】" in prompt, has_style)
-                    if action == "style_finalize":
-                        self.assertIn("理解差异或情绪与关系需要时可以自然再提", prompt)
 
     def test_draft_prompt_with_style_reference_uses_minimal_full_sample_guidance(self):
         worker = NovelWritingWorker(
@@ -2084,56 +2071,28 @@ class NovelAnalysisWorkerTests(unittest.TestCase):
         self.assertIn("三个分区标题", prompt)
         self.assertEqual(worker._max_tokens_for_request(), 11000)
 
-    def test_style_profile_audit_and_rewrite_prompts_are_specialized(self):
+    def test_active_style_prompts_are_specialized(self):
         profile_worker = NovelWritingWorker("http://example.test", "key", "model", "style_profile", "样本")
-        finalize_worker = NovelWritingWorker(
-            "http://example.test", "key", "model", "style_finalize", "本章扩写字数：3000字"
-        )
-        audit_worker = NovelWritingWorker("http://example.test", "key", "model", "style_audit", "样本和候选")
-        rewrite_worker = NovelWritingWorker(
-            "http://example.test",
-            "key",
-            "model",
-            "style_rewrite",
-            "【正文风格参考】\n样本\n\n【风格验收未通过：本次必须重写】\n要求",
-        )
-        plot_worker = NovelWritingWorker("http://example.test", "key", "model", "style_plot_extract", "候选")
         baseline_worker = NovelWritingWorker("http://example.test", "key", "model", "style_baseline", "作者原文")
         sheet_worker = NovelWritingWorker("http://example.test", "key", "model", "style_sheet", "作者原文和基准稿")
         merge_worker = NovelWritingWorker("http://example.test", "key", "model", "style_sheet_merge", "两个档案")
         persona_worker = NovelWritingWorker("http://example.test", "key", "model", "style_persona", "最终档案")
         cards_worker = NovelWritingWorker("http://example.test", "key", "model", "style_cards", "作者完整原文")
-        rules_worker = NovelWritingWorker("http://example.test", "key", "model", "style_rules", "本章资料")
         memory_finalize_worker = NovelWritingWorker(
             "http://example.test", "key", "model", "memory_finalize", "最终正文和长期资料"
         )
 
         profile_prompt = profile_worker._action_prompt()
-        finalize_prompt = finalize_worker._action_prompt()
-        audit_prompt = audit_worker._action_prompt()
-        rewrite_prompt = rewrite_worker._action_prompt()
-        plot_prompt = plot_worker._action_prompt()
 
         self.assertIn("不能自动美化成标准商业文风", profile_prompt)
         self.assertIn("修辞性重复", profile_prompt)
         self.assertIn("跨段或跨章反复解释", profile_prompt)
-        self.assertIn("同一信息在新证据、新决定、新后果、理解差异或情绪与关系需要时可以自然再提", finalize_prompt)
-        self.assertIn("同时校验剧情执行、连续性和样本文风", finalize_prompt)
-        self.assertIn("用户上下文指定的输出分区", finalize_prompt)
-        self.assertIn("<NOVEL_OUTPUT_START>", finalize_prompt)
-        self.assertIn("<NOVEL_OUTPUT_END>", finalize_prompt)
-        self.assertIn("独立小说文风审校员", audit_prompt)
-        self.assertIn("最多列5项真正影响整体读感的阻断差异", audit_prompt)
-        self.assertIn("评分达到80才允许通过", audit_prompt)
-        self.assertIn("完整原样本提供本次仿写的写法来源", rewrite_prompt)
-        self.assertIn("不带任何原文文风的剧情事实清单", plot_prompt)
         self.assertIn("普通中文小说写法", baseline_worker._action_prompt())
         self.assertIn("逐字证据", sheet_worker._action_prompt())
         self.assertIn("只合并真正等价", merge_worker._action_prompt())
         self.assertIn("第二人称", persona_worker._action_prompt())
         self.assertIn("逐字连续截取片段", cards_worker._action_prompt())
         self.assertEqual(cards_worker._max_tokens_for_request(), 7000)
-        self.assertIn("当前章节资料", rules_worker._action_prompt())
         self.assertIn("连续性资料整理员", memory_finalize_worker._action_prompt())
         self.assertIn("记录缺失或覆盖", memory_finalize_worker._action_prompt())
         self.assertNotIn("正文成品泄漏检查", memory_finalize_worker._action_prompt())
@@ -2145,7 +2104,6 @@ class NovelAnalysisWorkerTests(unittest.TestCase):
         self.assertIn("只能填写在fact_updates各项的key字段", memory_finalize_worker._action_prompt())
         self.assertIn("至少被一个long_term_events.storage.fact_refs引用", memory_finalize_worker._action_prompt())
         self.assertEqual(profile_worker._max_tokens_for_request(), 2800)
-        self.assertEqual(finalize_worker._max_tokens_for_request(), 8500)
         self.assertEqual(memory_finalize_worker._max_tokens_for_request(), 9000)
         reconcile_worker = NovelWritingWorker(
             "http://example.test", "key", "model", "memory_reconcile", "十章边界资料"
@@ -2153,13 +2111,10 @@ class NovelAnalysisWorkerTests(unittest.TestCase):
         self.assertEqual(reconcile_worker._max_tokens_for_request(), 4500)
         self.assertIn("最小纠错补丁", reconcile_worker._action_prompt())
         self.assertIn("未授权写成已授权", reconcile_worker._action_prompt())
-        self.assertEqual(audit_worker._max_tokens_for_request(), 2200)
-        self.assertEqual(plot_worker._max_tokens_for_request(), 1800)
         self.assertEqual(baseline_worker._max_tokens_for_request(), 12000)
         self.assertEqual(sheet_worker._max_tokens_for_request(), 6000)
         self.assertEqual(merge_worker._max_tokens_for_request(), 6000)
         self.assertEqual(persona_worker._max_tokens_for_request(), 3200)
-        self.assertEqual(rules_worker._max_tokens_for_request(), 4200)
 
     def test_outline_prompt_is_kept_compact(self):
         worker = NovelWritingWorker("http://example.test", "key", "model", "outline", "context")
@@ -2386,18 +2341,18 @@ class NovelAnalysisWorkerTests(unittest.TestCase):
 
         self.assertEqual(results, [("memory_finalize", "{}")])
         self.assertEqual(session.last_payload["response_format"], {"type": "json_object"})
-        self.assertEqual(session.last_payload["reasoning_effort"], "xhigh")
+        self.assertEqual(session.last_payload["reasoning_effort"], "high")
         self.assertTrue(worker.diagnostics["json_response_format_requested"])
-        self.assertEqual(worker.diagnostics["reasoning_effort_requested"], "xhigh")
+        self.assertEqual(worker.diagnostics["reasoning_effort_requested"], "high")
         self.assertIn("不能漏掉字符串末尾", worker._action_prompt())
 
-    def test_writing_worker_uses_xhigh_reasoning_for_known_providers(self):
+    def test_writing_worker_uses_high_reasoning_for_known_providers(self):
         cases = (
-            ("https://api.dxmcs.xin", "gpt-5.6-luna", "xhigh"),
-            ("https://api.dxmcs.xin", "gpt-5.6-sol", "xhigh"),
-            ("https://api.dxmcs.xin", "gpt-5.6-terra", "xhigh"),
-            ("https://api.dxmcs.xin", "gpt-5.5", "xhigh"),
-            ("https://hubway.cc", "gpt-5.5", "xhigh"),
+            ("https://api.dxmcs.xin", "gpt-5.6-luna", "high"),
+            ("https://api.dxmcs.xin", "gpt-5.6-sol", "high"),
+            ("https://api.dxmcs.xin", "gpt-5.6-terra", "high"),
+            ("https://api.dxmcs.xin", "gpt-5.5", "high"),
+            ("https://hubway.cc", "gpt-5.5", "high"),
         )
         for base_url, model, expected in cases:
             with self.subTest(base_url=base_url, model=model):
@@ -2411,14 +2366,12 @@ class NovelAnalysisWorkerTests(unittest.TestCase):
 
                 self.assertEqual(session.last_payload["reasoning_effort"], expected)
 
-    def test_writing_worker_uses_xhigh_reasoning_for_novel_writing_tasks(self):
+    def test_writing_worker_uses_high_reasoning_for_novel_writing_tasks(self):
         cases = (
-            ("draft", "xhigh"),
-            ("style_finalize", "xhigh"),
-            ("style_rewrite", "xhigh"),
-            ("memory_reconcile", "xhigh"),
-            ("memory_repair", "xhigh"),
-            ("logic_repair", "xhigh"),
+            ("draft", "high"),
+            ("memory_reconcile", "high"),
+            ("memory_repair", "high"),
+            ("prose_review", "high"),
         )
         for action, expected in cases:
             with self.subTest(action=action):
@@ -2427,9 +2380,7 @@ class NovelAnalysisWorkerTests(unittest.TestCase):
                 )
                 content = (
                     "<NOVEL_PROSE_START>\n正文完成。\n<NOVEL_PROSE_END>"
-                    if action in {"draft", "style_rewrite"}
-                    else "<NOVEL_OUTPUT_START>\n终稿完成。\n<NOVEL_OUTPUT_END>"
-                    if action == "style_finalize"
+                    if action == "draft"
                     else "{}"
                 )
                 session = _FakeStreamSession([
@@ -2443,7 +2394,7 @@ class NovelAnalysisWorkerTests(unittest.TestCase):
 
                 self.assertEqual(session.last_payload["reasoning_effort"], expected)
 
-    def test_writing_worker_uses_xhigh_reasoning_for_state_tasks(self):
+    def test_writing_worker_uses_high_reasoning_for_state_tasks(self):
         worker = NovelWritingWorker(
             "https://api.dxmcs.xin", "key", "gpt-5.6-sol", "memory_finalize", "context"
         )
@@ -2454,7 +2405,7 @@ class NovelAnalysisWorkerTests(unittest.TestCase):
 
         worker.run()
 
-        self.assertEqual(session.last_payload["reasoning_effort"], "xhigh")
+        self.assertEqual(session.last_payload["reasoning_effort"], "high")
 
     def test_memory_worker_aborts_abnormally_oversized_stream(self):
         worker = NovelWritingWorker(

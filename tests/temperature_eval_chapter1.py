@@ -29,7 +29,6 @@ from gpt_desktop.novel_utils import (
     _build_chapter_ai_context,
     _build_style_execution_context,
     _compose_style_profile,
-    _normalize_semantic_style_archive,
 )
 from gpt_desktop.workers import NovelWritingWorker
 
@@ -139,9 +138,6 @@ def build_prompt(
     combined_sheet = str(cache_entry.get("combined_sheet", "") or persisted_profile).strip()
     persona = str(cache_entry.get("persona", "") or "").strip()
     profile = _compose_style_profile(combined_sheet, persona) or persisted_profile
-    semantic_archive = _normalize_semantic_style_archive(
-        cache_entry, style_archive["reference"]
-    )
     vocabulary_profile = _compose_style_profile(combined_sheet, persona) or profile
     # This is the same style-locked draft assembly used by the writing tab.
     # The helper decides which archive material is eligible for the draft;
@@ -154,7 +150,6 @@ def build_prompt(
         project=project,
         chapter_index=0,
         vocabulary_profile_text=vocabulary_profile,
-        semantic_archive=semantic_archive,
     )
     worker = NovelWritingWorker("https://api.tcvps.cn", "redacted", MODEL, "draft", context)
     try:
@@ -375,14 +370,6 @@ def main() -> None:
         "style_reference_chars": len(style_archive["reference"]),
         "style_reference_sha256": sha256_text(style_archive["reference"]),
         "style_archive_cache_version": style_archive["cache_entry"].get("version"),
-        "style_archive_schema": style_archive["cache_entry"].get("style_archive_schema", ""),
-        "style_archive_semantic_version": style_archive["cache_entry"].get("semantic_archive_version", 0),
-        "style_archive_component_chars": {
-            "runtime_voice_pack": len(str(style_archive["cache_entry"].get("runtime_voice_pack", "") or "")),
-            "native_vocabulary_cards": len(style_archive["cache_entry"].get("native_vocabulary_cards", []) or []),
-            "voice_cards": len(style_archive["cache_entry"].get("voice_cards", []) or []),
-            "technique_cards": len(style_archive["cache_entry"].get("technique_cards", []) or []),
-        },
         "temperatures": list(TEMPERATURES),
         "reasoning_effort": "max",
         "max_tokens": max_tokens,

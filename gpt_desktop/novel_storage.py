@@ -37,6 +37,12 @@ NOVEL_BUILTIN_STYLE_LIBRARY_FILE = os.path.join(
     "novel",
     "default_style_profiles.json",
 )
+NOVEL_BUILTIN_STYLE_DIALOGUE_SAMPLES_FILE = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)),
+    "resources",
+    "novel",
+    "dialogue_samples.json",
+)
 NOVEL_DIAGNOSTIC_DIR = os.path.join(HISTORY_DIR, "novel_diagnostics")
 NOVEL_DIAGNOSTIC_LOG_FILE = os.path.join(NOVEL_DIAGNOSTIC_DIR, "events.jsonl")
 NOVEL_DIAGNOSTIC_BACKUP_FILE = os.path.join(NOVEL_DIAGNOSTIC_DIR, "events.jsonl.1")
@@ -65,24 +71,48 @@ _NOVEL_DIAGNOSTIC_HOOKS_INSTALLED = False
 _STYLE_PROFILE_LIBRARY_CACHE_LOCK = threading.Lock()
 _STYLE_PROFILE_LIBRARY_CACHE_SIGNATURE = None
 _STYLE_PROFILE_LIBRARY_CACHE = None
+_STYLE_DIALOGUE_SAMPLE_LIBRARY_SIGNATURE = None
+_STYLE_DIALOGUE_SAMPLE_LIBRARY = None
 
-# Semantic V4 archives take precedence in the main writing interface.
-_STYLE_PROFILE_V4_SCHEMA = "semantic_voice_v4"
+
+def _load_builtin_style_dialogue_samples():
+    global _STYLE_DIALOGUE_SAMPLE_LIBRARY_SIGNATURE, _STYLE_DIALOGUE_SAMPLE_LIBRARY
+    signature = _style_profile_file_signature(NOVEL_BUILTIN_STYLE_DIALOGUE_SAMPLES_FILE)
+    if (
+        _STYLE_DIALOGUE_SAMPLE_LIBRARY_SIGNATURE == signature
+        and isinstance(_STYLE_DIALOGUE_SAMPLE_LIBRARY, dict)
+    ):
+        return deepcopy(_STYLE_DIALOGUE_SAMPLE_LIBRARY)
+    raw = load_json_file(NOVEL_BUILTIN_STYLE_DIALOGUE_SAMPLES_FILE, {})
+    samples = raw.get("samples", {}) if isinstance(raw, dict) else {}
+    normalized = {}
+    for reference_hash, item in samples.items() if isinstance(samples, dict) else []:
+        cache_key = str(reference_hash or "").strip().lower()
+        if not re.fullmatch(r"[0-9a-f]{64}", cache_key) or not isinstance(item, dict):
+            continue
+        entries = []
+        for raw_sample in item.get("dialogue_samples", []) if isinstance(item.get("dialogue_samples"), list) else []:
+            if isinstance(raw_sample, (list, tuple)):
+                sample = "\n".join(str(line or "").rstrip() for line in raw_sample).strip()
+            else:
+                sample = str(raw_sample or "").strip()
+            if sample:
+                entries.append(sample)
+        if entries:
+            normalized[cache_key] = entries
+    _STYLE_DIALOGUE_SAMPLE_LIBRARY_SIGNATURE = signature
+    _STYLE_DIALOGUE_SAMPLE_LIBRARY = normalized
+    return deepcopy(normalized)
 
 
-def _is_v4_style_profile_record(item):
-    if not isinstance(item, dict):
-        return False
-    cache_entry = item.get("cache_entry", {})
-    if not isinstance(cache_entry, dict):
-        return False
-    return (
-        str(cache_entry.get("style_archive_schema", "") or "").strip()
-        == _STYLE_PROFILE_V4_SCHEMA
-        and str(cache_entry.get("version", "") or "").strip() == "4"
-        and str(cache_entry.get("semantic_archive_version", "") or "").strip() == "4"
+def _attach_builtin_style_dialogue_samples(reference_hash, cache_entry):
+    entry = deepcopy(cache_entry) if isinstance(cache_entry, dict) else {}
+    samples = _load_builtin_style_dialogue_samples().get(
+        str(reference_hash or "").strip().lower(), []
     )
-
+    if samples:
+        entry["dialogue_samples"] = samples
+    return entry
 
 def _redact_novel_diagnostic_text(value, limit=4000, strip=True):
     text = str(value or "")
@@ -649,6 +679,7 @@ def _normalized_style_profile_record(
     if not reference or not isinstance(cache_entry, dict):
         return None
     reference_hash = hashlib.sha256(reference.encode("utf-8")).hexdigest()
+    cache_entry = _attach_builtin_style_dialogue_samples(reference_hash, cache_entry)
     normalized_project = _normalize_project({
         "style_reference": reference,
         "style_profile_cache": {reference_hash: cache_entry},
@@ -690,7 +721,11 @@ def _style_profile_file_signature(path):
 def _style_profile_library_signature():
     return tuple(
         _style_profile_file_signature(path)
-        for path in (NOVEL_BUILTIN_STYLE_LIBRARY_FILE, NOVEL_STYLE_LIBRARY_FILE)
+        for path in (
+            NOVEL_BUILTIN_STYLE_LIBRARY_FILE,
+            NOVEL_STYLE_LIBRARY_FILE,
+            NOVEL_BUILTIN_STYLE_DIALOGUE_SAMPLES_FILE,
+        )
     )
 
 
@@ -713,7 +748,9 @@ def _stored_style_profile_record(item):
         reference_hash = stored_reference_hash
     cache_entry = item.get("cache_entry", {})
     if isinstance(cache_entry, dict):
-        normalized_entry = deepcopy(cache_entry)
+        normalized_entry = _attach_builtin_style_dialogue_samples(
+            reference_hash, cache_entry
+        )
         profile = str(normalized_entry.get("profile", "") or "").strip()
         status = str(normalized_entry.get("status", "") or "").strip()
     else:
@@ -777,18 +814,8 @@ def load_style_profile_library():
         for record in _load_style_profile_library_file(path):
             loaded_profiles.append(record)
 
-    # A V4 archive supersedes any stale duplicate with the same source sample.
-    v4_by_reference = {
-        item.get("reference_hash"): item
-        for item in loaded_profiles
-        if _is_v4_style_profile_record(item) and item.get("reference_hash")
-    }
     profiles = {}
     for record in loaded_profiles:
-        reference_hash = record.get("reference_hash")
-        v4_record = v4_by_reference.get(reference_hash)
-        if v4_record and not _is_v4_style_profile_record(record):
-            continue
         profiles[record["id"]] = record
     result = sorted(
         profiles.values(),
@@ -894,12 +921,6 @@ def sync_style_profile_library_from_projects():
             ),
             {},
         )
-        # Keep a shipped V4 archive authoritative instead of downgrading it
-        # when a stale duplicate is found during startup.
-        if reference_record and _is_v4_style_profile_record(reference_record) and not _is_v4_style_profile_record({"cache_entry": entry}):
-            continue
-        if reference_record and _is_v4_style_profile_record(reference_record):
-            selected_record = reference_record
         selected_matches_reference = (
             isinstance(selected_record, dict)
             and selected_record.get("reference_hash") == reference_hash

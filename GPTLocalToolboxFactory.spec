@@ -13,7 +13,10 @@ blender_resource_names = (
     "MODERN_FURNITURE_ATTRIBUTION.md",
     "WOODEN_MANNEQUIN_ATTRIBUTION.md",
 )
-novel_resource_names = ("default_style_profiles.json",)
+novel_resource_names = (
+    "default_style_profiles.json",
+    "dialogue_samples.json",
+)
 datas = []
 for resource_name in blender_resource_names:
     resource_path = blender_resources_dir / resource_name

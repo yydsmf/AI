@@ -217,7 +217,6 @@ LONG_FORM_FACT_CONTINUITY_DETAIL_LIMIT = 1200
 # The model may return the semantic state delta once and let the client expand
 # deterministic review/index fields. Existing version-2 payloads remain valid.
 LONG_FORM_COMPACT_DELTA_VERSION = 1
-STYLE_FINALIZE_SOURCE_CONTEXT_LIMIT = 80000
 CHAPTER_ANALYSIS_STATUS_LABELS = {
     CHAPTER_ANALYSIS_STATUS_CURRENT: "已AI分析",
     CHAPTER_ANALYSIS_STATUS_SMALL_CHANGE: "小改",
@@ -2693,13 +2692,26 @@ def _normalize_project(data):
                         "sheet": str(unit.get("sheet", "") or "").strip(),
                     }
                     units.append(normalized_unit)
-            semantic_archive = {}
+            combined_sheet = ""
+            persona = ""
+            style_cards = []
+            style_cards_version = 0
+            dialogue_samples = []
             if isinstance(item, dict):
-                semantic_archive = _normalize_semantic_style_archive(
-                    item,
+                combined_sheet = str(item.get("combined_sheet", "") or "").strip()
+                persona = str(item.get("persona", "") or "").strip()
+                try:
+                    style_cards_version = max(0, int(item.get("style_cards_version", 0) or 0))
+                except Exception:
+                    style_cards_version = 0
+                style_cards = _normalize_style_cards(
+                    item.get("style_cards", []),
                     base.get("style_reference", ""),
                 )
-            if not profile and not units and not semantic_archive:
+                dialogue_samples = _normalize_style_dialogue_samples(
+                    item.get("dialogue_samples", [])
+                )
+            if not profile and not units and not combined_sheet and not persona and not style_cards and not dialogue_samples:
                 continue
             normalized_item = {"profile": profile}
             if isinstance(item, dict):
@@ -2711,44 +2723,19 @@ def _normalize_project(data):
                 status = str(item.get("status", "") or "").strip()
                 if status:
                     normalized_item["status"] = status
-                combined_sheet = str(item.get("combined_sheet", "") or "").strip()
-                persona = str(item.get("persona", "") or "").strip()
                 if combined_sheet:
                     normalized_item["combined_sheet"] = combined_sheet
                 if persona:
                     normalized_item["persona"] = persona
-                try:
-                    style_cards_version = max(0, int(item.get("style_cards_version", 0) or 0))
-                except Exception:
-                    style_cards_version = 0
-                style_cards = _normalize_style_cards(
-                    item.get("style_cards", []),
-                    base.get("style_reference", ""),
-                )
                 if style_cards_version:
                     normalized_item["style_cards_version"] = style_cards_version
                 if style_cards:
                     normalized_item["style_cards"] = style_cards
+                if dialogue_samples:
+                    normalized_item["dialogue_samples"] = dialogue_samples
                 archive_id = str(item.get("archive_id", "") or "").strip().lower()
                 if re.fullmatch(r"[0-9a-f]{64}", archive_id):
                     normalized_item["archive_id"] = archive_id
-                if semantic_archive:
-                    normalized_item["style_archive_schema"] = STYLE_SEMANTIC_ARCHIVE_SCHEMA
-                    normalized_item["semantic_archive_version"] = int(
-                        semantic_archive.get("version", STYLE_SEMANTIC_ARCHIVE_VERSION) or STYLE_SEMANTIC_ARCHIVE_VERSION
-                    )
-                    normalized_item["runtime_voice_pack"] = str(
-                        semantic_archive.get("runtime_voice_pack", "") or ""
-                    ).strip()
-                    normalized_item["native_vocabulary_cards"] = deepcopy(
-                        semantic_archive.get("native_vocabulary_cards", [])
-                    )
-                    normalized_item["voice_cards"] = deepcopy(
-                        semantic_archive.get("voice_cards", [])
-                    )
-                    normalized_item["technique_cards"] = deepcopy(
-                        semantic_archive.get("technique_cards", [])
-                    )
                 if units:
                     normalized_item["units"] = units
                 merge_results = [
@@ -8660,59 +8647,6 @@ def _style_centered_structure_bands(reference, target_chars=0):
     }
 
 
-def _style_fragmentation_drift_flags(reference, candidate):
-    ref = reference if isinstance(reference, dict) else _style_text_structure(reference)
-    current = candidate if isinstance(candidate, dict) else _style_text_structure(candidate)
-    if ref["chars"] < 500 or current["chars"] < 300:
-        return []
-    bands = _style_centered_structure_bands(ref, current["chars"])
-    flags = []
-    if current["paragraphs_per_1000"] > bands["density_high"]:
-        flags.append("段落密度偏高")
-    if current["short_paragraph_pct"] > bands["short_pct_high"]:
-        flags.append("短段比例偏高")
-    if (
-        ref["single_sentence_short_paragraph_pct"] < 55
-        and current["single_sentence_short_paragraph_pct"]
-        - ref["single_sentence_short_paragraph_pct"] > 18
-    ):
-        flags.append("非对白单句短段偏高")
-    return flags
-
-
-def _style_boundary_paragraphs(value, from_start=False, limit=3):
-    paragraphs = _style_text_structure(value)["paragraphs"]
-    try:
-        count = max(1, int(limit or 3))
-    except Exception:
-        count = 3
-    return paragraphs[:count] if from_start else paragraphs[-count:]
-
-
-def _style_boundary_repetition_match(previous_text, current_text):
-    previous_paragraphs = _style_boundary_paragraphs(previous_text, limit=3)
-    current_paragraphs = _style_boundary_paragraphs(current_text, from_start=True, limit=3)
-    for previous in previous_paragraphs:
-        previous_compact = _compact_text(previous)
-        if not previous_compact:
-            continue
-        for current in current_paragraphs:
-            current_compact = _compact_text(current)
-            if not current_compact:
-                continue
-            if previous_compact == current_compact:
-                return {"previous": previous, "current": current}
-            shorter, longer = sorted((previous_compact, current_compact), key=len)
-            if shorter not in longer or not re.search(r"[\w\u4e00-\u9fff]", shorter):
-                continue
-            if len(shorter) >= 4 or (
-                len(shorter) >= 3
-                and (longer.startswith(shorter) or longer.endswith(shorter))
-            ):
-                return {"previous": previous, "current": current}
-    return {}
-
-
 def _style_output_target_from_context(context):
     text = str(context or "")
     match = re.search(r"本次新增正文(?:参考)?目标：\s*约?\s*(\d{1,7})\s*字", text)
@@ -8722,291 +8656,6 @@ def _style_output_target_from_context(context):
         return max(0, int(match.group(1))) if match else 0
     except Exception:
         return 0
-
-
-def _style_draft_mismatch_reasons(style_reference, draft_text, output_target=0):
-    reference = _style_text_structure(style_reference)
-    draft = _style_text_structure(draft_text)
-    if reference["chars"] < 500 or draft["chars"] < 300:
-        return []
-
-    reasons = []
-    target = int(output_target or 0)
-    if target and not (target * 0.80 <= draft["chars"] <= target * 1.20):
-        reasons.append(f"正文总字数不符：目标约{target}字，首次正文约{draft['chars']}字")
-    ref_density = reference["paragraphs_per_1000"]
-    draft_density = draft["paragraphs_per_1000"]
-    if ref_density and not (ref_density * 0.80 <= draft_density <= ref_density * 1.20):
-        reasons.append(
-            f"段落密度偏差过大：样本每1000字约{ref_density:.1f}段，首次正文约{draft_density:.1f}段"
-        )
-
-    ref_median = reference["paragraph_median"]
-    draft_median = draft["paragraph_median"]
-    if ref_median and not (ref_median * 0.75 <= draft_median <= ref_median * 1.35):
-        reasons.append(f"段落长度中位数不符：样本约{ref_median}字，首次正文约{draft_median}字")
-
-    short_gap = draft["short_paragraph_pct"] - reference["short_paragraph_pct"]
-    if abs(short_gap) > 8:
-        reasons.append(
-            f"短段比例不符：样本15字以内段落约占{reference['short_paragraph_pct']:.0f}%，"
-            f"首次正文约占{draft['short_paragraph_pct']:.0f}%"
-        )
-
-    single_sentence_gap = (
-        draft["single_sentence_short_paragraph_pct"]
-        - reference["single_sentence_short_paragraph_pct"]
-    )
-    if single_sentence_gap > 15 and reference["single_sentence_short_paragraph_pct"] < 55:
-        reasons.append(
-            f"短单句段过多：样本约{reference['single_sentence_short_paragraph_pct']:.0f}%，"
-            f"首次正文约{draft['single_sentence_short_paragraph_pct']:.0f}%；普通说明不能连续拆段"
-        )
-
-    ref_long = reference["long_paragraph_pct"]
-    draft_long = draft["long_paragraph_pct"]
-    if ref_long >= 5 and draft_long < max(2.0, ref_long * 0.65):
-        reasons.append(
-            f"中长段不足：样本80字以上段落约占{ref_long:.0f}%，首次正文仅约占{draft_long:.0f}%"
-        )
-
-    ref_sentence = reference["sentence_median"]
-    draft_sentence = draft["sentence_median"]
-    if ref_sentence and not (ref_sentence * 0.75 <= draft_sentence <= ref_sentence * 1.35):
-        reasons.append(f"句子长度中位数不符：样本约{ref_sentence}字，首次正文约{draft_sentence}字")
-
-    fragmentation_flags = _style_fragmentation_drift_flags(reference, draft)
-    if len(fragmentation_flags) >= 2:
-        reasons.append(
-            "结构多项同时向短碎方向漂移：" + "、".join(fragmentation_flags)
-        )
-    return reasons
-
-
-def _style_finalize_preflight_targets(style_reference, candidate_text, output_target=0):
-    reference = _style_text_structure(style_reference)
-    candidate = _style_text_structure(candidate_text)
-    if reference["chars"] < 500 or candidate["chars"] < 300:
-        return ""
-    lines = []
-    target = int(output_target or 0)
-    if target:
-        low = round(target * 0.85)
-        high = round(target * 1.15)
-        if not (low <= candidate["chars"] <= high):
-            direction = "压缩" if candidate["chars"] > high else "补足"
-            lines.append(
-                f"候选正文约{candidate['chars']}字，本次须在不改变剧情的前提下{direction}到{low}-{high}字。"
-            )
-
-    bands = _style_centered_structure_bands(reference, target or candidate["chars"])
-    fragmentation_flags = _style_fragmentation_drift_flags(reference, candidate)
-    if len(fragmentation_flags) >= 2:
-        lines.append(
-            "候选同时出现" + "、".join(fragmentation_flags)
-            + "；请综合检查无效换行和仅为重复交接流程的短问短答；有口吻、情绪或关系作用的自然对白应保留，不能只凭句长和轮数删减。"
-        )
-
-    density = reference["paragraphs_per_1000"]
-    if target and density:
-        paragraph_low = bands["paragraph_low"]
-        paragraph_high = max(paragraph_low, bands["paragraph_high"])
-        paragraph_count = int(candidate["paragraph_count"] or 0)
-        if paragraph_count > paragraph_high:
-            lines.append(
-                f"候选有{paragraph_count}个非空段，本次至少合并{paragraph_count - paragraph_high}个普通段，"
-                f"交付时保持{paragraph_low}-{paragraph_high}段。"
-            )
-
-    short_gap = candidate["short_paragraph_pct"] - reference["short_paragraph_pct"]
-    if short_gap > 8:
-        paragraph_count = int(candidate["paragraph_count"] or 0)
-        short_count = sum(length <= 15 for length in candidate["paragraph_lengths"])
-        allowed_high = bands["short_pct_high"] / 100.0
-        merge_count = 0
-        while (
-            merge_count < short_count
-            and paragraph_count - merge_count > 0
-            and (short_count - merge_count) / (paragraph_count - merge_count) > allowed_high
-        ):
-            merge_count += 1
-        if merge_count:
-            lines.append(
-                f"候选15字以内短段占{candidate['short_paragraph_pct']:.0f}%，样本约"
-                f"{reference['short_paragraph_pct']:.0f}%；至少将{merge_count}个普通短段并入相邻相关段落。"
-            )
-
-    median_low = max(1, reference["paragraph_median"] - 8)
-    median_high = reference["paragraph_median"] + 8
-    if not (median_low <= candidate["paragraph_median"] <= median_high):
-        lines.append(
-            f"候选段落中位数约{candidate['paragraph_median']}字，本次须调整到{median_low}-{median_high}字。"
-        )
-    single_short_gap = (
-        candidate["single_sentence_short_paragraph_pct"]
-        - reference["single_sentence_short_paragraph_pct"]
-    )
-    if single_short_gap > 18 and reference["single_sentence_short_paragraph_pct"] < 55:
-        lines.append(
-            f"候选非对白单句短段占{candidate['single_sentence_short_paragraph_pct']:.0f}%，"
-            f"样本约{reference['single_sentence_short_paragraph_pct']:.0f}%；普通说明连续短段必须先合并再交付。"
-        )
-    if lines and candidate["dialogue_turn_count"]:
-        lines.append(
-            "排版调整只处理无效换行，不为命中段数删减对白、心理或情绪层次；"
-            "对白不设占比、轮数或句长目标。只有重复已知内容且没有人物口吻、情绪或关系作用的流程问答才合并，"
-            "‘可以、好、明白’等短句是否保留取决于场景。"
-        )
-    return "\n".join(f"- {line}" for line in lines)
-
-
-def _style_finalize_priority_edit_text(style_reference, candidate_text, output_target=0):
-    preflight = _style_finalize_preflight_targets(
-        style_reference,
-        candidate_text,
-        output_target,
-    )
-    if not preflight:
-        return ""
-    return (
-        "只修正下面这些已经严重偏离样本的结构问题；剧情完整、人物自然反应和场景适配高于数字，不得为了命中指标新增对白、笑点、动作或拆段。\n"
-        + preflight
-        + "\n人物语言声纹只约束已经需要开口的人物。不要为了展示口吻新增台词；核验、汇报、程序命令和追问只有在纯属重复流程、没有人物或情绪作用时才并回叙述，不因台词短或没有新信息就压缩。"
-    )
-
-
-def _style_execution_beats(value):
-    text = str(value or "").strip()
-    if not text:
-        return []
-    text = re.split(
-        r"(?im)^\s*【?静默继承边界】?\s*[:：]?\s*$",
-        text,
-        maxsplit=1,
-    )[0]
-    matches = list(re.finditer(r"(?m)^\s*(\d{1,2})\s*[.、）)]\s*", text))
-    beats = []
-    for index, match in enumerate(matches):
-        end = matches[index + 1].start() if index + 1 < len(matches) else len(text)
-        beat_text = text[match.end():end].strip()
-        if beat_text:
-            beats.append({"beat": int(match.group(1)), "text": beat_text})
-    return beats
-
-
-def _parse_style_finalize_acceptance(value):
-    text = str(value or "").strip()
-    fence_match = re.match(r"^```(?:json)?\s*(.*?)\s*```$", text, re.IGNORECASE | re.DOTALL)
-    if fence_match:
-        text = fence_match.group(1).strip()
-    start = text.find("{")
-    if start < 0:
-        return {}
-    try:
-        data, _offset = json.JSONDecoder().raw_decode(text[start:])
-    except Exception:
-        return {}
-    return deepcopy(data) if isinstance(data, dict) else {}
-
-
-def _style_max_short_narrative_run(value):
-    structure = _style_text_structure(value)
-    longest = 0
-    current = 0
-    for paragraph in structure["paragraphs"]:
-        compact = _compact_text(paragraph)
-        sentence_count = len([
-            part for part in re.split(r"[。！？!?；;…]+", compact) if part
-        ])
-        is_dialogue = any(
-            mark in paragraph for mark in ("“", "”", "「", "」", "『", "』", '"')
-        )
-        if len(compact) <= 35 and sentence_count <= 1 and not is_dialogue:
-            current += 1
-            longest = max(longest, current)
-        else:
-            current = 0
-    return longest
-
-
-def _style_voice_evidence_dialogue_spans(value):
-    return [
-        _compact_text(match)
-        for match in re.findall(
-            r"“[^”]*”|「[^」]*」|『[^』]*』|\"[^\"\n]*\"",
-            str(value or ""),
-        )
-        if _compact_text(match)
-    ]
-
-
-def _style_voice_evidence_has_reaction(value):
-    remainder = re.sub(
-        r"“[^”]*”|「[^」]*」|『[^』]*』|\"[^\"\n]*\"",
-        "",
-        str(value or ""),
-    )
-    return len("".join(re.findall(r"[\u3400-\u9fff]", remainder))) >= 4
-
-
-def _style_voice_evidence_literal_scene(value, final_text, min_dialogue_spans=2, max_chars=360):
-    raw = str(value or "").strip()
-    body = str(final_text or "")
-    dialogue_spans = _style_voice_evidence_dialogue_spans(raw)
-    try:
-        minimum = max(1, int(min_dialogue_spans or 1))
-    except Exception:
-        minimum = 2
-    if len(set(dialogue_spans)) < minimum or not body:
-        return ""
-
-    projected_body, positions = _evidence_projection(body, with_positions=True)
-    if not projected_body or not positions:
-        return ""
-    matches = []
-    search_from = 0
-    for span in dialogue_spans:
-        projected_span = _evidence_projection(span)
-        if len(projected_span) < 2:
-            continue
-        start = projected_body.find(projected_span, search_from)
-        if start < 0:
-            continue
-        end = start + len(projected_span) - 1
-        if end >= len(positions):
-            continue
-        matches.append((start, end))
-        search_from = end + 1
-        if len(matches) >= minimum:
-            break
-    if len(matches) < minimum:
-        return ""
-
-    body_start = positions[matches[0][0]]
-    body_end = positions[matches[-1][1]] + 1
-    if body_start > 0 and body[body_start - 1] in "“「『\"":
-        body_start -= 1
-    if body_end < len(body) and body[body_end] in "”」』\"":
-        body_end += 1
-    scene = body[body_start:body_end].strip()
-    if (
-        len(_compact_text(scene)) > max(80, int(max_chars or 360))
-        or len(set(_style_voice_evidence_dialogue_spans(scene))) < minimum
-        or not _long_form_evidence_present(scene, body)
-    ):
-        return ""
-    return scene
-
-
-def _style_finalize_acceptance_flag_failed(value):
-    """Return True only when the model explicitly reports a failed check."""
-    if value is False:
-        return True
-    if isinstance(value, dict):
-        for key in ("passed", "ok", "compatible", "valid"):
-            if value.get(key) is False:
-                return True
-    return False
 
 
 _LITERAL_COUNT_CHINESE_DIGITS = {
@@ -9160,205 +8809,6 @@ def _repair_literal_count_claims(final_text):
     return repaired.strip(), issues
 
 
-def _style_finalize_error_is_hard(value):
-    """Classify only continuity and prose-quality failures as rewrite blockers."""
-    text = str(value or "").strip()
-    if not text:
-        return False
-    return bool(
-        "前两章剧情复演" in text
-        or "终稿逻辑连续性" in text
-        or "文风仿写明确失败" in text
-        or text.startswith("章首承接重复上一章")
-        or text.startswith("跨章期限")
-        or "办案式流程明显扩张" in text
-        or "机械感明显" in text
-    )
-
-
-def _style_finalize_acceptance_errors(
-    execution_text,
-    final_text,
-    acceptance,
-    style_reference="",
-    output_target=0,
-    project=None,
-    chapter_index=0,
-    style_plan="",
-    profile_text="",
-):
-    body = str(final_text or "").strip()
-    beats = _style_execution_beats(execution_text)
-    result = acceptance if isinstance(acceptance, dict) else {}
-    errors = []
-    target = max(0, int(output_target or 0))
-    body_chars = len(_compact_text(body))
-    if target and body_chars >= 300 and not (
-        target * 0.75 <= body_chars <= target * 1.30
-    ):
-        direction = "压缩" if body_chars > target else "补足"
-        errors.append(
-            f"终稿正文长度明显偏离目标：目标约{target}字，终稿约{body_chars}字；"
-            f"须在不删剧情拍点的前提下{direction}到约{round(target * 0.85)}-"
-            f"{round(target * 1.15)}字"
-        )
-    if beats:
-        # 剧情拍点只作为正文组织参考，不再要求模型为每个拍点提交逐字证据。
-        # 短对白、短动作和自然合并的剧情表达不应因为证据长度触发整章重写。
-        if _style_finalize_acceptance_flag_failed(
-            result.get("previous_chapter_repetition_check")
-        ):
-            errors.append("前两章剧情复演：终稿仍重复上一章已发布内容")
-        if _style_finalize_acceptance_flag_failed(
-            result.get("logic_continuity_check")
-        ):
-            errors.append(
-                "终稿逻辑连续性明确失败：时间顺序、因果、代词指向或人物状态存在冲突"
-            )
-        if _style_finalize_acceptance_flag_failed(
-            result.get("role_voice_attribution_check")
-        ):
-            errors.append("正文文风仿写明确失败：角色声纹或标志句归属错误")
-    previous_boundary = _chapter_previous_opening_boundary_text(project, chapter_index)
-    if previous_boundary:
-        opening = result.get("opening_continuation", {})
-        opening = opening if isinstance(opening, dict) else {}
-        first_new_sentence = str(opening.get("first_new_sentence", "") or "").strip()
-        new_action_or_result = str(opening.get("new_action_or_result", "") or "").strip()
-        opening_text = "\n".join(_style_boundary_paragraphs(body, from_start=True, limit=3))
-        if first_new_sentence:
-            first_new_sentence = _literalize_long_form_evidence_quote(
-                first_new_sentence,
-                opening_text,
-            )
-            if (
-                len(_compact_text(first_new_sentence)) < 4
-                or not _long_form_evidence_present(first_new_sentence, opening_text)
-            ):
-                errors.append("章首承接首个新句不是终稿前三段中的4字以上逐字原文")
-        if new_action_or_result and len(_compact_text(new_action_or_result)) < 4:
-            errors.append("章首新增变量没有说明新反应、新结果、新阻力或新信息")
-        repetition = _style_boundary_repetition_match(previous_boundary, body)
-        if repetition:
-            repeated = _compact_text(repetition.get("current", ""))[:60]
-            errors.append(f"章首承接重复上一章已发布结尾：{repeated}")
-        timeline_check = result.get("timeline_commitment_check", {})
-        timeline_check = timeline_check if isinstance(timeline_check, dict) else {}
-        prior_commitment = str(
-            timeline_check.get("prior_deadline_or_promise", "") or ""
-        ).strip()
-        current_schedule = str(
-            timeline_check.get("current_schedule", "") or ""
-        ).strip()
-        if _style_finalize_acceptance_flag_failed(timeline_check.get("compatible")):
-            errors.append("跨章期限、承诺与当前时间安排仍不兼容")
-
-    # These are hard prose-quality checks even when the execution parser did
-    # not recover a beat list from a malformed model response.
-    if _style_finalize_acceptance_flag_failed(
-        result.get("procedural_expansion_check")
-    ):
-        errors.append("正文办案式流程明显扩张：非主线核验、交接或记录过程挤占了剧情")
-    if _style_finalize_acceptance_flag_failed(
-        result.get("mechanical_prose_check")
-    ):
-        errors.append("正文机械感明显：同构动作、重复解释或无人物与情绪作用的流程问答形成播报；保留自然接话、情绪回环和关系反应")
-    reference = _style_text_structure(style_reference)
-    final_structure = _style_text_structure(body)
-    if reference["chars"] >= 500 and final_structure["chars"] >= 300:
-        fragmentation_flags = _style_fragmentation_drift_flags(
-            reference,
-            final_structure,
-        )
-        if len(fragmentation_flags) >= 2:
-            errors.append(
-                "终稿结构同时向短碎方向漂移："
-                + "、".join(fragmentation_flags)
-                + "；综合整理无效换行和纯流程复问，保留有口吻、情绪或关系作用的对白，不按句长和轮数统一压缩"
-            )
-        ref_density = reference["paragraphs_per_1000"]
-        final_density = final_structure["paragraphs_per_1000"]
-        if ref_density and not (ref_density * 0.75 <= final_density <= ref_density * 1.25):
-            errors.append(
-                f"终稿段落密度未贴近样本：样本每1000字{ref_density:.1f}段，终稿{final_density:.1f}段"
-            )
-        short_gap = final_structure["short_paragraph_pct"] - reference["short_paragraph_pct"]
-        if short_gap > 12 or short_gap < -18:
-            paragraph_count = int(final_structure["paragraph_count"] or 0)
-            short_count = sum(
-                length <= 15 for length in final_structure["paragraph_lengths"]
-            )
-            allowed_high = min(100.0, reference["short_paragraph_pct"] + 12.0) / 100.0
-            merge_count = 0
-            while (
-                short_gap > 12
-                and merge_count < short_count
-                and paragraph_count - merge_count > 0
-                and (short_count - merge_count) / (paragraph_count - merge_count) > allowed_high
-            ):
-                merge_count += 1
-            merge_hint = (
-                f"；至少把{merge_count}个短段并入相邻相关段落"
-                if short_gap > 12 and merge_count else ""
-            )
-            errors.append(
-                f"终稿短段比例未贴近样本：样本{reference['short_paragraph_pct']:.0f}%，"
-                f"终稿共{paragraph_count}段、其中15字以内{short_count}段，"
-                f"占{final_structure['short_paragraph_pct']:.0f}%{merge_hint}"
-            )
-        single_short_gap = (
-            final_structure["single_sentence_short_paragraph_pct"]
-            - reference["single_sentence_short_paragraph_pct"]
-        )
-        if single_short_gap > 18 and reference["single_sentence_short_paragraph_pct"] < 55:
-            errors.append(
-                "终稿非对白短单句段明显多于样本，普通说明需要合并"
-            )
-        reference_run = _style_max_short_narrative_run(style_reference)
-        final_run = _style_max_short_narrative_run(body)
-        if final_run >= 3 and final_run > max(2, reference_run + 1):
-            errors.append(
-                f"终稿连续非对白短段达到{final_run}段，样本最长约{reference_run}段"
-            )
-        # The local structural measurements are authoritative for this check.
-        # A model can omit the boolean after completing a valid edit; do not
-        # spend another full-body call solely to repair that self-report.
-    if target and profile_text and style_reference and body:
-        reference_compact = _compact_text(style_reference)
-        body_compact = _compact_text(body)
-        reference_chars = max(1, len(reference_compact))
-        density_drift = []
-        for phrase in _style_profile_extracted_phrases(
-            profile_text,
-            style_reference,
-        )[:120]:
-            sample_count = reference_compact.count(phrase)
-            if sample_count <= 0:
-                continue
-            expected = sample_count * target / reference_chars
-            soft_upper = min(
-                sample_count,
-                max(1, int(math.ceil(expected + 0.5))),
-            )
-            actual_count = body_compact.count(phrase)
-            if actual_count > soft_upper + 1:
-                density_drift.append(
-                    (actual_count - soft_upper, actual_count, phrase, soft_upper)
-                )
-        if density_drift:
-            density_drift.sort(key=lambda item: (-item[0], -item[1], item[2]))
-            details = "、".join(
-                f"{phrase}{actual_count}次/软上沿{soft_upper}次"
-                for _, actual_count, phrase, soft_upper in density_drift[:12]
-            )
-            errors.append(
-                "终稿原生词密度明显高于样本："
-                + details
-                + "；保留语义必要处，其余改用自然句式或省去重复动作标签，不改剧情"
-            )
-    return errors
-
-
 def _style_paragraph_kind(paragraph):
     text = str(paragraph or "").strip()
     compact = _compact_text(text)
@@ -9502,9 +8952,6 @@ def _build_style_profile_request_context(style_reference):
 
 STYLE_SHEET_CACHE_VERSION = 3
 STYLE_CARD_CACHE_VERSION = 1
-STYLE_SEMANTIC_ARCHIVE_VERSION = 4
-STYLE_SEMANTIC_ARCHIVE_SCHEMA = "semantic_voice_v4"
-STYLE_SEMANTIC_VOCABULARY_LIMIT = 120
 STYLE_CARD_CATEGORIES = (
     "推理与解释",
     "专业角色对白",
@@ -9627,6 +9074,69 @@ def _normalize_style_cards(value, style_reference="", max_cards=12):
     return cards
 
 
+def _normalize_style_dialogue_samples(value):
+    """Keep manually curated dialogue excerpts as immutable cache material."""
+    samples = []
+    seen = set()
+    items = value if isinstance(value, list) else []
+    for item in items:
+        if isinstance(item, (list, tuple)):
+            text = "\n".join(str(line or "").rstrip() for line in item).strip()
+        else:
+            text = str(item or "").strip()
+        compact = _compact_text(text)
+        if not compact or compact in seen:
+            continue
+        seen.add(compact)
+        samples.append(text)
+    return samples
+
+
+def _style_dialogue_samples_from_project(project):
+    project = project if isinstance(project, dict) else {}
+    reference = str(project.get("style_reference", "") or "").strip()
+    if not reference:
+        return []
+    reference_hash = hashlib.sha256(reference.encode("utf-8")).hexdigest()
+    cache = project.get("style_profile_cache", {})
+    item = cache.get(reference_hash, {}) if isinstance(cache, dict) else {}
+    if not isinstance(item, dict):
+        return []
+    return _normalize_style_dialogue_samples(item.get("dialogue_samples", []))
+
+
+def _style_dialogue_reference_context(project):
+    samples = _style_dialogue_samples_from_project(project)
+    if not samples:
+        return ""
+    return "\n\n".join(
+        f"【原文对白场景{i + 1}】\n{sample}"
+        for i, sample in enumerate(samples)
+    )
+
+
+def _style_dialogue_imitation_guidance():
+    """Describe dialogue imitation positively, without turning it into quotas."""
+    return (
+        "【文风对白仿写重点】\n"
+        "从完整文风原文里找与当前人物关系和谈话处境相近的交谈，仿写作者组织整场对白的方式。"
+        "尤其对照原文中的长对白，体会同一人物怎样从对方的话起头，沿着自己的思路把想说的事逐层带出来，"
+        "怎样在被插话、停顿或做了一个动作之后接回先前的话头。写到相近的场景时，沿用这种展开方式，让同一段发言把人物当下要说的话说到位。"
+        "保留原文不工整的接话和节奏：一方说得充分，另一方可能稍后才回应；人物也会回到前面的话头、重复、改口，或者暂时把话转开。"
+        "把原文的展开、停顿和承接方式落到当前人物的目的、关系和现场情绪上；当前项目决定人物、事实、场景和结果。"
+    )
+
+
+def _style_dialogue_review_guidance():
+    return (
+        "以本档案的原文对白场景为写法参照，结合整场交谈判断说话人的意思、前后承接和对方为何这样回应。"
+        "尤其对照样本里的长对白：同一人物怎样铺开一段话，中途如何被动作、沉默或插话打断，又怎样接回去。"
+        "句意和交流关系成立时，保留已写出的长段展开、重复、回环、改口及不对称、不工整的接话。"
+        "发现有上下文证据的句意、搭配、指代或回应问题时，按样本同类交谈的表达方式局部修补，保留这段发言的意图、铺垫、分量与后续承接。"
+        "样本只作表达参照，人物与剧情事实以当前正文和项目资料为准。〔略去中间内容〕和〔原文跨章〕是样本边界标记。"
+    )
+
+
 def _parse_style_cards_result(value, style_reference):
     text = str(value or "").strip()
     if text.startswith("```"):
@@ -9648,374 +9158,6 @@ def _parse_style_cards_result(value, style_reference):
     if not isinstance(data, dict):
         return []
     return _normalize_style_cards(data.get("cards", []), style_reference)
-
-
-def _style_json_data(value):
-    text = str(value or "").strip()
-    if text.startswith("```"):
-        text = re.sub(r"^```(?:json)?\s*", "", text, flags=re.IGNORECASE)
-        text = re.sub(r"\s*```$", "", text)
-    candidates = [text]
-    for pattern in (r"\{.*\}", r"\[.*\]"):
-        match = re.search(pattern, text, flags=re.DOTALL)
-        if match and match.group(0) != text:
-            candidates.append(match.group(0))
-    for candidate in candidates:
-        try:
-            data = json.loads(candidate)
-        except Exception:
-            continue
-        if isinstance(data, (dict, list)):
-            return data
-    return {}
-
-
-def _style_json_object(value):
-    data = _style_json_data(value)
-    if isinstance(data, dict):
-        return data
-    if isinstance(data, list):
-        return {"cards": data}
-    return {}
-
-
-def _style_card_items_from_json(value, *keys):
-    data = _style_json_data(value)
-    if isinstance(data, list):
-        return data
-    if not isinstance(data, dict):
-        return []
-    for key in keys or ("cards",):
-        items = data.get(key)
-        if isinstance(items, list):
-            return items
-    return []
-
-
-def _style_card_field(item, *keys):
-    for key in keys:
-        value = item.get(key)
-        if value not in (None, ""):
-            return value
-    return ""
-
-
-def _style_native_vocabulary_seed_terms(profile_text, style_reference, limit=84):
-    """Return the archive's established original vocabulary in stable order."""
-    try:
-        count = max(1, int(limit or 84))
-    except Exception:
-        count = 84
-    return _style_profile_extracted_phrases(profile_text, style_reference)[:count]
-
-
-def _normalize_native_vocabulary_cards(
-    value,
-    style_reference="",
-    required_terms=None,
-    max_cards=STYLE_SEMANTIC_VOCABULARY_LIMIT,
-):
-    reference = str(style_reference or "").strip()
-    expected = []
-    seen_expected = set()
-    for term in required_terms if isinstance(required_terms, (list, tuple)) else []:
-        normalized = _compact_text(term)
-        if normalized and normalized not in seen_expected:
-            expected.append(normalized)
-            seen_expected.add(normalized)
-    allowed = set(expected)
-    cards = []
-    seen = set()
-    for item in value if isinstance(value, list) else []:
-        if not isinstance(item, dict):
-            continue
-        term = _compact_text(item.get("term", item.get("word", "")))
-        if not term or term in seen or (allowed and term not in allowed):
-            continue
-        if len(term) > 16 or not re.search(r"[\u3400-\u9fff]", term):
-            continue
-        source_value = str(
-            item.get("source_evidence", item.get("source_excerpt", item.get("evidence", "")))
-            or ""
-        ).strip()
-        source_evidence = _style_exact_source_excerpt(reference, source_value) if reference else source_value
-        if reference and (not source_evidence or term not in _compact_text(source_evidence)):
-            continue
-        card = {
-            "term": term,
-            "meaning": str(item.get("meaning", "") or "").strip()[:180],
-            "emotional_temperature": str(item.get("emotional_temperature", "") or "").strip()[:100],
-            "speaker_or_viewpoint": str(item.get("speaker_or_viewpoint", item.get("ownership", "")) or "").strip()[:160],
-            "use_when": str(item.get("use_when", "") or "").strip()[:220],
-            "sentence_position": str(item.get("sentence_position", "") or "").strip()[:130],
-            "natural_collocations": str(item.get("natural_collocations", "") or "").strip()[:200],
-            "avoid_when": str(item.get("avoid_when", "") or "").strip()[:220],
-            "source_evidence": source_evidence[:500],
-        }
-        if not all(card[key] for key in (
-            "meaning", "emotional_temperature", "speaker_or_viewpoint", "use_when",
-            "sentence_position", "natural_collocations", "avoid_when", "source_evidence",
-        )):
-            continue
-        cards.append(card)
-        seen.add(term)
-        if len(cards) >= max(1, int(max_cards or STYLE_SEMANTIC_VOCABULARY_LIMIT)):
-            break
-    if expected:
-        order = {term: index for index, term in enumerate(expected)}
-        cards.sort(key=lambda item: order.get(item["term"], len(order)))
-    return cards
-
-
-def _parse_native_vocabulary_cards_result(value, style_reference, required_terms=None):
-    data = _style_json_object(value)
-    return _normalize_native_vocabulary_cards(
-        data.get("cards", []),
-        style_reference,
-        required_terms=required_terms,
-    )
-
-
-def _normalize_style_voice_cards(value, style_reference="", max_cards=12):
-    reference = str(style_reference or "").strip()
-    cards = []
-    seen = set()
-    for index, item in enumerate(value if isinstance(value, list) else [], 1):
-        if not isinstance(item, dict):
-            continue
-        card_id = str(item.get("id", "") or "").strip().upper()
-        if not re.fullmatch(r"VC\d{2}", card_id) or card_id in seen:
-            card_id = f"VC{index:02d}"
-            while card_id in seen:
-                index += 1
-                card_id = f"VC{index:02d}"
-        source_value = str(_style_card_field(
-            item,
-            "source_evidence", "source_excerpt", "evidence", "source",
-            "原文证据", "原文片段", "证据", "样本证据",
-        ) or "").strip()
-        source_evidence = _style_exact_source_excerpt(reference, source_value) if reference else source_value
-        card = {
-            "id": card_id,
-            "title": str(_style_card_field(item, "title", "name", "标题", "声纹标题") or "").strip()[:80],
-            "owner": str(_style_card_field(item, "owner", "speaker", "viewpoint", "归属", "人物", "视角") or "").strip()[:160],
-            "voice_features": str(_style_card_field(
-                item, "voice_features", "features", "voice", "语言特征", "声纹", "口吻特征"
-            ) or "").strip()[:600],
-            "use_when": str(_style_card_field(item, "use_when", "use", "适用", "适用场景", "什么时候用") or "").strip()[:240],
-            "avoid_when": str(_style_card_field(item, "avoid_when", "avoid", "边界", "不用在", "避免") or "").strip()[:240],
-            "source_evidence": source_evidence[:500],
-        }
-        if not all(card[key] for key in (
-            "title", "owner", "voice_features", "use_when", "avoid_when", "source_evidence",
-        )):
-            continue
-        cards.append(card)
-        seen.add(card_id)
-        if len(cards) >= max(1, int(max_cards or 12)):
-            break
-    return cards
-
-
-def _parse_style_voice_cards_result(value, style_reference):
-    return _normalize_style_voice_cards(
-        _style_card_items_from_json(value, "cards", "voice_cards", "声纹卡", "人物与叙述声纹卡"),
-        style_reference,
-    )
-
-
-def _normalize_style_technique_cards(value, style_reference="", max_cards=12):
-    reference = str(style_reference or "").strip()
-    cards = []
-    seen = set()
-    for index, item in enumerate(value if isinstance(value, list) else [], 1):
-        if not isinstance(item, dict):
-            continue
-        card_id = str(item.get("id", "") or "").strip().upper()
-        if not re.fullmatch(r"TC\d{2}", card_id) or card_id in seen:
-            card_id = f"TC{index:02d}"
-            while card_id in seen:
-                index += 1
-                card_id = f"TC{index:02d}"
-        source_value = str(_style_card_field(
-            item,
-            "source_evidence", "source_excerpt", "evidence", "source",
-            "原文证据", "原文片段", "证据", "样本证据",
-        ) or "").strip()
-        source_evidence = _style_exact_source_excerpt(reference, source_value) if reference else source_value
-        card = {
-            "id": card_id,
-            "title": str(_style_card_field(item, "title", "name", "标题", "技法标题") or "").strip()[:80],
-            "trigger": str(_style_card_field(item, "trigger", "use_when", "适用", "触发条件", "何时使用") or "").strip()[:260],
-            "use_method": str(_style_card_field(item, "use_method", "method", "写法", "使用方法", "技法") or "").strip()[:600],
-            "avoid_when": str(_style_card_field(item, "avoid_when", "avoid", "边界", "不用在", "避免") or "").strip()[:280],
-            "source_evidence": source_evidence[:500],
-        }
-        if not all(card[key] for key in (
-            "title", "trigger", "use_method", "avoid_when", "source_evidence",
-        )):
-            continue
-        cards.append(card)
-        seen.add(card_id)
-        if len(cards) >= max(1, int(max_cards or 12)):
-            break
-    return cards
-
-
-def _parse_style_technique_cards_result(value, style_reference):
-    return _normalize_style_technique_cards(
-        _style_card_items_from_json(value, "cards", "technique_cards", "技法卡", "条件性叙事技法卡"),
-        style_reference,
-    )
-
-
-def _normalize_semantic_style_archive(cache_entry, style_reference=""):
-    entry = cache_entry if isinstance(cache_entry, dict) else {}
-    schema = str(entry.get("style_archive_schema", "") or "").strip()
-    try:
-        if schema == STYLE_SEMANTIC_ARCHIVE_SCHEMA:
-            version = int(entry.get("semantic_archive_version", 0) or 0)
-        else:
-            # Runtime callers may pass the already-normalized semantic archive
-            # returned by this helper.  Accept that shape instead of clearing
-            # the V4 vocabulary and voice cards on a second normalization pass.
-            version = int(entry.get("version", 0) or 0)
-    except Exception:
-        version = 0
-    if schema and schema != STYLE_SEMANTIC_ARCHIVE_SCHEMA:
-        return {}
-    if version < STYLE_SEMANTIC_ARCHIVE_VERSION:
-        return {}
-    vocabulary = _normalize_native_vocabulary_cards(
-        entry.get("native_vocabulary_cards", []), style_reference
-    )
-    voices = _normalize_style_voice_cards(entry.get("voice_cards", []), style_reference)
-    techniques = _normalize_style_technique_cards(entry.get("technique_cards", []), style_reference)
-    runtime_pack = str(entry.get("runtime_voice_pack", "") or "").strip()
-    if not vocabulary or not voices or not techniques or not runtime_pack:
-        return {}
-    return {
-        "version": version,
-        "native_vocabulary_cards": vocabulary,
-        "voice_cards": voices,
-        "technique_cards": techniques,
-        "runtime_voice_pack": runtime_pack,
-    }
-
-
-def _format_native_vocabulary_cards(cards, limit=18000):
-    rows = []
-    for card in _normalize_native_vocabulary_cards(cards):
-        rows.append(
-            f"【{card['term']}】真义：{card['meaning']}；情绪温度：{card['emotional_temperature']}；"
-            f"说话/视角：{card['speaker_or_viewpoint']}；适用：{card['use_when']}；"
-            f"句位：{card['sentence_position']}；自然搭配：{card['natural_collocations']}；"
-            f"不用在：{card['avoid_when']}。"
-        )
-    if not rows:
-        return ""
-    text = (
-        f"以下{len(rows)}项都是作者原样本中实际存在的语言材料，全部保留在本章上下文。"
-        "它们不是每章逐个打卡的词表：当当前人物、情绪和句位吻合时，优先用这里的原生表达替代模型默认的书面话或套路话；"
-        "不吻合就不硬塞。必须按每项的说话归属、情绪温度和不用边界使用，不能把所有词都安给同一个人。\n"
-        + "\n".join(rows)
-    )
-    return text[:max(0, int(limit or 18000))]
-
-
-def _format_style_voice_cards(cards, limit=6000):
-    rows = []
-    for card in _normalize_style_voice_cards(cards):
-        rows.append(
-            f"【{card['id']}｜{card['title']}】归属：{card['owner']}；声纹：{card['voice_features']}；"
-            f"适用：{card['use_when']}；边界：{card['avoid_when']}。"
-        )
-    if not rows:
-        return ""
-    return (
-        "人物声纹是每章常驻的语言层，只在对应人物开口、心理或贴近其视角的叙述出现时落实；"
-        "不为了展示声纹而新增对白、吵架或笑点。"
-        "卡内样本人物名、称呼和关系只用于理解功能口吻，写当前小说时必须映射成当前人物，"
-        "严禁把样本姓名、关系和事件带入正文。\n" + "\n".join(rows)
-    )[:max(0, int(limit or 6000))]
-
-
-def _format_style_technique_cards(cards, limit=6500):
-    rows = []
-    for card in _normalize_style_technique_cards(cards):
-        rows.append(
-            f"【{card['id']}｜{card['title']}】仅当：{card['trigger']}。写法：{card['use_method']}。"
-            f"不用于：{card['avoid_when']}。"
-        )
-    if not rows:
-        return ""
-    return (
-        "以下只是条件性叙事技法，默认不启用。它们不能决定章节发生什么，也不能把普通矛盾改成公开辩论、"
-        "连续拆台、围观合唱或流程核验；只有当前提纲本来就有相同场景且触发条件成立时才可局部借用。\n"
-        + "\n".join(rows)
-    )[:max(0, int(limit or 6500))]
-
-
-def _build_style_semantic_vocabulary_context(style_reference, terms, limit=NOVEL_AI_CONTEXT_LIMIT):
-    reference = str(style_reference or "").strip()
-    terms = [str(term or "").strip() for term in terms if str(term or "").strip()]
-    instruction = (
-        "【任务】\n"
-        "只针对下面列出的作者原生词语或习惯短语建立《词语义卡》，不得新增、删除、合并或替换词条。"
-        "每个词条恰好一张卡，meaning必须写作者实际怎么用而不是字典释义；emotional_temperature写情绪温度；"
-        "speaker_or_viewpoint写适合哪类人物说、内心独白还是贴近角色的旁白；use_when写自然适用场景；"
-        "sentence_position写常落在句首、句中、动作后、对白落点等什么位置；natural_collocations写与动作、语气、"
-        "称呼或前后句的自然搭配；avoid_when写会显得不合人物、不合情绪或误读意思的边界。"
-        "source_evidence必须从完整原文逐字连续截取一段真实上下文，且必须包含该词，不得拼接、改写或补字。"
-        "允许现代口语、粗口、饭圈词和网络词，它们不是污染；不要把所有词解释成搞笑或冲突用语。"
-        "只输出合法JSON：{\"cards\":[{\"term\":\"\",\"meaning\":\"\",\"emotional_temperature\":\"\","
-        "\"speaker_or_viewpoint\":\"\",\"use_when\":\"\",\"sentence_position\":\"\","
-        "\"natural_collocations\":\"\",\"avoid_when\":\"\",\"source_evidence\":\"\"}]}。"
-    )
-    return "\n\n".join(part for part in (
-        "【必须覆盖的词条】\n" + "、".join(terms),
-        "【作者完整原文】\n" + reference,
-        instruction,
-    ) if part)[:int(limit or NOVEL_AI_CONTEXT_LIMIT)]
-
-
-def _build_style_voice_cards_context(style_reference, limit=NOVEL_AI_CONTEXT_LIMIT):
-    instruction = (
-        "【任务】\n"
-        "从作者完整原文建立6至10张《角色与叙述声纹卡》。只提炼语言层：主视角旁白、主角说话、"
-        "不同功能配角的说话方式、冲突中的接话节奏、日常口语和情绪表达。"
-        "不得把连续拆台、围观合唱、反转、流程推进等剧情组织方法写成常驻声纹；也不得把任一声纹写成每章必须有笑点或对话。"
-        "每卡必须给出owner、voice_features、use_when、avoid_when和逐字连续的source_evidence。"
-        "只输出合法JSON：{\"cards\":[{\"id\":\"VC01\",\"title\":\"\",\"owner\":\"\","
-        "\"voice_features\":\"\",\"use_when\":\"\",\"avoid_when\":\"\",\"source_evidence\":\"\"}]}。"
-    )
-    return "\n\n".join(("【作者完整原文】\n" + str(style_reference or "").strip(), instruction))[:int(limit or NOVEL_AI_CONTEXT_LIMIT)]
-
-
-def _build_style_technique_cards_context(style_reference, limit=NOVEL_AI_CONTEXT_LIMIT):
-    instruction = (
-        "【任务】\n"
-        "从作者完整原文建立5至10张《条件性叙事技法卡》。这类卡只能记录在特定场景才可局部使用的组织办法，"
-        "例如公开反应链、字面拆台、身份揭晓、喜剧反差、平台弹幕、危机急停等。"
-        "每张必须把trigger写得具体，把avoid_when写得严格：普通情绪冲突、私人谈话、关系拉扯、日常推进默认不调用。"
-        "技法卡绝不能成为章节模板，不能要求反复证明同一件事，不能把矛盾写成质问—否认—解释—再反驳的辩论流程。"
-        "每卡给出逐字连续source_evidence。只输出合法JSON：{\"cards\":[{\"id\":\"TC01\",\"title\":\"\","
-        "\"trigger\":\"\",\"use_method\":\"\",\"avoid_when\":\"\",\"source_evidence\":\"\"}]}。"
-    )
-    return "\n\n".join(("【作者完整原文】\n" + str(style_reference or "").strip(), instruction))[:int(limit or NOVEL_AI_CONTEXT_LIMIT)]
-
-
-def _build_style_runtime_voice_pack_context(voice_cards, technique_cards, limit=NOVEL_AI_CONTEXT_LIMIT):
-    voices = _format_style_voice_cards(voice_cards, limit=9000)
-    techniques = _format_style_technique_cards(technique_cards, limit=9000)
-    instruction = (
-        "【任务】\n"
-        "根据声纹卡和条件技法卡，写一份1200至2200字的《V4运行时文风总则》。"
-        "只写正文扩写时始终要遵守的语言原则、人物口吻区分、口语与叙述的关系、段落节奏边界，以及条件技法的默认关闭原则。"
-        "不要复述任何原文剧情、人物名、专有物件或逐字证据；不要列出词表；不要把公开围观、连续拆台、反转或喜剧当成每章要求；"
-        "明确普通冲突优先写人物目标、选择、关系变化和直接后果，避免证明链、办案流程和来回讲道理。直接输出运行时总则正文。"
-    )
-    return "\n\n".join(part for part in ("【角色与叙述声纹卡】\n" + voices if voices else "", "【条件性技法卡】\n" + techniques if techniques else "", instruction) if part)[:int(limit or NOVEL_AI_CONTEXT_LIMIT)]
 
 
 def _build_style_cards_context(style_reference, combined_sheet="", persona="", limit=NOVEL_AI_CONTEXT_LIMIT):
@@ -10058,11 +9200,6 @@ def _format_style_cards(cards, limit=6500):
             f"原文片段：\n{card.get('source_excerpt', '')}"
         )
     return "\n\n".join(parts)[:max(0, int(limit or 6500))]
-
-
-def _style_mandatory_voice_cards(cards):
-    # Original excerpts are conditional evidence, not per-chapter quotas.
-    return []
 
 
 def _style_cards_selected_by_plan(cards, style_plan, max_cards=3):
@@ -10354,47 +9491,14 @@ def _build_style_persona_context(combined_sheet):
     )[:NOVEL_AI_CONTEXT_LIMIT]
 
 
-def _build_style_rules_context(original_context, combined_sheet, persona, style_reference, limit=NOVEL_AI_CONTEXT_LIMIT):
-    original = str(original_context or "").strip()
-    sheet = str(combined_sheet or "").strip()
-    persona_text = str(persona or "").strip()
-    reference = str(style_reference or "").strip()
-    excerpts = _select_style_reference_excerpts(reference, original, 8000) if reference else ""
-    instruction = (
-        "【任务】\n"
-        "根据当前章节的剧情资料，从作者写作档案中选择真正适用于本章的写法，生成《本章文风执行规则》。"
-        "规则必须覆盖剧情组织、场景推进、人物反应、信息揭示、叙述习惯词、句式框架、"
-        "对白总体声纹、当前人物各自的说话方式、格式节奏和章节收束；每条都要能让正文模型直接执行。"
-        "必须列出本章适用的高频/稳定惯用词和句式，以及本章不适用、不得硬塞的词；"
-        "必须把角色卡中的语言方式与作者的功能角色声纹结合，不能让所有人物说成同一种口气。"
-        "不要改变、增删或重新安排当前章节既定剧情，不要把参考片段的角色、设定、物件或原句带入新正文。"
-        "必须明确本章应沿用的原文手法和应抑制的模型默认写法，但不要输出剧情提纲。"
-        "控制在1600至3000个中文字符，只输出规则正文。"
-    )
-    fixed = [
-        f"【作者写作档案】\n{sheet}" if sheet else "",
-        f"【作者人格】\n{persona_text}" if persona_text else "",
-        f"【与本章写作功能接近的原文证据】\n{excerpts}" if excerpts else "",
-        instruction,
-    ]
-    fixed_length = sum(len(part) + 2 for part in fixed if part)
-    original_budget = max(0, int(limit or NOVEL_AI_CONTEXT_LIMIT) - fixed_length)
-    if len(original) > original_budget:
-        original = _clip_context_text(original, original_budget, keep_tail=False, preserve_lines=True)
-    return "\n\n".join(part for part in [f"【当前章节资料】\n{original}"] + fixed if part)[:int(limit or NOVEL_AI_CONTEXT_LIMIT)]
-
-
-def _compose_style_profile(combined_sheet, persona, chapter_rules=""):
+def _compose_style_profile(combined_sheet, persona):
     parts = []
     sheet = str(combined_sheet or "").strip()
     persona_text = str(persona or "").strip()
-    rules = str(chapter_rules or "").strip()
     if persona_text:
         parts.append("【作者人格】\n" + persona_text)
     if sheet:
         parts.append("【证据化作者写作档案】\n" + sheet)
-    if rules:
-        parts.append("【本章文风执行规则】\n" + rules)
     return "\n\n".join(parts)
 
 
@@ -10587,11 +9691,11 @@ def _style_execution_structure_contract(style_reference, context):
         f"- 每1000字非空段落中心区间为{bands['density_low']:.1f}-{bands['density_high']:.1f}段；段落长度中位数可参考{max(1, median - 8)}-{median + 8}字。",
         f"- 15字以内短段占比中心区间为{bands['short_pct_low']:.0f}%-{bands['short_pct_high']:.0f}%。",
         f"- 非对白35字以内单句短段占比可参考{max(0, single_short_pct - 15):.0f}%-{min(100, single_short_pct + 15):.0f}%。",
-        "- 对白根据人物、场景和剧情需要自然出现；句长、轮数和对白比例随场景变化，不设数量目标，也不因偏离样本比例压缩对白。",
+        "- 对白沿着完整样本的交流组织自然展开；需要充分交流时保留连续长对白，允许停顿、回环、临时转向和不对称接话，具体长短随人物与场景变化。",
         f"- 普通对象名、操作名、阴性结果不得独立成段；约本章篇幅最多保留{noun_short_limit}个非对白名词独段，只留给真正改变认知的首次命名。",
         "- 连续3个及以上普通非对白短段应合并；真正的转折、对白、打断和样本式强调不为统计强行合并。",
         "- 只有连续问答既在重复已知内容，又没有人物口吻、情绪、关系或场景作用时才自然合并；确认、迟疑、短句和情绪回环是否保留由语境决定。",
-        "- 段落密度和短段比例同时明显漂移时，检查无效换行；对白无论长短，按人物、场景、情绪和关系需要保留。",
+        "- 段落密度和短段比例同时明显漂移时，检查无效换行；交流有铺垫、回应、情绪或关系作用时，保留其连续展开和自然起伏。",
     ]
     return "\n".join(lines)
 
@@ -10722,12 +9826,12 @@ def _style_native_vocabulary_text(
     return (
         f"以下{len(phrases)}项均由约{reference_chars}字当前文风样本实际提取，词后×N是它在完整样本中的实际出现次数。"
         "次数只用于还原相对密度，不是每章配额；不能因为档案把一组词概括为高频，就把组内每个词都当成高频。"
-        "高复现原词可在语义适用时稳定沿用，中复现原词按场景选择，低频场景词只在语义、人物和情绪真正吻合时使用，"
-        "不能把低频词变成每章固定口头禅、转折标签或人物反应。任何一项的正文密度都不得明显高于完整样本。"
+        "高复现原词可在语义适用时稳定沿用，中复现原词按场景选择，低频场景词随人物、语义和情绪自然出现；"
+        "正文整体沿着完整样本的自然密度和读感展开。"
         "这些词都是可主动使用的作者原生口语、习惯词和惯用短语。"
         "正文遇到语义相同或接近的模型默认表达时，优先保留这些原词，不为追求词汇变化改成更工整、书面或常见的AI措辞。"
         "现代口语和网络词不因故事时代背景自动书面化；可用于具有现代认知人物的对白、心理和贴近其视角的叙述。"
-        "每章按人物、语义和情绪自然选用，不设最低数量、不轮换打卡，也不为使用某个词新增对白、笑点或剧情。"
+        "词语随人物、语义和情绪自然选用，整体交流读感优先于逐项覆盖；当前剧情和自然表达决定是否出现。"
         + (
             "括号内是按本章目标篇幅换算的软密度上沿，不是禁词或硬配额；真正必要的修辞回环允许自然多一次，"
             "但不得让同一个低频词、动作标签或判断短语在一章内反复承担相同功能。"
@@ -10813,10 +9917,9 @@ def _style_recent_vocabulary_usage_text(
 def _mandatory_style_voice_contract(style_cards=None):
     return (
         "【常驻人物语言声纹｜每章静默执行】\n"
-        "常驻的是实际说话人物各自的词序、称呼、语气、接话方式和动作衔接，不是固定剧情场面。"
-        "人物开口时必须保持彼此可区分，不能让所有人物采用同一种固定腔调；人物没有必要开口时，不得为了展示声纹新增对白。"
-        "日常口语指符合身份的自然表达，不等于必须出现笑话、误读或俏皮话。"
-        "质疑、拒绝、反驳、群体反应和喜剧反差只有当前提纲本来存在相应冲突且场景适用时才写，不设次数、不要求两轮接话，也不单独制造反应来验收。"
+        "常驻的是完整样本中真实的交流组织、接话方式和动作衔接，具体表达随当前人物、关系、场景和压力变化。"
+        "人物开口时依据当前目的和听话对象自然表达，日常口语也随情境变化。"
+        "质疑、拒绝、反驳、群体反应和喜剧反差随当前冲突、人物关系与现场情绪自然发生，只有真正服务场景时才保留。"
         "功能型原文片段卡全部按适用与禁用边界选择；没有真正匹配的卡时不选。"
     )
 
@@ -11211,7 +10314,7 @@ def _prose_scene_grounding_guidance(compact=False):
         "冲突可以保留，但连续对白不要变成每句都反驳、质问、解释或下结论的对抗式问答；整场对话应在信息、关系、情绪或人物行动上有所作用，"
         "不要求每一轮都新增信息、升级压力或立即推动行动，也不把对白统一压短。"
         "人物可以按当下关系、情绪和事件压力自然铺垫、确认、迟疑、绕话或回环；这些表达承担人物口吻、情绪变化或关系意味时应当保留。"
-        "需要时穿插动作、表情、停顿、视线、当下念头、犹豫、期待、身体感受或现场反馈，表现人物未说出口的顾虑和情绪，"
+        "需要时穿插动作、表情、停顿、视线、当下念头、犹豫、期待、身体感受、心理活动或现场反馈，表现人物未说出口的顾虑和情绪，"
         "不要求每次心理变化立即变成行动。具体详略由人物关系、事件压力、场景和项目文风决定，不设固定句数、动作频率或统一段落结构，也不要机械地每句配同类动作；流程信息的概括要求不用于压缩人物交流、心理或情绪。\n"
     )
 
@@ -11221,14 +10324,14 @@ def _style_voice_priority_guidance():
     return (
         "【仿写优先级｜已加载文风档案】\n"
         "在不改变当前项目事实、人物身份、剧情顺序和事件结果的前提下，完整文风正文样本是正文表达的最高标准。"
-        "正文表达优先顺序是：当前项目事实与人物身份，其次是完整样本中真实出现的"
-        "叙述声纹、对白声纹、习惯词、语气词、连接词、停顿和句式，最后才是通用自然表达。"
-        "通用表达只负责保证事实准确、人物归属和语境自然，不得把样本中真实反复出现的文风特征主动抹平。"
-        "如果上下文另有作者原生用词池或声纹卡，也与完整样本共同作为证据；没有这些分区时，直接从完整样本提取。"
-        "争执、惊讶、委屈、紧张、暧昧、得意、恐惧或失控等情绪明显的场景，优先调用完整样本中"
-        "适合当前人物的语气词、习惯短语、称呼、反问、停顿、重复、改口和接话方式；情绪平稳时也不要因此改成脱离样本的普通书面句。"
-        "语气词、习惯短语、称呼、反问、停顿、重复、改口和接话方式，随当前人物的目的、关系和现场情绪自然承接；"
-        "人物声音、剧情事实和关系结果保持一致。"
+        "正文表达优先顺序是：当前项目事实与人物身份，其次是完整样本中真实出现的叙述声纹、对白组织、"
+        "习惯词、连接词、停顿、句式松紧和情绪落点，最后才是通用自然表达。"
+        "通用表达只负责保证事实准确、人物归属和语境自然；完整样本中的真实长短变化、说话承接和不工整表达，"
+        "应作为当前正文的主要落笔参照。"
+        "如果上下文另有作者原生用词池或声纹卡，也与完整样本共同作为证据；没有这些分区时，直接从完整样本理解写法。"
+        "争执、惊讶、委屈、紧张、暧昧、得意、恐惧或失控等情绪明显的场景，优先调用完整样本中适合当前人物的"
+        "接话、铺垫、回环、解释、反问、停顿、重复、改口和长段展开方式；情绪平稳时也沿用样本的自然叙述温度。"
+        "这些表达随当前人物的目的、关系和现场情绪自然承接，人物声音、剧情事实和关系结果保持一致。"
         "通用语言约束与文风样本发生冲突时，以当前项目事实、人物归属、语境准确和文风样本共同成立为准。\n"
     )
 
@@ -11275,16 +10378,19 @@ def _prose_dialogue_naturalness_guidance():
     )
 
 
-def _prose_language_accuracy_guidance():
+def _prose_language_accuracy_guidance(style_active=False):
     """Keep dialogue intelligible without imposing a fixed sentence style."""
     return (
         "【句意与词义搭配】\n"
         "正文使用词义搭配准确、句意清楚的中文表达；对白按人物当下真正想表达的意思，写成符合身份、时代、关系和情绪的自然口语。"
-        + _prose_dialogue_naturalness_guidance()
+        + ("" if style_active else _prose_dialogue_naturalness_guidance())
         +
         "写完后核对可疑句中的行动者、动作、对象、条件和结果是否符合本意，量词与中心词是否搭配自然；"
         "需要补足时按日常中文补足必要信息，让对方直接听懂。"
-        "主语或宾语在语境明确时可以自然省略，短答、停顿和修辞也按语境保留，不为补齐句子而硬扩写。"
+        "主语或宾语在语境明确时可以自然省略，"
+        + ("停顿和修辞结合当前人物及原文写法判断。" if style_active else
+           "短答、停顿和修辞也按语境保留，不为补齐句子而硬扩写。")
+        +
         "动词要和对象的惯用搭配相符，例如训练强度通常说‘提高’或‘加大’；人物作出承诺时，直接写明由谁采取什么做法，"
         "如‘这笔债我会想办法解决’，不要让承诺者消失成‘债务会解决’；物件作为证据时，写明人物怎样用它证明事情，"
         "如‘我拿这张照片证明当年的事’。照片只提供画面里实际拍到的内容，不能替人物说清照片没有记录的经历。"
@@ -11381,7 +10487,7 @@ def _prose_abstract_expression_examples_guidance():
 """
 
 
-def _prose_language_review_guidance():
+def _prose_language_review_guidance(style_dialogue=False):
     """Review complete sentences before extracting derived chapter data."""
     return (
         "【正文语言审读与局部修补】\n"
@@ -11391,7 +10497,7 @@ def _prose_language_review_guidance():
         "按完整句子核对谁在说话、谁采取行动、动作作用于谁或什么，以及产生什么结果；"
         "分句转换时明确各分句的行动者，使字面句意准确表达人物本意。"
         "对能猜出大意但动作关系错接、抽象词与具体动作硬拼的句子，也按实际关系重新表达整句。"
-        + _prose_dialogue_naturalness_guidance()
+        + ("" if style_dialogue else _prose_dialogue_naturalness_guidance())
         +
         "先直接核对字面句意是否表达人物本意，再检查行动者、动作对象、承诺责任、指代和实际结果；"
         "修补优先处理按字面理解会误认上述关系的句子，以及常用搭配明确不成立的表达；"
@@ -11402,16 +10508,22 @@ def _prose_language_review_guidance():
         "还要核对动词与对象是否惯用搭配，例如‘提高/加大训练强度’；搭配生硬的句子也要按人物实际要表达的具体意思重写。"
         "抽象概念替人完成具体动作的句子，"
         "改为人物对实际做法、条件或后果的判断；按原意重新组织整句的主语、动作和对象，使表面句意与说话意图相符。"
-        "对白即使语法成立，也要结合人物身份、交流场景和相邻接话检查明显的书面说明腔、资料复述感、回应错位和衔接生硬；"
-        "原意与回应关系能够由上下文确定时，用符合人物身份、关系和现场情绪的日常说法作局部替换，"
-        "让台词接住对方正在问、担心或表达的内容。"
+        + (
+            "结合人物身份、交流现场及对白参照判断明显的资料复述、回应错位或表达生硬是否有具体证据。"
+            if style_dialogue else
+            "对白即使语法成立，也要结合人物身份、交流场景和相邻接话检查明显的书面说明腔、资料复述感、回应错位和衔接生硬；"
+            "原意与回应关系能够由上下文确定时，用符合人物身份、关系和现场情绪的日常说法作局部替换，"
+            "让台词接住对方正在问、担心或表达的内容。"
+        )
+        +
         "prose_review.issues逐项记录可定位原文和具体问题；原意能够由上下文确定的语义、搭配或句意问题，"
         "在repair_patches中提供逐项对应、符合人物口吻且词义准确的局部替换；"
         "上述可定位的对白自然度问题也提供对应补丁；问题判断须结合正文、相邻接话和已明确的人物关系，"
         "说明具体的搭配、句意或接话缺陷；书面程度、句式长短和含蓄程度结合人物身份与交流场景判断，"
         "修补结合上下文保留人物身份、称谓指向、人物关系、说话目的和情绪态度。"
         "存在问题的用词、搭配和句式，按准确、惯用、符合交流场景的中文重新表达；"
-        "对白采用贴合人物身份与当下情境的自然口语，让相邻接话衔接顺畅。"
+        + ("" if style_dialogue else "对白采用贴合人物身份与当下情境的自然口语，让相邻接话衔接顺畅。")
+        +
         "以完整问题句为修补单位，必要时连同紧邻接话一起调整；before逐字复制正文中唯一出现的连续原文，"
         "不足8字时带上相邻原文以便唯一定位，after保留定位所带入的正确内容。"
         "修补保留说话人、事实、人物决定、确定程度、承诺强度、否定范围和剧情结果。"
@@ -11538,10 +10650,12 @@ def _build_full_style_imitation_guidance(style_reference, include_expression_gui
         "写当前章节时，让样本中的人物功能映射成当前小说的人物，让样本中的场景和事件映射成当前小说的场景和事件。"
         "以全文反复出现的语言习惯和每一处细微变化为依据，吸收其中的常用说法、句法松紧、叙述视角、对白衔接、"
         "情绪递进、信息露出、反应落点和章节收束。\n"
+        + _style_dialogue_imitation_guidance()
+        + "\n"
         "留意同一种情绪在样本中会随着人物关系和现场温度改变落点：有时落在一句接话，有时落在一个动作、一个物件，"
         "有时由旁白中的具体变化自然显出。把这种自然变化带进当前正文，让每一章保留作者的熟悉感，也保留当前人物独有的反应与节奏。\n"
         "轻松、尴尬、紧张、难过、关系拉扯和情节推进都可以从完整样本里寻找相应的写法，让当前人物按照自己的身份、"
-        "关系与处境自然说话、行动和感受。样本的特色词、口头习惯、接话方式和叙述温度随着人物和场景自然出现，"
+        "关系与处境自然说话、行动和感受。样本中的特色表达、接话方式和叙述温度随着人物和场景自然出现，"
         "形成一篇属于当前故事、同时读起来像同一位作者写出的正文。\n"
         "不得把参考原文的人物、剧情、物件或句子带入当前正文。\n"
         + (_natural_expression_guidance(style_active=True) if include_expression_guidance else "")
@@ -11557,7 +10671,6 @@ def _build_style_execution_context(
     chapter_index=0,
     limit=NOVEL_AI_CONTEXT_LIMIT,
     vocabulary_profile_text="",
-    semantic_archive=None,
 ):
     """Build the prose prompt from the full sample instead of a runtime rule pack."""
     effective_limit = int(limit or NOVEL_AI_CONTEXT_LIMIT)
@@ -11868,313 +10981,6 @@ def _extract_prose_delivery_result(value, require_marker=False):
     }
 
 
-def _build_style_audit_context(style_reference, draft_text, profile_text="", local_reasons=None, limit=NOVEL_AI_CONTEXT_LIMIT):
-    reference = str(style_reference or "").strip()
-    audit_reference = (
-        reference if len(reference) <= 16000
-        else _select_style_reference_excerpts(reference, draft_text, 12000)
-    )
-    draft = str(draft_text or "").strip()
-    profile = str(profile_text or "").strip()
-    reasons = [str(reason).strip() for reason in (local_reasons or []) if str(reason or "").strip()]
-    local_block = "\n".join(f"- {reason}" for reason in reasons) or "- 本地结构指标均在允许范围内"
-    instruction = (
-        "【审校任务】\n"
-        "独立比较样本与候选正文的写法。忽略两者剧情、人物和题材不同，不因候选剧情完整或好看而加分。"
-        "逐项检查：叙事口吻、语言粗糙/工整程度、习惯词及其使用场景、常用句首和句式框架、"
-        "动作与生理反应词、说话标签、对白表达、称呼与语气词、不同功能角色的说话方式、"
-        "段落起落、对白与叙述结合方式、背景插入方式、"
-        "情绪来源、场景推进逻辑、信息揭示顺序、强调句习惯和章节收束。"
-        "必须判断候选是否为了词汇丰富而替换了样本会重复使用的词，或让所有人物使用了同一种模型口吻。"
-        "如果只是合并换行但句子组织仍不同，必须判定不通过。"
-        "忽略样本因网页复制、OCR或文档提取产生的异常空格、异形字符、断词和明显标点错误。"
-        "审校只能要求改变表达方式，绝不能要求删除、提前、延后或更换候选正文必须完成的剧情事件和结尾事件；"
-        "章节收束只比较语气、段落组织和落点表达，不比较两篇故事具体停在哪个事件。"
-        "输出JSON对象：pass（布尔值）、score（0-100整数）、summary（字符串）、issues（数组）。"
-        "issues中的每项必须包含dimension、evidence、instruction；evidence要引用两边的写法差异，"
-        "instruction必须是下一次重写可直接执行的要求。issues最多列5项真正影响整体读感的阻断差异，"
-        "不要为了覆盖全部分析维度而罗列轻微差异；正常标点、语法规范和剧情题材差异不构成问题。"
-        "score达到80且不存在明显文风差异时pass才可为true。"
-        "只输出JSON，不要Markdown代码块。"
-    )
-    parts = [
-        f"【AI文风画像】\n{profile}" if profile else "",
-        f"【本地结构验收】\n{local_block}",
-        (
-            f"【正文风格样本】\n{audit_reference}"
-            if audit_reference == reference else
-            f"【正文风格样本｜从约{len(_compact_text(reference))}字完整样本分层选取】\n{audit_reference}"
-        ),
-        f"【候选正文】\n{draft}",
-        instruction,
-    ]
-    text = "\n\n".join(part for part in parts if part)
-    return text[:int(limit or NOVEL_AI_CONTEXT_LIMIT)]
-
-
-def _parse_style_audit_result(value):
-    text = str(value or "").strip()
-    if text.startswith("```"):
-        text = re.sub(r"^```(?:json)?\s*", "", text, flags=re.IGNORECASE)
-        text = re.sub(r"\s*```$", "", text)
-    candidates = [text]
-    match = re.search(r"\{.*\}", text, flags=re.DOTALL)
-    if match and match.group(0) != text:
-        candidates.append(match.group(0))
-    data = None
-    for candidate in candidates:
-        try:
-            parsed = json.loads(candidate)
-        except Exception:
-            continue
-        if isinstance(parsed, dict):
-            data = parsed
-            break
-    if not isinstance(data, dict):
-        return {
-            "pass": False,
-            "score": 0,
-            "summary": "文风审校结果无法解析。",
-            "issues": [{
-                "dimension": "审校格式",
-                "evidence": text[:500],
-                "instruction": "重新按样本文风完整重写，并严格控制结构指标。",
-            }],
-        }
-    try:
-        score = max(0, min(100, int(float(data.get("score", 0) or 0))))
-    except Exception:
-        score = 0
-    issues = []
-    for item in data.get("issues", []) if isinstance(data.get("issues"), list) else []:
-        if isinstance(item, dict):
-            dimension = str(item.get("dimension", "文风") or "文风").strip()
-            evidence = str(item.get("evidence", "") or "").strip()
-            instruction = str(item.get("instruction", "") or "").strip()
-        else:
-            dimension = "文风"
-            evidence = str(item or "").strip()
-            instruction = evidence
-        if evidence or instruction:
-            issues.append({"dimension": dimension, "evidence": evidence, "instruction": instruction})
-    passed = bool(data.get("pass")) and score >= 80 and not issues
-    return {
-        "pass": passed,
-        "score": score,
-        "summary": str(data.get("summary", "") or "").strip(),
-        "issues": issues,
-    }
-
-
-def _build_style_plot_acceptance_context(project, chapter_index, execution_text=""):
-    project = project if isinstance(project, dict) else {}
-    chapters = project.get("chapters", []) if isinstance(project.get("chapters"), list) else []
-    if chapter_index < 0 or chapter_index >= len(chapters):
-        return ""
-    chapter = chapters[chapter_index] if isinstance(chapters[chapter_index], dict) else {}
-    execution = str(execution_text or "").strip()
-    current_outline = _strip_static_foreshadow_outline_fields(chapter.get("outline", ""))
-    current_basis = execution or current_outline or "暂无明确规划"
-    current_label = "本章唯一剧情执行清单" if execution else "本章规划验收原文"
-    previous_boundary = _chapter_previous_opening_boundary_text(project, chapter_index)
-    parts = [
-        "只按已经合并去重的唯一剧情拍点验收本章；原始提纲里人物任务、主线任务、本章目标、必须发生和结尾钩子"
-        "如果描述同一事件，不构成多次叙述任务。每个拍点必须在终稿中真实发生，不能只在人物想法、预告或章末说明中提及。"
-        "现有连续性事实只用于验收事实是否冲突，不要求正文复述。"
-        "同时对照前两章已完成事件，除明确持续动作和必要承接外，不得复演已经完成的冲突、解释、对话结论或结尾钩子。",
-        f"【{current_label}】\n{current_basis}",
-    ]
-    if previous_boundary:
-        parts.append(
-            "【章首承接硬验收】\n"
-            "上一章结尾已经向读者发布，终稿不能再次写出或同义重写其中的末句、对白、声音、动作落点、结论或情绪。"
-            "本章必须从新反应、新结果、新阻力或新信息起笔；终稿验收必须提供章首前三段中的首个新句逐字证据，"
-            "并用一句话说明这个章首新增变量。合法起笔分别是：对白后的新反应/回答、动作后的新结果/阻力、声音后的声源/新反应。\n"
-            + "上一章已发布结尾的最后三段：\n"
-            + "\n".join(_style_boundary_paragraphs(previous_boundary, limit=3))
-        )
-    previous_blocks = []
-    for previous_index in range(max(0, chapter_index - 2), chapter_index):
-        previous = chapters[previous_index]
-        if not isinstance(previous, dict):
-            continue
-        actual_outline = str(previous.get("actual_outline", "") or "").strip()
-        summary = str(previous.get("summary", "") or "").strip()
-        body = str(previous.get("text", "") or "").strip()
-        completed_events = actual_outline or summary or "暂无"
-        boundary_label = (
-            "章末承接（已发布事实，用于去重）"
-            if previous_index == chapter_index - 1 and body
-            else "章末承接（只用于承接与去重）"
-        )
-        boundary_text = (
-            "\n".join(_style_boundary_paragraphs(body, limit=3))
-            if body else "暂无"
-        )
-        previous_blocks.append(
-            "第{}章《{}》\n已完成事件：{}\n{}：{}".format(
-                previous_index + 1,
-                str(previous.get("title", "") or "").strip(),
-                _clip_context_text(completed_events, 1200, preserve_lines=True) or "暂无",
-                boundary_label,
-                boundary_text,
-            )
-        )
-    if previous_blocks:
-        parts.append("【前两章已完成内容｜只用于承接与去重】\n" + "\n\n".join(previous_blocks))
-    return "\n\n".join(parts)
-
-
-def _context_section_blocks(value):
-    """Return heading-delimited context blocks without changing their content."""
-    text = str(value or "").strip()
-    if not text:
-        return []
-    matches = list(re.finditer(r"(?m)^【([^】\r\n]+)】\s*$", text))
-    if not matches:
-        return []
-    blocks = []
-    for index, match in enumerate(matches):
-        end = matches[index + 1].start() if index + 1 < len(matches) else len(text)
-        title = str(match.group(1) or "").strip()
-        body = text[match.end():end].strip()
-        if title and body:
-            blocks.append((title, f"【{title}】\n{body}"))
-    return blocks
-
-
-def _compact_style_finalize_source_context(
-    original_context,
-    style_reference="",
-    limit=STYLE_FINALIZE_SOURCE_CONTEXT_LIMIT,
-):
-    """Build a continuity-safe packet for body-only finalization.
-
-    The first draft already receives the complete project packet. The
-    finalizer needs the same identity and selected continuity facts, but does
-    not need every copy of the global catalog and planning instructions again.
-    """
-    original = str(original_context or "").strip()
-    blocks = _context_section_blocks(original)
-    if not blocks:
-        if len(original) <= int(limit or STYLE_FINALIZE_SOURCE_CONTEXT_LIMIT):
-            return original
-        return _clip_context_text(
-            original,
-            int(limit or STYLE_FINALIZE_SOURCE_CONTEXT_LIMIT),
-            keep_tail=True,
-            preserve_lines=True,
-        )
-    by_title = {}
-    for title, block in blocks:
-        by_title.setdefault(title, []).append(block)
-
-    selected = []
-    selected_titles = set()
-
-    def add_title(title, budget):
-        values = by_title.get(title, [])
-        if not values:
-            return
-        remaining_budget = max(0, int(budget or 0))
-        for block in values:
-            if remaining_budget <= 0:
-                break
-            body = block.split("\n", 1)[1] if "\n" in block else block
-            clipped = _clip_context_text(
-                body,
-                min(remaining_budget, max(80, int(budget or 0))),
-                preserve_lines=True,
-            )
-            if clipped:
-                selected.append(f"【{title}】\n{clipped}")
-                selected_titles.add(title)
-                remaining_budget -= len(clipped)
-
-    core_budgets = (
-        ("项目核心信息", 500),
-        ("长篇进度 / 节奏", 400),
-        ("长篇继承规则", 700),
-        ("剧情连续性参考", 2200),
-        ("剧情执行硬约束", 2200),
-        ("本章写作长度", 500),
-        ("本次任务", 700),
-        ("当前章节", 4500),
-        ("小说圣经", 1500),
-        ("世界观 / 规则", 1500),
-        ("当前状态快照", 4500),
-        ("全局紧凑状态目录", 2500),
-        ("后续规划参考", 1600),
-        ("后章衔接点", 700),
-        ("活跃连续性事实", 5000),
-        ("近期阶段档案", 2200),
-        ("续写承接点", 2200),
-        ("前文继承摘要", 2500),
-        ("近几章连续性", 2500),
-        ("本章相关人物", 3500),
-        ("本章相关设定", 2200),
-        ("本章相关伏笔", 1200),
-        ("本章唯一剧情执行清单", 3500),
-    )
-    for title, budget in core_budgets:
-        add_title(title, budget)
-
-    style_prefixes = (
-        "AI文风画像",
-        "作者人格",
-        "剧情组织人格",
-        "人物与场景人格",
-        "叙述习惯词与句法声纹",
-        "对白总体声纹",
-        "功能角色说话方式",
-        "格式节奏与使用边界",
-        "风格锁定规则",
-        "正文风格参考",
-        "代表片段",
-        "观众期待值",
-    )
-    core_compacted = "\n\n".join(selected)
-    style_budget = max(
-        0,
-        min(9000, int(limit or STYLE_FINALIZE_SOURCE_CONTEXT_LIMIT) - len(core_compacted) - 800),
-    )
-    style_used = 0
-    for title, block in blocks:
-        if title in selected_titles or not any(title.startswith(prefix) for prefix in style_prefixes):
-            continue
-        remaining = style_budget - style_used
-        if remaining <= 120:
-            break
-        body = block.split("\n", 1)[1] if "\n" in block else block
-        clipped = _clip_context_text(body, remaining, preserve_lines=True)
-        if clipped:
-            selected.append(f"【{title}】\n{clipped}")
-            selected_titles.add(title)
-            style_used += len(clipped)
-
-    has_reference = any(
-        title.startswith("正文风格参考") or title.startswith("代表片段")
-        for title in selected_titles
-    )
-    if not has_reference and style_reference:
-        remaining = max(0, style_budget - style_used)
-        excerpt = _select_style_reference_excerpts(
-            style_reference,
-            original,
-            min(6000, remaining),
-        ) if remaining > 120 else ""
-        if excerpt:
-            selected.append(f"【正文风格参考｜终稿分层选段】\n{excerpt}")
-
-    compacted = "\n\n".join(selected)
-    if not compacted:
-        return original
-    hard_limit = int(limit or STYLE_FINALIZE_SOURCE_CONTEXT_LIMIT)
-    if len(compacted) <= hard_limit:
-        return compacted
-    return _clip_context_text(compacted, hard_limit, keep_tail=True, preserve_lines=True)
-
-
 def _build_chapter_execution_hard_constraints(project, chapter_index):
     """Expose selected continuity facts without turning them into a boundary checklist."""
     project = project if isinstance(project, dict) else {}
@@ -12234,633 +11040,6 @@ def _build_chapter_execution_hard_constraints(project, chapter_index):
         if rows:
             lines.append(label + "（如无本章明确变化，保持不变）：\n" + "\n".join(rows[:10]))
     return _clip_context_text("\n".join(lines), 4200, preserve_lines=True)
-
-
-def _build_style_finalize_context(
-    original_context,
-    draft_text,
-    profile_text="",
-    style_reference="",
-    local_reasons=None,
-    output_target=0,
-    limit=NOVEL_AI_CONTEXT_LIMIT,
-    memory_selection_index="",
-    project=None,
-    chapter_index=0,
-    include_memory=True,
-    execution_text="",
-    style_plan="",
-    style_cards=None,
-    rescue_from_candidate=False,
-    vocabulary_profile_text="",
-):
-    original = _append_ai_style_profile_to_context(
-        original_context,
-        _style_runtime_profile(profile_text, style_reference, include_structure=False),
-        limit=limit,
-    )
-    if not include_memory:
-        original = _compact_style_finalize_source_context(
-            original,
-            style_reference=style_reference,
-        )
-    draft = str(draft_text or "").strip()
-    execution = str(execution_text or "").strip()
-    chapter_style_plan = str(style_plan or "").strip()
-    voice_identity_required = bool(execution and _compact_text(style_reference))
-    if voice_identity_required:
-        chapter_style_plan = _ensure_mandatory_style_voice_plan(chapter_style_plan)
-    chapter_style_plan = _remove_style_layout_metrics(chapter_style_plan)
-    mandatory_voice_contract = (
-        _mandatory_style_voice_contract(style_cards)
-        if voice_identity_required else ""
-    )
-    target = int(output_target or 0) or _style_output_target_from_context(original)
-    narrative_mode = _style_narrative_mode_from_plan(chapter_style_plan)
-    narrative_mode_contract = _style_narrative_mode_contract(target, narrative_mode)
-    style_card_limit = 1
-    selected_cards = _style_cards_selected_by_plan(
-        style_cards,
-        chapter_style_plan,
-        max_cards=style_card_limit,
-    )
-    selected_cards_text = _format_style_cards(selected_cards, limit=5600)
-    native_vocabulary = _style_native_vocabulary_text(
-        vocabulary_profile_text or profile_text,
-        style_reference,
-        output_target=target,
-    )
-    recent_vocabulary = _style_recent_vocabulary_usage_text(
-        project,
-        chapter_index,
-        vocabulary_profile_text or profile_text,
-        style_reference,
-    )
-    reasons = [str(reason).strip() for reason in (local_reasons or []) if str(reason or "").strip()]
-    reason_text = _style_generation_issue_text(reasons)
-    previous_boundary = _chapter_previous_opening_boundary_text(project, chapter_index)
-    opening_acceptance_text = (
-        "存在上一章已发布结尾时，终稿必须从新反应、新结果、新阻力或新信息起笔；"
-        "上一章的末句、对白、声音、动作落点、结论和情绪不能原样或同义重写。"
-        "合法起笔是对白后的新反应/回答、动作后的新结果/阻力、声音后的声源/新反应。"
-        "验收JSON中的opening_continuation如有填写，证据必须来自章首前三段；字段缺失不等于正文失败，"
-        "但实际复演上一章结尾仍然是硬错误。"
-        if previous_boundary else
-        "本章没有需要验收的上一章章首边界；不要伪造opening_continuation字段。"
-    )
-    acceptance_schema = (
-        "{"
-        + (
-            '"opening_continuation":{"first_new_sentence":"章首前三段中的首个新句逐字原文",'
-            '"new_action_or_result":"该句带来的新反应、新结果、新阻力或新信息"},'
-            '"timeline_commitment_check":{"prior_deadline_or_promise":"前文期限或承诺的简短原意；确无则写无",'
-            '"current_schedule":"终稿采用的当前时间安排；确无则写无","compatible":true},'
-            if previous_boundary else ""
-        )
-        + '"previous_chapter_repetition_check":true,"logic_continuity_check":true,'
-        '"procedural_expansion_check":true,"mechanical_prose_check":true,'
-        '"role_voice_attribution_check":true}'
-    )
-    preflight_text = _style_finalize_preflight_targets(
-        style_reference,
-        draft,
-        target,
-    )
-    priority_edit_text = _style_finalize_priority_edit_text(
-        style_reference,
-        draft,
-        target,
-    )
-    reference_structure = _style_text_structure(style_reference)
-    draft_structure = _style_text_structure(draft)
-    draft_structure_errors = _style_finalize_acceptance_errors(
-        "",
-        draft,
-        {},
-        style_reference,
-        target,
-    )
-    draft_length_usable = bool(
-        draft_structure["chars"] >= 300
-        and (
-            not target
-            or target * 0.85 <= draft_structure["chars"] <= target * 1.15
-        )
-    )
-    edit_candidate_in_place = bool(
-        execution
-        and draft
-        and not rescue_from_candidate
-        and draft_length_usable
-        and not draft_structure_errors
-    )
-    # A from-execution rewrite does not receive the rejected backup body. Do
-    # not ask the model to merge a specific number of paragraphs or dialogue
-    # turns from text that is intentionally absent from the request.
-    candidate_metrics_relevant = bool(
-        rescue_from_candidate or edit_candidate_in_place or not execution
-    )
-    if not candidate_metrics_relevant:
-        reasons = []
-        reason_text = ""
-        preflight_text = ""
-        priority_edit_text = ""
-    in_place_structure_contract = (
-        "底稿结构已经通过；终稿不得为了留下修改痕迹拆段、补对白或改坏自然节奏。"
-        "只允许保留原有自然排版，或合并确有重复的相邻表达。"
-        if edit_candidate_in_place else ""
-    )
-    reference_profile = (
-        _build_style_reference_profile(style_reference, target, include_structure=False)
-        if style_reference else ""
-    )
-    delivery_targets = []
-    if target:
-        delivery_targets.append(f"终稿正文控制在{round(target * 0.85)}-{round(target * 1.15)}字")
-    delivery_targets.extend([
-        "自然排版只跟随样本文本读感，不执行固定换行、短句、对白或结构统计目标",
-        "办案式流程和机械感是硬约束：非主线的查证、审批、封存、交接、记录、责任确认不得扩成流程播报；连续同构动作、重复解释和段尾总结必须压缩",
-        "能不用“几个字/几个词/几个音节”就不用；真要写字数，标点符号、引号和空格都不计入字数",
-    ])
-    delivery_text = "\n".join(f"- {item}" for item in delivery_targets)
-    delivery_audit_text = ""
-    plot_acceptance = _build_style_plot_acceptance_context(
-        project,
-        int(chapter_index or 0),
-        execution_text=execution,
-    )
-    repetition_boundary = _style_repetition_boundary_text()
-    instruction = (
-        "【终稿编辑任务】\n"
-        + (
-            f"【本章首要编辑动作】\n{priority_edit_text}\n"
-            if priority_edit_text else ""
-        )
-        + "先独立核对首次正文是否完整执行本章剧情、人物设定、前文连续性和结尾要求，再对照正文风格样本检查写法。"
-        "直接交付修订后的终稿，不要先输出审校报告。剧情正确的内容必须保留，不得为了文风删除、替换、提前或延后既定事件；"
-        "只在确有必要时调整叙述方式、句式、段落组织、对白衔接、信息揭示和收束表达。"
-        "如果首次正文已经比任何改写更贴近样本，可以原样保留正文。"
-        "程序可能根据样本结构在首次正文和修订稿之间择优，因此所有evidence_quote必须从首次正文逐字复制，"
-        "并在终稿正文中保留完全相同的连续短句；不得把证据句改写成只存在于其中一个版本的表达。"
-        "必须单独完成一次语言声纹校准：按作者人格中的高频/稳定层级，在适用场景沿用样本反复出现的"
-        "句首、连接词、动作修饰词、生理反应短语、解释框架和说话标签，不得为了词汇丰富强行换同义词；"
-        "作者人格的宽泛‘高频’概括必须让位于【作者原生用词池】标注的完整样本实际次数；"
-        "局部或限定场景的词不得硬塞，低频词不能变成每章口头禅，任何惯用词都不得集中堆砌或明显超过样本密度。"
-        "必须单独完成一次对白声纹校准：只重点校准声纹表列出的1至2名核心人物，结合角色卡落实其称呼、"
-        "语气词、接话和动作插入方式；其他人物只在剧情必须开口时自然继承人物卡，不能为了区分口吻轮流发言。"
-        + narrative_mode_contract
-        + mandatory_voice_contract
-        + "如果提供【本章声纹执行表】，它只校准同一剧情的语言，不得新增剧情任务；剧情完整、人物自然反应和片段卡适用边界优先。"
-        "核心声纹人物必须保持可区分；其他实际说话人物只需符合身份，没有必要开口的人物不为展示声纹新增台词。"
-        "片段卡原文只以【本章选定功能片段卡】实际列出的卡为准；声纹表中提到但未列出的卡视为未选，不执行。"
-        "每张选定卡只控制声纹表指定的一个拍点或连续小场景，到表中停止位置立即退出，不能把其判断方式、专业口吻或段落节拍扩散到全章。"
-        "只模仿选定卡的组织机制、用词频率和对白节拍，绝不能复制其人物、设定、事件或连续原句。"
-        "连续性事实只用于后续验收和修复，不能逐条显性写进正文；不得给每个判断机械补齐风险说明或写成处置报告。"
-        "专业信息先写它造成的决定、冲突或结果，再补读者非知道不可的最短原因；"
-        "不得自行补齐提纲没有要求的现实处置流程，也不得把同一判断拆给多人重复确认。"
-        "角色差异必须体现在句法、称呼、语气和接话，不能只靠职责术语区分。"
-        "必须逐段完成逻辑连续性核对：时间词、年份和先后顺序不能互相打架；原因必须先于结果；"
-        "代词必须只有一个明确指向，同时出现两个可能对象时直接写姓名；人物的生死、清醒、伤势、位置、权限和物件持有状态"
-        "必须与已发布正文及当前状态一致。提纲内部存在互斥描述时，以已确认事实为准，正文只保留一种成立状态。"
-        "必须把前两章已经成立的期限、倒计时、预约和承诺与终稿当前时间安排并列核对；若当前计划会占满期限、倒置先后或让承诺无法履行，"
-        "先按已发布正文最小调整当前时间，再在timeline_commitment_check中写出前文约束、终稿安排并确认兼容，不能直接填true。"
-        "章首承接状态合并成一个自然中段，不得把人物站姿、伤势、环境和能力状态连续拆成电影分镜。"
-        "同一人物连续说出的几句对白必须自然衔接，或由真正承担反应/操作的动作标签连接；不能每句都另起一段。"
-        "多路消息在章末接入时禁止使用‘第一路、第二路、第三路、第四路’逐项播报；先用一个声音打断，再由人物动作和窗口变化承接后续升级。"
-        "章末必须停在声纹表指定的具体动作、声音、异常、后果或一句人物对白上；落点之后禁止追加抽象阶段宣告、对称三段总结或商业预告句。"
-        "输出前静默检查字数、自然排版读感、句式、对白衔接、习惯用词、对白声纹以及人物、物品、地点、伤势和结尾状态。"
-        "必须按【终稿剧情验收清单】逐项确认唯一剧情拍点已经执行，并删除非必要的前两章剧情复演；"
-        "终稿前在内部逐段检查净推进：连续两到四段可以共同完成一个强调或情绪单元，"
-        "但如果整组内容没有带来新动作、新信息、新决定、新后果或必要情绪转折，就必须删除或并入前文。"
-        + repetition_boundary
-        + opening_acceptance_text
-        + (f"以下只用于防止机械漂移，不得为了命中数字制造内容：\n{delivery_text}\n" if delivery_text else "\n")
-        +
-        "必须严格使用以下六个分区标题，标题不得改名；正文中不要出现分析、评分、修改说明或其他分区标题：\n"
-        "【终稿正文】\n可直接写入章节的完整正文\n\n"
-        "【终稿验收】\n"
-        + acceptance_schema + "\n\n"
-        + "剧情执行清单只用于组织本章正文，不要求为每个拍点提交逐字证据；不得因为自然合并表达而重写已经成立的剧情。"
-        "所有check只能在逐段完成对应检查后写true；"
-        "role_voice_attribution_check还必须确认示例句和标志短语没有串给错误人物。"
-        + "人物声纹只检查实际说话人物是否彼此可区分，不要求新增冲突、喜剧、两轮接话或逐字声纹证据。\n\n"
-        "【实际提纲】\n用6-10条短剧情拍点概括终稿已经发生的内容，不补写正文外事件\n\n"
-        "【本章摘要】\n简短概括终稿核心事件和情绪转折\n\n"
-        "【本章需继承的关键事实】\n逐条记录后文必须继承的人物关系、伤势、物品、地点、线索、伏笔和结尾状态\n\n"
-        "【长篇记忆更新】\n"
-        + _long_form_update_contract_instructions(project or {}, chapter_index)
-    )
-    if not include_memory:
-        source_instruction = (
-            "以上次终稿为正文底稿，完整保留已经发生的剧情、因果、人物状态、具体信息和章末落点；"
-            "只针对【备用正文的本地检测结果】调整语言组织、合并无效碎片、校准对白衔接和必要句式。"
-            "不得从剧情执行清单重新写一版，也不得删掉或替换原有拍点。"
-            if rescue_from_candidate else
-            "备用正文的篇幅与整体读感已经通过本地验收，以它为正文底稿，完整保留已经发生的剧情、因果、"
-            "人物状态、具体信息、自然段落和章末落点；只做确有必要的语言声纹、人物口吻、信息揭示和"
-            "句式校准。不得从零重写，也不得为了显得修改充分而增加对白、拆段或替换原本自然的表达。"
-            + in_place_structure_contract
-            if edit_candidate_in_place else
-            "根据剧情执行清单从零写出完整终稿。执行清单只提供剧情事实和顺序，不是可沿用的正文表达；"
-            "不得把备用草稿的句子、碎片排列、动作分镜或措辞当成底稿，也不要做逐句润色。"
-            "清单只是场景转折索引，不是一条拍点对应一次换行、一句对白或一次结论总结的模板；"
-            "同一场景内的相邻拍点必须连成自然的冲突单元，写完场景后再从正文中选择验收证据，"
-            "不能围绕验收字段反向拼装正文。"
-            if execution else
-            "先独立核对首次正文是否完整执行本章剧情、人物设定、前文连续性和结尾要求，再对照正文风格样本检查写法。"
-        )
-        fallback_instruction = (
-            "本次必须保留上次终稿的全部有效剧情，只调整未通过的验收项。"
-            if rescue_from_candidate else
-            "如果任何改写会损伤剧情、自然度或现有读感，允许原样保留已经合格的正文；禁止为留下修改痕迹而改写。"
-            if edit_candidate_in_place else
-            "必须重新组织整章，不能退回备用正文草稿。"
-            if execution else
-            "如果首次正文已经比任何改写更贴近样本，可以原样保留。"
-        )
-        instruction = (
-            "【终稿编辑任务】\n"
-            + (
-                f"【本章首要编辑动作】\n{priority_edit_text}\n"
-                if priority_edit_text else ""
-            )
-            + source_instruction
-            + "本次只负责小说正文，不生成提纲、摘要、关键事实或状态资料。"
-            "剧情事件、人物、设定、时间顺序、因果关系和结尾承接必须完整保留；"
-            "在这些内容不变的前提下，可以彻底重组句式、自然排版、对白衔接、叙述节奏和信息揭示方式。"
-            "不要保留备用草稿或模型默认写法中的碎片化排版、机械强调、分镜动作流或对白堆砌。"
-            + fallback_instruction
-            + "必须按作者人格和原文证据校准习惯词、句式框架、说话标签、称呼、语气词和接话方式；"
-            "样本会重复使用的词不应被模型默认同义词替换，但主导语言节奏不是待覆盖词表；局部词不能硬塞，"
-            "不得把多个习惯词平均撒在整章，不同人物不能写成同一种口气。"
-            + (
-                "逐句检查【作者原生用词池】：凡是正文正在使用模型常见词，而词池中存在语义和人物口吻都匹配的作者原词，"
-                "优先改用作者原词；现代口语可自然进入现代认知人物的对白、心理和贴近其视角的叙述。"
-                "以词池中的完整样本实际次数和复现层级校准密度；低频场景词不能写成每章口头禅、转折标签或固定人物反应。"
-                "不要求覆盖全部词，也不得为了命中词库破坏语义或新增情节。"
-                if native_vocabulary else ""
-            )
-            + narrative_mode_contract
-            + mandatory_voice_contract
-            + "【本章声纹执行表】只校准同一剧情的语言；剧情完整、人物自然反应和片段卡适用边界优先，不能把表内项目改写成新增场面。"
-            + "只重点校准声纹表列出的1至2名核心人物；其他人物只在剧情必须开口时自然继承人物卡，"
-            "没有必要开口的人物不为展示声纹新增台词，也不为了区分口吻轮流发言。"
-            "片段卡原文只以【本章选定功能片段卡】实际列出的卡为准；表中提到但未列出的卡视为未选。"
-            "每张卡只控制表中指定的一个拍点或连续小场景，到停止位置立即退出，不能把同一种专业判断、命令口吻或段落节拍铺满全章；"
-            "只模仿组织机制、用词频率和对白节拍，禁止复制其中人物、设定、事件或连续原句。"
-            "连续性事实不得逐条显性改写成正文；事实冲突由逻辑验收和局部修复处理，不得为每个判断机械补齐风险限定。"
-            "专业信息先写它造成的决定、冲突或结果，再补读者非知道不可的最短原因；"
-            "不得自行补齐提纲没有要求的现实处置流程，也不得把同一判断拆给多人重复确认。"
-            "角色差异必须体现在句法、称呼、语气和接话，不能只靠职责术语区分。"
-            "必须逐段核对时间顺序、因果、代词指向和人物生死/清醒/位置/持有状态；"
-            "提纲内部出现互斥描述时，以已发布正文、当前状态和更具体的已确认事实为准，正文只保留一种成立状态。"
-            "章首承接状态合并成一个自然中段，不得拆成电影分镜；多路消息在章末接入时禁止用‘第一路、第二路、第三路、第四路’逐项播报，"
-            "先用一个声音打断，再由人物动作和窗口变化承接后续升级。"
-            "同一人物连续说出的几句对白必须自然衔接，或由真正承担反应/操作的动作标签连接，不能每句都另起一段。"
-            "章末必须停在声纹表指定的具体动作、声音、异常、后果或一句人物对白上，禁止再追加抽象阶段宣告或对称三段总结。"
-            + "输出前静默检查人物、物品、地点、伤势、时间、因果、结尾状态、对白声纹、办案式流程扩张和机械化表达。"
-            + "段落排版指标已删除；自然排版、句式、对白衔接和习惯用词只用于贴近读感，不能据此新增、拆分或删改剧情。"
-            "只有普通说明、同义确认、重复边界说明和流程问答既形成机械播报，又没有人物、情绪或关系作用时才自然合并；保留有作用的接话、犹豫与心理层次。"
-            "同一证据或判断的‘能证明什么、不能证明什么’只完整说明一次；后续核验只写新增结果及其造成的选择或后果。"
-            + "必须按【终稿剧情验收清单】逐项确认唯一剧情拍点已经执行，并删除非必要的前两章剧情复演。"
-            + "终稿前在内部逐段检查净推进：相邻几段可以共同完成一个强调或情绪单元，"
-            "但如果整组内容没有带来新动作、新信息、新决定、新后果或必要情绪转折，就必须删除或并入前文。"
-            + repetition_boundary
-            + opening_acceptance_text
-            + (
-                f"以下只用于防止机械漂移，不得为了命中数字制造内容：\n{delivery_text}\n"
-                if delivery_text else "\n"
-            )
-            + delivery_audit_text
-            + "严格只输出以下两个分区，不输出提纲、摘要、状态JSON、审校报告、评分、修改说明或Markdown代码块：\n"
-            f"【终稿正文】\n{NOVEL_PROSE_START_MARKER}\n可直接写入章节的完整正文\n{NOVEL_PROSE_END_MARKER}\n\n"
-            "【终稿验收】\n"
-            + acceptance_schema + "\n"
-            + "剧情执行清单只用于组织本章正文，不要求逐项提交逐字证据；正文应保留自然的事件合并，不要为了满足验收格式补写解释。"
-            + "人物声纹只检查实际说话人物是否彼此可区分，不要求新增冲突、喜剧、两轮接话或逐字声纹证据。"
-            + "previous_chapter_repetition_check只能在对照前两章并删除无新增变量的复演后写true；"
-            "logic_continuity_check只能在逐段核对时间顺序、因果、代词唯一指向，以及人物生死、清醒、位置、权限和物件持有状态后写true；"
-            "timeline_commitment_check必须先摘出前文已成立的期限或承诺和终稿当前安排；确实都没有时两项写‘无’，"
-            "只要存在期限冲突、倒计时被占满或履约时间不足，就必须先修正文，不能把compatible写成true；"
-            "提纲内部存在互斥描述时，还必须确认终稿只保留与已确认事实一致的一种状态。"
-            "procedural_expansion_check只能在确认没有把非主线调查、核验、审批、封存、交接和记录扩成流程播报后写true；"
-            "mechanical_prose_check只能在确认没有同构动作、重复解释、纯流程复问和段尾总结形成机械化播报后写true；自然接话、情绪回环、必要心理活动或关系回应不属于机械播报；"
-            "这两项是硬约束，明确为false时必须修正文；字段缺失不等于失败。"
-            "paragraph_structure_check如模型自行提供，只作诊断，不是重写条件；"
-            "role_voice_attribution_check只能在逐句核对说话人、示例句归属和当前问答逻辑后写true。"
-        )
-    if include_memory:
-        instruction = (
-            "【终稿编辑任务】\n"
-            "依据剧情执行清单和备用正文交付完整终稿。硬性保留本章必须发生、因果顺序、人物状态、物件归属、时间地点和章末承接；"
-            "发现硬矛盾时做最小修复，不新增提纲外流程、解释或事件。"
-            "正文写法以作者样本和本章声纹表为最高标准：常驻执行人物对白、冲突声纹、日常口语和自然适用的作者原生词，"
-            "用它们替换模型惯用表达，但不凑词频、不把低频词写成口头禅。"
-            "项目叙事策略只决定本章兑现与情绪方向，不得显性讲解；动作、对白、心理、关系回应和后果随场景自然配合，只压缩无人物、情绪或关系作用的流程复述、专业赘述、重复确认和机械总结。"
-            "当前状态快照、下一章记忆选择和未决任务只约束连续性，不是本章待办；当前提纲未明确安排的事项必须保持未决，"
-            "不得扩成拍点、对白、核验或处置流程。"
-            "自然排版与句式跟随样本读感变化，不执行固定换行、固定短句、固定对白数量或六种主叙事模式。"
-            "章首从上一章触发后的新变量开始，章末停在具体动作、对白、信息或后果。"
-            "严格输出六个分区：\n"
-            f"【终稿正文】\n{NOVEL_PROSE_START_MARKER}\n完整正文\n{NOVEL_PROSE_END_MARKER}\n\n"
-            "【终稿验收】\n" + acceptance_schema + "\n\n"
-            "【实际提纲】\n6-10条概括终稿已发生内容\n\n"
-            "【本章摘要】\n简短概括核心事件与情绪变化\n\n"
-            "【本章需继承的关键事实】\n只写后文必须继承的变化\n\n"
-            "【长篇记忆更新】\n" + _long_form_update_contract_instructions(project or {}, chapter_index)
-        )
-    else:
-        severe_rescue_rewrite = bool(
-            rescue_from_candidate
-            and any(
-                reason.startswith("终稿正文长度明显偏离目标")
-                or reason.startswith("终稿结构同时向短碎方向漂移")
-                for reason in reasons
-            )
-        )
-        vocabulary_density_rescue = bool(
-            rescue_from_candidate
-            and any(
-                reason.startswith("终稿原生词密度明显高于样本")
-                for reason in reasons
-            )
-        )
-        if rescue_from_candidate:
-            if severe_rescue_rewrite:
-                task_heading = "【终稿整章压缩补救】"
-                task_rule = (
-                    "上一版终稿的剧情拍点、因果、人物状态和章末钩子必须全部保留，但原来的无效换行、"
-                    "重复问答、同义解释和模型化动作标签不是必须保留内容。当前长度和自然读感已经明显漂移，"
-                    "需要整章压缩重组时，只合并无效碎片和无人物、情绪或关系作用的流程复问；"
-                    "保留自然对白、情绪回环与必要心理，篇幅不足时围绕已有场景补足人物体验，不一律减少台词；不能只做少量同义改写后原样交付，也不能新增说明、流程或事件。"
-                )
-            else:
-                task_heading = "【终稿局部补救】"
-                task_rule = (
-                    "以上一版终稿为底稿，只修【已确认硬验收问题】列出的硬逻辑、剧情遗漏、明显重复或严重语言漂移。"
-                    "未被问题点涉及的剧情、因果、人物状态、自然段落和作者化表达全部保留；不重新规划，不新增解释、流程或事件。"
-                )
-        elif edit_candidate_in_place:
-            task_heading = "【合格底稿轻量校准】"
-            task_rule = (
-                "当前备用正文的剧情与整体读感已经可用，以它为底稿；允许原样保留合格内容，只校准确有必要的人物口吻、"
-                "作者习惯措辞、重复解释和硬逻辑。不得为了留下修改痕迹而拆段、补对白、重排剧情或从零重写。"
-            )
-        elif execution:
-            task_heading = "【仿写终稿任务】"
-            task_rule = (
-                "根据【剧情执行清单】从零写出完整终稿。清单只规定已经确定的剧情事实、顺序和边界，不是正文措辞或段落模板；"
-                "把相邻拍点组织成自然场景，完整落实必须发生与结束变化，不复播上一章结尾，不遗漏前置动作，也不新增提纲外流程。"
-            )
-        else:
-            task_heading = "【首次正文轻量审校】"
-            task_rule = (
-                "以【首次正文】为底稿，只修硬逻辑、剧情遗漏、明显重复和严重语言漂移；不为段落排版指标重排整章。"
-            )
-        instruction = (
-            task_heading + "\n" + task_rule
-            + (
-                "【原生词密度补救】必须按已确认问题中的具体次数逐项降低，并在交付前重新统计【作者原生用词池】的全部词。"
-                "每项最多保留到该词软上沿再自然多一次；不能把删掉的超密词换成另一个原生词、同义动作标签或判断词，"
-                "也不能通过拆句让同一表达重复出现。语义不需要标签时直接省去，必要处保留，不改变剧情。"
-                if vocabulary_density_rescue else ""
-            )
-            + "正文写法以作者样本、人物口吻、习惯词和自然口语为最高标准；选择、动作、对白、心理、关系回应和后果按场景自然配合，"
-            "只压缩无人物、情绪或关系作用的流程复述、专业赘述、同义确认、机械总结和作者式说理。"
-            "当前状态快照、下一章记忆选择和未决任务只约束连续性，不是本章待办；当前提纲未明确安排的事项必须保持未决，"
-            "不得扩成拍点、对白、核验或处置流程。"
-            "本章主线不是调查推理时，关于‘能证明什么/不能证明什么’、隐私规则或查询范围最多完整出现一处；"
-            "机构人物只承担一个改变结果的动作，不能形成流程辩论。"
-            + delivery_audit_text
-            + "本次只负责小说正文，不生成或修改长期记忆资料。"
-            "严格只输出【终稿正文】和【终稿验收】两个分区；验收JSON为："
-            + acceptance_schema
-        )
-    candidate_limit = 24000
-    source_text = draft if (rescue_from_candidate or edit_candidate_in_place) else (execution or draft)
-    if len(source_text) > candidate_limit:
-        half = (candidate_limit - 20) // 2
-        source_text = source_text[:half] + "\n……（中段已截断）……\n" + source_text[-half:]
-    leading_blocks = [
-        f"【终稿剧情验收清单】\n{plot_acceptance}" if plot_acceptance else "",
-        f"【文风重复与推进边界】\n{repetition_boundary}",
-        f"【作者原生用词池｜优先替换AI默认措辞】\n{native_vocabulary}" if native_vocabulary else "",
-        f"【最近章节原生用词密度｜只作软校准】\n{recent_vocabulary}" if recent_vocabulary else "",
-        f"【完整样本文风语言参考｜段落排版指标已删除】\n{reference_profile}" if reference_profile else "",
-        f"【已确认硬验收问题｜只修这些问题】\n{reason_text}" if rescue_from_candidate and reason_text else "",
-        f"【上次终稿｜保留剧情，只修验收问题】\n{source_text}" if rescue_from_candidate else
-        f"【结构已通过的备用正文底稿｜保留剧情与自然段落，只做必要校准】\n{source_text}" if edit_candidate_in_place else
-        f"【剧情执行清单｜只继承事实与顺序，必须从零写作】\n{source_text}" if execution else
-        f"【首次正文】\n{source_text}",
-        f"【本章声纹执行表｜必须逐项落实】\n{chapter_style_plan}" if chapter_style_plan else "",
-        f"【本章选定功能片段卡｜只模仿写法，不复制内容】\n{selected_cards_text}" if selected_cards_text else "",
-    ]
-    trailing_blocks = [
-        instruction,
-        "【自然表达边界】\n" + _natural_expression_guidance(style_active=bool(style_reference)),
-    ]
-    index_text = str(memory_selection_index or "").strip() if include_memory else ""
-    if index_text:
-        base_fixed_length = sum(
-            len(block) + 2
-            for block in leading_blocks + trailing_blocks
-            if block
-        )
-        index_prefix = "【AI资料更新与下一章选择索引】\n"
-        available_index_budget = (
-            int(limit or NOVEL_AI_CONTEXT_LIMIT)
-            - len(original)
-            - base_fixed_length
-            - len(index_prefix)
-            - 128
-        )
-        if 4000 <= available_index_budget < len(index_text):
-            if isinstance(project, dict):
-                index_text = _build_long_form_selection_index(
-                    project,
-                    chapter_index,
-                    limit=available_index_budget,
-                )
-            else:
-                index_text = _clip_context_text(
-                    index_text,
-                    available_index_budget,
-                    preserve_lines=True,
-                )
-    index_block = f"【AI资料更新与下一章选择索引】\n{index_text}" if index_text else ""
-    blocks = leading_blocks + ([index_block] if index_block else []) + trailing_blocks
-    fixed_length = sum(len(block) + 2 for block in blocks if block)
-    original_budget = max(0, int(limit or NOVEL_AI_CONTEXT_LIMIT) - fixed_length)
-    if len(original) > original_budget:
-        original = _clip_context_text(original, original_budget, keep_tail=False, preserve_lines=True)
-    return "\n\n".join(part for part in [original] + blocks if part)[:int(limit or NOVEL_AI_CONTEXT_LIMIT)]
-
-
-def _parse_style_finalize_result(value):
-    text = str(value or "").strip()
-    headings = (
-        "终稿正文",
-        "实际提纲",
-        "本章摘要",
-        "本章需继承的关键事实",
-    )
-    matches = list(re.finditer(
-        r"(?m)^【(终稿正文|终稿验收|实际提纲|本章摘要|本章需继承的关键事实|长篇记忆更新)】\s*$",
-        text,
-    ))
-    sections = {}
-    for index, match in enumerate(matches):
-        end = matches[index + 1].start() if index + 1 < len(matches) else len(text)
-        sections[match.group(1)] = text[match.end():end].strip()
-    body = sections.get("终稿正文", "")
-    if body:
-        bounded = _extract_bounded_novel_output(
-            body,
-            NOVEL_PROSE_START_MARKER,
-            NOVEL_PROSE_END_MARKER,
-            require_marker=True,
-        )
-        body = str(bounded.get("text", "") or "").strip() if bounded.get("ok") else ""
-    acceptance = _parse_style_finalize_acceptance(
-        sections.get("终稿验收", "")
-    )
-    # The independent memory-finalize call owns the outline, summary, facts,
-    # and state transaction. A body plus a parseable acceptance block is
-    # therefore a usable style result even when the vendor omits those extra
-    # sections from this response.
-    parsed = bool(body and acceptance)
-    if not body and text and not matches:
-        bounded = _extract_bounded_novel_output(
-            text,
-            NOVEL_PROSE_START_MARKER,
-            NOVEL_PROSE_END_MARKER,
-            require_marker=True,
-        )
-        body = str(bounded.get("text", "") or "").strip() if bounded.get("ok") else ""
-    return {
-        "text": body,
-        "outline": sections.get("实际提纲", ""),
-        "summary": sections.get("本章摘要", ""),
-        "key_facts": sections.get("本章需继承的关键事实", ""),
-        "acceptance": acceptance,
-        "memory_update": _parse_long_form_memory_update(
-            "【长篇记忆更新】\n" + sections.get("长篇记忆更新", "")
-            if sections.get("长篇记忆更新", "") else ""
-        ),
-        "parsed": parsed,
-    }
-
-
-def _style_candidate_rank(style_reference, candidate, output_target=0):
-    reference = _style_text_structure(style_reference)
-    structure = _style_text_structure(candidate)
-    target = int(output_target or 0)
-    invalid_penalty = 100.0 if structure["chars"] < 300 else 0.0
-    if target and not (target * 0.70 <= structure["chars"] <= target * 1.35):
-        invalid_penalty += 20.0
-
-    def relative_gap(actual, expected, floor=1.0):
-        return abs(float(actual) - float(expected)) / max(float(floor), abs(float(expected)))
-
-    distance = 0.0
-    if target:
-        distance += relative_gap(structure["chars"], target) * 1.5
-    if reference["chars"] >= 500 and structure["chars"] >= 300:
-        distance += relative_gap(structure["paragraphs_per_1000"], reference["paragraphs_per_1000"]) * 3.0
-        distance += relative_gap(structure["paragraph_median"], reference["paragraph_median"]) * 2.0
-        distance += abs(structure["short_paragraph_pct"] - reference["short_paragraph_pct"]) / 100 * 2.0
-        distance += abs(
-            structure["single_sentence_short_paragraph_pct"]
-            - reference["single_sentence_short_paragraph_pct"]
-        ) / 100 * 2.5
-        distance += abs(structure["long_paragraph_pct"] - reference["long_paragraph_pct"]) / 100 * 1.5
-        distance += relative_gap(structure["sentence_median"], reference["sentence_median"]) * 2.0
-    return (round(invalid_penalty + distance, 6),)
-
-
-def _style_candidate_needs_rescue(style_reference, candidate, output_target=0):
-    structure = _style_text_structure(candidate)
-    target = int(output_target or 0)
-    if structure["chars"] < 300:
-        return True
-    if target and not (target * 0.55 <= structure["chars"] <= target * 1.65):
-        return True
-    return False
-
-
-def _build_style_rewrite_context(
-    original_context,
-    draft_text,
-    reasons,
-    limit=NOVEL_AI_CONTEXT_LIMIT,
-    style_reference="",
-    output_target=0,
-    plot_ledger="",
-):
-    original = str(original_context or "").strip()
-    candidate = str(draft_text or "").strip()
-    reason_lines = "\n".join(f"- {reason}" for reason in reasons if str(reason or "").strip())
-    target = int(output_target or 0) or _style_output_target_from_context(original)
-    hard_targets = []
-    if target:
-        hard_targets.append(f"正文总字数控制在约{round(target * 0.85)}-{round(target * 1.15)}字")
-    hard_target_text = "\n".join(f"- {item}" for item in hard_targets)
-    ledger = str(plot_ledger or "").strip()
-    has_style = bool(str(style_reference or "").strip() or "【正文风格参考】\n" in original)
-    instruction = (
-        "【风格验收未通过：本次必须重写】\n"
-        "首次正文的剧情事件、人物关系、设定事实和先后顺序均须保留，不得新增、删减或改换剧情；"
-        "只重写叙述方式、句式和段落组织，使其贴近【正文风格参考】。\n"
-        + (
-            "必须依据剧情事实清单和原项目资料从头重新组织正文，不得沿用首次正文的句子、段落、强调方式和动作镜头。\n"
-            if ledger else ""
-        )
-        +
-        f"检测到的偏差：\n{reason_lines or '- 整体读感与样本偏差明显'}\n"
-        + (f"本次硬性验收范围：\n{hard_target_text}\n" if hard_target_text else "")
-        +
-        "上述硬性范围是通过门槛；任何一项未达到就先自行重写，不要提交不合格结果。"
-        "不得用简单合并换行应付验收；需要同步调整习惯用词、句式框架、说话标签、不同人物的对白声纹、"
-        "叙述与对白衔接、背景铺陈和自然排版读感。"
-        "样本反复使用且适合当前语境的词应原样沿用，不得用模型默认同义词替换；局部词不得硬塞或集中堆砌。"
-        "只输出重写后的完整正文，不输出标题、说明、分析、指标或修改记录。"
-    )
-    if not has_style:
-        instruction = (
-            "【正文语言修订任务】\n"
-            "依据当前章节资料和原正文修订完整正文，保留剧情事实、人物决定、事件顺序和结果。"
-            "结合上下文处理下列明确问题，保持说话人的确定程度、承诺强度、否定范围和态度；正确句子与原段落原样保留。\n"
-            f"待修订问题：\n{reason_lines or '- 检查句意和词义搭配，修订明确的语言错误'}\n"
-            "以完整问题句为单位组织自然表达，保留有作用的短答、省略和接话。"
-            "只输出修订后的完整正文。"
-        )
-    style_marker = "【AI文风画像】" if "【AI文风画像】" in original else "【风格锁定规则】"
-    style_start = original.find(style_marker)
-    if style_start >= 0:
-        base_context = original[:style_start].strip()
-        style_context = _remove_style_layout_metrics(original[style_start:].strip())
-    else:
-        base_context = original
-        style_context = ""
-
-    candidate_limit = 24000
-    if len(candidate) > candidate_limit:
-        half = (candidate_limit - 20) // 2
-        candidate = candidate[:half] + "\n……（中段已截断）……\n" + candidate[-half:]
-    candidate_block = (
-        "【首次正文剧情事实清单，不含需要继承的文风】\n" + ledger
-        if ledger else
-        "【首次正文，仅作为保留剧情的重写底稿】\n" + candidate
-    )
-    fixed_parts = [part for part in (style_context, candidate_block, instruction) if part]
-    fixed_length = sum(len(part) + 2 for part in fixed_parts)
-    base_budget = max(0, int(limit or NOVEL_AI_CONTEXT_LIMIT) - fixed_length)
-    if base_budget <= 0:
-        base_context = ""
-    elif len(base_context) > base_budget:
-        base_context = _clip_context_text(base_context, base_budget, keep_tail=False, preserve_lines=True)
-    parts = [part for part in (base_context, style_context, candidate_block, instruction) if part]
-    return "\n\n".join(parts)[:int(limit or NOVEL_AI_CONTEXT_LIMIT)]
 
 
 def _build_style_reference_profile(style_reference, output_target=0, include_structure=True):
@@ -20008,7 +18187,7 @@ def _parse_memory_repair_result(value):
 
 
 def _parse_prose_review_result(value):
-    """Parse the narrow, independent prose-review response contract."""
+    """Parse the combined prose-review and evidence-based logic-patch response."""
     text = str(value or "").strip()
     fence_match = re.match(r"^```(?:json)?\s*(.*?)\s*```$", text, re.IGNORECASE | re.DOTALL)
     if fence_match:
@@ -20020,6 +18199,7 @@ def _parse_prose_review_result(value):
             "logic_audit": {},
             "prose_review": {},
             "repair_patches": [],
+            "logic_repair_patches": None,
         }
     try:
         data, _offset = json.JSONDecoder().raw_decode(text[start:])
@@ -20029,6 +18209,7 @@ def _parse_prose_review_result(value):
             "logic_audit": {},
             "prose_review": {},
             "repair_patches": [],
+            "logic_repair_patches": None,
         }
     if not isinstance(data, dict):
         return {
@@ -20036,12 +18217,14 @@ def _parse_prose_review_result(value):
             "logic_audit": {},
             "prose_review": {},
             "repair_patches": [],
+            "logic_repair_patches": None,
         }
     return {
         "parsed": True,
         "logic_audit": deepcopy(data.get("logic_audit", {})),
         "prose_review": deepcopy(data.get("prose_review", {})),
         "repair_patches": deepcopy(data.get("repair_patches")),
+        "logic_repair_patches": deepcopy(data.get("logic_repair_patches")),
     }
 
 
@@ -20222,28 +18405,13 @@ def _apply_chapter_prose_repair_patches(final_text, patches):
     return repaired, []
 
 
-def _parse_chapter_logic_repair_result(value):
-    text = str(value or "").strip()
-    fence_match = re.match(r"^```(?:json)?\s*(.*?)\s*```$", text, re.IGNORECASE | re.DOTALL)
-    if fence_match:
-        text = fence_match.group(1).strip()
-    start = text.find("{")
-    if start < 0:
-        return {"parsed": False, "patches": []}
-    try:
-        data, _offset = json.JSONDecoder().raw_decode(text[start:])
-    except Exception:
-        return {"parsed": False, "patches": []}
-    if not isinstance(data, dict) or not isinstance(data.get("patches"), list):
-        return {"parsed": False, "patches": []}
-    return {"parsed": True, "patches": deepcopy(data.get("patches", []))}
-
-
 def _apply_chapter_logic_repair_patches(final_text, issues, patches):
     """Apply model-authored exact replacements; local code makes no semantic decision."""
     body = str(final_text or "").strip()
     issues = issues if isinstance(issues, list) else []
     patches = patches if isinstance(patches, list) else []
+    if not issues and not patches:
+        return body, []
     errors = []
     expected_indexes = set(range(1, len(issues) + 1))
     by_index = {}
@@ -21261,54 +19429,6 @@ def _build_long_form_memory_repair_context(
     )
 
 
-def _build_chapter_logic_repair_context(project, chapter_index, final_text, issues):
-    project = project if isinstance(project, dict) else {}
-    chapters = project.get("chapters", []) if isinstance(project.get("chapters"), list) else []
-    chapter = (
-        chapters[chapter_index]
-        if 0 <= chapter_index < len(chapters) and isinstance(chapters[chapter_index], dict)
-        else {}
-    )
-    selected_issues = [
-        deepcopy(item) for item in issues if isinstance(item, dict)
-    ][:3]
-    requirements = (
-        "【输出要求】\n只修复审查已经用前后逐字证据确认的硬矛盾，不重新审稿，不扩写、删减或重组其他段落。"
-        "每个问题只选择能解除矛盾的最小连续原文范围；优先替换后出现的冲突动作或状态，保留既定剧情结果、人物口吻、"
-        "段落节奏和附近措辞。不得补充解释、流程、总结、伏笔或新事件，也不得把修复写成角色讲道理。"
-        "original_quote必须从最终正文逐字复制且在全文中只出现一次，并且覆盖该问题的earlier_quote或later_quote；"
-        "replacement_text只填写可直接放回原位置的小说正文，可以为空表示删除一段明确多余的冲突文字。"
-        "严格输出一个合法JSON对象，不输出Markdown、分析或完整正文。输出结构："
-        '{"patches":[{"issue_index":1,"original_quote":"正文中唯一出现的连续原文",'
-        '"replacement_text":"最小修复后的正文"}]}。'
-        "patches必须与问题编号一一对应，不得新增审查没有列出的问题。"
-    )
-    sections = [
-        (
-            "任务",
-            f"对第{chapter_index + 1}章《{chapter.get('title', '')}》执行一次证据限定的局部逻辑修复。",
-            800,
-            False,
-        ),
-        (
-            "已确认硬矛盾",
-            json.dumps(selected_issues, ensure_ascii=False, separators=(",", ":")),
-            5000,
-            False,
-        ),
-        ("实体称谓与关系边界", _entity_naming_guidance(project), 2600, False),
-        ("最终正文", final_text, 40000, True),
-    ]
-    return _assemble_bounded_long_form_context(
-        sections,
-        requirements,
-        stable_titles={
-            "实体称谓与关系边界",
-        },
-        stable_requirements=True,
-    )
-
-
 def _build_long_form_memory_finalize_context(project, chapter_index, final_text):
     project = project if isinstance(project, dict) else {}
     chapters = project.get("chapters", []) if isinstance(project.get("chapters"), list) else []
@@ -21484,34 +19604,66 @@ def _build_chapter_prose_review_context(project, chapter_index, final_text):
         '"category":"chronology|causality|character_state|character_location|object_state|object_ownership|spatial_state|pronoun_reference|knowledge_permission|numeric_consistency|entity_relationship|fact_boundary",'
         '"earlier_quote":"较早的正文逐字原文","later_quote":"较晚的正文逐字原文","explanation":"两种状态为何不能同时成立"}]},'
         '"prose_review":{"checked":true,"issues":["可定位的问题和具体原因"],"blocking_issues":[{"category":"non_chinese|encoding_corruption|metadata_leak","quote":"正文逐字片段","reason":"确认的问题"}]},'
-        '"repair_patches":[{"before":"正文中唯一出现的完整问题句或相邻接话","after":"局部替换文本","reason":"具体修补原因"}]}。'
+        '"repair_patches":[{"before":"正文中唯一出现的完整问题句或相邻接话","after":"局部替换文本","reason":"具体修补原因"}],'
+        '"logic_repair_patches":[{"issue_index":1,"original_quote":"正文中唯一出现的连续原文",'
+        '"replacement_text":"最小修复后的正文"}]}。'
         "logic_audit与prose_review必须明确返回checked:true；无问题时issues返回空数组，repair_patches没有必要时返回空数组。"
-        "logic_audit最多报告3项有前后逐字证据的硬矛盾。修补最多6项，每项范围局部且before必须能在正文中逐字唯一定位。"
+        "logic_audit最多报告3项有前后逐字证据的硬矛盾。每项硬矛盾必须在logic_repair_patches中有且仅有一个对应补丁；"
+        "没有硬矛盾时logic_repair_patches必须为空数组，不得增加审计之外的问题。"
+        "逻辑补丁只修复审计已确认的矛盾，不重新审稿，不扩写、删减或重组其他段落；每项只选择解除矛盾的最小连续原文范围，"
+        "优先替换后出现的冲突动作或状态，并保留既定剧情结果、人物口吻、段落节奏和附近措辞。不得补充解释、流程、总结、伏笔或新事件，"
+        "也不得把修复写成角色讲道理。original_quote必须从最终正文逐字复制、在全文中唯一出现，并与对应问题的earlier_quote或later_quote存在逐字包含关系；"
+        "replacement_text只填写可直接放回原位置的正文，可以为空以删除明确多余的冲突文字。"
+        "普通repair_patches不得修改或覆盖logic_audit证据及逻辑补丁涉及的正文范围。修补最多6项，每项范围局部且before必须能在正文中逐字唯一定位。"
         "严格只输出JSON，不输出审读报告、解释或Markdown。"
     )
-    review_guidance = _prose_language_review_guidance()
-    source_sections = [
-        ("任务", task, 1400, False),
-        ("正文审读规则与真实例句", review_guidance, len(review_guidance), False),
-        (
-            "当前章节规划参考",
-            f"第{chapter_index + 1}章《{chapter.get('title', '')}》\n"
-            f"提纲（仅用于理解当前情境，不作为已发生事实）："
-            f"{_strip_static_foreshadow_outline_fields(chapter.get('outline', ''))}",
-            7000,
-            False,
-        ),
-        ("实体称谓与关系边界", _entity_naming_guidance(project), 4000, False),
+    dialogue_reference = _style_dialogue_reference_context(project)
+    review_guidance = _prose_language_review_guidance(style_dialogue=bool(dialogue_reference))
+    review_sections = [
+        ("当前章节规划参考",
+         f"第{chapter_index + 1}章《{chapter.get('title', '')}》\n"
+         f"提纲（仅用于理解当前情境，不作为已发生事实）："
+         f"{_strip_static_foreshadow_outline_fields(chapter.get('outline', ''))}",
+         7000,
+         False),
         ("相关连续性资料", selected_memory.get("活跃连续性事实", ""), 12000, False),
         ("最终正文", final_text, 40000, True),
     ]
+    if dialogue_reference:
+        dialogue_guidance = _style_dialogue_review_guidance()
+        # Keep the manually curated sample in the stable prefix. It is loaded
+        # from the style cache and never rebuilt from the current chapter.
+        source_sections = [
+            ("正文审读规则与真实例句", review_guidance, len(review_guidance), False),
+            ("文风对白仿写重点", dialogue_guidance, len(dialogue_guidance), False),
+            ("文风对白参照", dialogue_reference, len(dialogue_reference), False),
+            ("实体称谓与关系边界", _entity_naming_guidance(project), 4000, False),
+            ("任务", task, 1400, False),
+            *review_sections,
+        ]
+        stable_titles = {
+            "正文审读规则与真实例句",
+            "文风对白仿写重点",
+            "文风对白参照",
+            "实体称谓与关系边界",
+        }
+    else:
+        source_sections = [
+            ("任务", task, 1400, False),
+            ("正文审读规则与真实例句", review_guidance, len(review_guidance), False),
+            ("当前章节规划参考", review_sections[0][1], 7000, False),
+            ("实体称谓与关系边界", _entity_naming_guidance(project), 4000, False),
+            ("相关连续性资料", review_sections[1][1], 12000, False),
+            ("最终正文", final_text, 40000, True),
+        ]
+        stable_titles = {
+            "正文审读规则与真实例句",
+            "实体称谓与关系边界",
+        }
     return _assemble_bounded_long_form_context(
         source_sections,
         output_requirements,
-        stable_titles={
-            "正文审读规则与真实例句",
-            "实体称谓与关系边界",
-        },
+        stable_titles=stable_titles,
         stable_requirements=True,
     )
 
@@ -24818,7 +22970,7 @@ def _build_chapter_ai_context(project, chapter_index, action):
             style_sections.extend([
                 ("仿写使用说明", _build_full_style_imitation_guidance(
                     style_reference, include_expression_guidance=False,
-                ), 1200, False),
+                ), 1800, False),
                 ("正文风格参考", style_reference, len(style_reference) + 64, False),
             ])
         # Keep this after the raw sample so direct drafting receives it even

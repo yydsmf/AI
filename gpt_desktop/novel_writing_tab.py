@@ -27,6 +27,7 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QListWidget,
     QListWidgetItem,
+    QMenu,
     QMessageBox,
     QPushButton,
     QScrollArea,
@@ -44,6 +45,7 @@ from .core import HISTORY_DIR, clean_error_text, get_provider, load_json_file, l
 from .model_bar_mixin import SimpleModelBarMixin
 from .novel_workflow_models import (
     CHAPTER_ACTION_WORKFLOW_KEYS,
+    CHAPTER_PLAN_WORKFLOW_KEYS,
     WIZARD_STEP_WORKFLOW_KEYS,
     NovelWorkflowModelsDialog,
     resolve_workflow_selection,
@@ -271,7 +273,19 @@ from .fanqie_upload import (
     stop_fanqie_manual_browser_workers,
 )
 from .widgets import ProviderModelBar, WideComboBox, install_combo_arrow_overlay
-from .workers import EdgeTTSWorker, NovelAnalysisWorker, NovelCandidatePostprocessWorker, NovelChapterEventPlacementWorker, NovelChapterPlanWorker, NovelContextBuildWorker, NovelForeshadowReviewPostprocessWorker, NovelForeshadowReviewWorker, NovelFrameworkImportWorker, NovelVolumeFrameworkAlignmentWorker, NovelVolumeFrameworkWorker, NovelVolumeHandoffWorker, NovelVolumeIntentWorker, NovelWritingWorker
+from .zhuque_report import ZhuqueReport, ZhuqueReportDialog, zhuque_chapter_records
+from .zhuque_optimization import (
+    OPTIMIZATION_ACTIONS,
+    ZhuqueOptimizationPreviewDialog,
+    build_zhuque_expression_context,
+    build_zhuque_optimization_context,
+    parse_zhuque_optimization_response,
+    postprocess_zhuque_candidate,
+    run_story_deslop_scan,
+    validate_zhuque_optimization_response,
+    validate_zhuque_structure_response,
+)
+from .workers import EdgeTTSWorker, NovelAnalysisWorker, NovelCandidatePostprocessWorker, NovelChapterEventPlacementWorker, NovelChapterPlanWorker, NovelContextBuildWorker, NovelForeshadowReviewPostprocessWorker, NovelForeshadowReviewWorker, NovelFrameworkImportWorker, NovelVolumeFrameworkAlignmentWorker, NovelVolumeFrameworkWorker, NovelVolumeHandoffWorker, NovelVolumeIntentWorker, NovelWritingWorker, ZhuqueDetectionWorker
 
 NOVEL_PERF_LOG_ENABLED = str(os.environ.get("GPT_NOVEL_PERF_LOG", "") or "").strip().lower() in {
     "1",
@@ -1843,6 +1857,10 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
         self._chapter_plan_sequence_token = 0
         self._chapter_plan_provider = {}
         self._chapter_plan_model = ""
+        self._chapter_plan_event_placement_provider = {}
+        self._chapter_plan_event_placement_model = ""
+        self._chapter_plan_outline_provider = {}
+        self._chapter_plan_outline_model = ""
         self._chapter_plan_diagnostic_request_id = ""
         self._chapter_plan_diagnostic_started_at = 0.0
         self.framework_import_worker = None
@@ -1857,6 +1875,10 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
         self._volume_two_model = ""
         self._volume_two_template_hash = ""
         self.chapter_title_worker = None
+        self.zhuque_worker = None
+        self._zhuque_target = {}
+        self.zhuque_optimization_worker = None
+        self._zhuque_optimization_target = {}
         self.foreshadow_review_worker = None
         self.failed_foreshadow_review_chunks = []
         self.foreshadow_review_postprocess_pending = False
@@ -3632,6 +3654,16 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
         self.chapter_draft_words.setMaximumWidth(180)
         status_layout.addWidget(self.chapter_draft_words, 0)
         status_layout.addStretch(1)
+        self.chapter_zhuque_btn = QPushButton("朱雀检测")
+        self.chapter_zhuque_btn.setObjectName("ghost")
+        self.chapter_zhuque_btn.setToolTip("选择整章检测或配置朱雀 API")
+        self._zhuque_detection_menu = QMenu(self.chapter_zhuque_btn)
+        merge_action = self._zhuque_detection_menu.addAction("整章检测")
+        merge_action.triggered.connect(lambda: self.detect_current_chapter_zhuque(True))
+        config_action = self._zhuque_detection_menu.addAction("配置API")
+        config_action.triggered.connect(self._prompt_zhuque_api_key)
+        self.chapter_zhuque_btn.clicked.connect(self._show_zhuque_detection_menu)
+        status_layout.addWidget(self.chapter_zhuque_btn, 0)
         form.addRow("状态", status_row)
         form.addRow("关联人物", linked_box)
         right_layout.addWidget(form_box, 0)
@@ -4834,6 +4866,507 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
 
     def _on_chapter_selected(self, row):
         self._switch_indexed_editor(row, "current_chapter_index", self._save_chapter_at_index, self._load_chapter_to_editor)
+
+    def _prompt_zhuque_api_key(self):
+        novel_config = self.config.setdefault("novel", {})
+        if not isinstance(novel_config, dict):
+            novel_config = {}
+            self.config["novel"] = novel_config
+        current_key = str(novel_config.get("zhuque_api_key", "") or "").strip()
+
+        dialog = QDialog(self)
+        dialog.setWindowTitle("设置朱雀 API Key")
+        dialog.setMinimumWidth(520)
+        layout = QVBoxLayout(dialog)
+        layout.setContentsMargins(16, 16, 16, 16)
+        layout.setSpacing(10)
+
+        hint = QLabel("请输入 EdgeOne Makers 创建的 API Key。密钥只保存在本机应用配置中。")
+        hint.setWordWrap(True)
+        hint.setObjectName("hint")
+        layout.addWidget(hint)
+
+        key_edit = QLineEdit()
+        key_edit.setEchoMode(QLineEdit.Password)
+        key_edit.setPlaceholderText("粘贴 MAKERS API Key")
+        key_edit.setText(current_key)
+        layout.addWidget(key_edit)
+
+        buttons = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
+        key_edit.setFocus()
+
+        if dialog.exec() != QDialog.Accepted:
+            return ""
+        key = key_edit.text().strip()
+        if not key:
+            QMessageBox.information(self, "朱雀检测", "没有填写 API Key，本次未开始检测。")
+            return ""
+        novel_config["zhuque_api_key"] = key
+        save_config(self.config)
+        return key
+
+    def _show_zhuque_detection_menu(self):
+        button = self.chapter_zhuque_btn
+        menu = self._zhuque_detection_menu
+        position = button.rect().bottomRight()
+        position.setX(position.x() + 1 - menu.sizeHint().width())
+        menu.popup(button.mapToGlobal(position))
+
+    def detect_current_chapter_zhuque(
+        self, is_merge=True, *, force=False, chapter_id="", project_path="",
+        project_token=None, report_dialog=None,
+    ):
+        if self._loading:
+            return
+        chapters = self.current_project.get("chapters", []) if isinstance(self.current_project, dict) else []
+        if project_path and project_path != str(getattr(self, "current_project_path", "") or ""):
+            QMessageBox.information(self, "朱雀检测", "报告所属项目已切换，请回到原项目重新打开报告。")
+            return
+        if project_token is not None and project_token != id(self.current_project):
+            QMessageBox.information(self, "朱雀检测", "报告所属项目已切换，请回到原项目重新打开报告。")
+            return
+        index = self.current_chapter_index
+        if chapter_id:
+            index = next((
+                chapter_index for chapter_index, item in enumerate(chapters)
+                if isinstance(item, dict)
+                and (str(item.get("id", "") or "").strip() or f"index:{chapter_index}") == chapter_id
+            ), -1)
+        elif not (0 <= index < len(chapters)) and hasattr(self, "chapter_list"):
+            current_row = self.chapter_list.currentRow()
+            if current_row >= 0:
+                index = self._source_index_for_row(self.chapter_list, current_row)
+        if index < 0 or index >= len(chapters) or not isinstance(chapters[index], dict):
+            QMessageBox.information(self, "朱雀检测", "请先选择一个章节。")
+            return
+        chapter = chapters[index]
+        is_current_chapter = index == self.current_chapter_index
+        text = (
+            self.chapter_text.toPlainText().strip() if is_current_chapter
+            else str(chapter.get("text", "") or "").strip()
+        )
+        if not text:
+            QMessageBox.information(self, "朱雀检测", "当前章节没有可检测的正文。")
+            return
+
+        title = (
+            (self.chapter_title.text().strip() if is_current_chapter else "")
+            or str(chapter.get("title", "") or "").strip()
+            or f"第 {index + 1} 章"
+        )
+        text_hash = hashlib.sha256(text.encode("utf-8", errors="replace")).hexdigest()
+        mode = "merge" if is_merge else "segments"
+        saved = zhuque_chapter_records(chapter).get(mode, {})
+        if not force and saved.get("text_sha256") == text_hash:
+            self.set_status_tip("正文未变，已打开朱雀历史结果；未重新送检。")
+            self._show_zhuque_report(
+                ZhuqueReport(saved, source_text=text), title, is_merge=is_merge,
+                checked_at=saved.get("checked_at") or "检测时间未记录", text_chars=len(text), history=True,
+                source_text=text,
+                chapter_id=str(chapter.get("id", "") or "").strip() or f"index:{index}",
+                project_path=str(getattr(self, "current_project_path", "") or ""),
+                project_token=id(self.current_project),
+            )
+            return
+
+        if self.zhuque_worker is not None:
+            QMessageBox.information(self, "朱雀检测", "当前已有一个朱雀检测任务正在进行。")
+            return
+
+        novel_config = self.config.setdefault("novel", {})
+        if not isinstance(novel_config, dict):
+            novel_config = {}
+            self.config["novel"] = novel_config
+        api_key = str(novel_config.get("zhuque_api_key", "") or "").strip()
+        if not api_key:
+            api_key = self._prompt_zhuque_api_key()
+        if not api_key:
+            return
+
+        chapter_id = str(chapter.get("id", "") or "").strip() or f"index:{index}"
+        self._zhuque_target = {
+            "chapter_id": chapter_id,
+            "title": title,
+            "text": text,
+            "text_sha256": text_hash,
+            "is_merge": bool(is_merge),
+            "project_path": str(getattr(self, "current_project_path", "") or ""),
+            "project_token": id(self.current_project),
+            "report_dialog": report_dialog,
+        }
+        self.chapter_zhuque_btn.setEnabled(False)
+        self.chapter_zhuque_btn.setText("检测中…")
+        self.set_status_tip(
+            "正在进行朱雀" + ("整章" if is_merge else "分段") + "检测，请稍候。"
+        )
+        self.zhuque_worker = ZhuqueDetectionWorker(api_key, text, is_merge=is_merge)
+        self.zhuque_worker.result_ready.connect(self._on_zhuque_detection_ready)
+        self.zhuque_worker.failed.connect(self._on_zhuque_detection_failed)
+        self.zhuque_worker.finished.connect(self._cleanup_zhuque_worker)
+        if report_dialog is not None:
+            report_dialog.set_redetection_running(True)
+        self.zhuque_worker.start()
+
+    def _zhuque_target_chapter(self):
+        target = self._zhuque_target if isinstance(self._zhuque_target, dict) else {}
+        project_path = str(target.get("project_path", "") or "")
+        current_path = str(getattr(self, "current_project_path", "") or "")
+        if project_path != current_path:
+            return None
+        target_id = str(target.get("chapter_id", "") or "")
+        chapters = self.current_project.get("chapters", []) if isinstance(self.current_project, dict) else []
+        for index, chapter in enumerate(chapters if isinstance(chapters, list) else []):
+            if not isinstance(chapter, dict):
+                continue
+            chapter_id = str(chapter.get("id", "") or "").strip() or f"index:{index}"
+            if chapter_id == target_id:
+                current_text = (
+                    self.chapter_text.toPlainText() if index == self.current_chapter_index
+                    else str(chapter.get("text", "") or "")
+                )
+                current_hash = hashlib.sha256(
+                    current_text.strip().encode("utf-8", errors="replace")
+                ).hexdigest()
+                if target.get("text_sha256") and current_hash != target.get("text_sha256"):
+                    return None
+                return index, chapter
+        return None
+
+    def _on_zhuque_detection_ready(self, payload):
+        target = self._zhuque_target
+        report = ZhuqueReport(payload)
+        target_chapter = self._zhuque_target_chapter()
+        checked_at = now_str()
+        is_merge = target.get("is_merge", True)
+        text = target["text"]
+        if target_chapter is not None:
+            index, chapter = target_chapter
+            mode = "merge" if is_merge else "segments"
+            records = zhuque_chapter_records(chapter)
+            records[mode] = {
+                "checked_at": checked_at,
+                "mode": mode,
+                "text_sha256": target["text_sha256"],
+                "text_chars": len(text),
+                **report.chapter_record(text),
+            }
+            chapter["zhuque_detection"] = records
+            self._note_project_dirty()
+            self._schedule_autosave_only()
+            self._refresh_chapter_item(index)
+            self.set_status_tip("朱雀检测完成，结果已记录在本章。")
+        else:
+            self.set_status_tip("朱雀检测完成，原送检版本已变更，结果未写入当前章节。")
+        self._show_zhuque_report(
+            report, target.get("title", ""), is_merge=is_merge, checked_at=checked_at,
+            text_chars=len(text), stale=target_chapter is None, source_text=text,
+            chapter_id=target.get("chapter_id", ""),
+            project_path=target.get("project_path", ""),
+            project_token=target.get("project_token"),
+        )
+
+    def _show_zhuque_report(
+        self, report, title, *, chapter_id="", project_path="", project_token=None,
+        is_merge=True, **options,
+    ):
+        dialog = ZhuqueReportDialog(
+            report, title, parent=self, is_merge=is_merge, **options,
+        )
+        source_text = str(options.get("source_text", "") or "")
+        dialog.optimization_requested.connect(
+            lambda mode: self._start_zhuque_optimization(
+                mode, title, source_text, report.segments
+            )
+        )
+        dialog.redetection_requested.connect(
+            lambda: self.detect_current_chapter_zhuque(
+                is_merge,
+                force=True,
+                chapter_id=chapter_id,
+                project_path=project_path,
+                project_token=project_token,
+                report_dialog=dialog,
+            )
+        )
+        dialog.setAttribute(Qt.WA_DeleteOnClose)
+        dialog.open()
+
+    def _start_zhuque_optimization(self, mode, title, source_text, segments):
+        if str(mode or "") not in OPTIMIZATION_ACTIONS:
+            return
+        worker = getattr(self, "zhuque_optimization_worker", None)
+        if worker is not None:
+            QMessageBox.information(self, "朱雀优化", "当前已有一个优化请求正在进行或等待收尾。")
+            return
+
+        index = int(getattr(self, "current_chapter_index", -1) or 0)
+        chapters = self.current_project.get("chapters", []) if isinstance(self.current_project, dict) else []
+        if not (0 <= index < len(chapters)) or not isinstance(chapters[index], dict):
+            QMessageBox.information(self, "朱雀优化", "当前章节已不可用，请重新打开本章检测报告。")
+            return
+        body = str(self.chapter_text.toPlainText() or "").strip()
+        source_text = str(source_text or "").strip()
+        if not source_text or body != source_text:
+            QMessageBox.information(self, "朱雀优化", "正文已变化，请先重新检测，再对当前版本生成候选。")
+            return
+        try:
+            project_path = str(getattr(self, "current_project_path", "") or "")
+            scanner_result = run_story_deslop_scan(source_text, project_path)
+            style_profile = ""
+            profile_id = str(self.current_project.get("style_profile_id", "") or "").strip()
+            if profile_id and profile_id != "__none__":
+                profile = get_style_profile(profile_id) or {}
+                cache_entry = profile.get("cache_entry", {})
+                if isinstance(cache_entry, dict):
+                    style_profile = str(cache_entry.get("profile", "") or "").strip()
+            context, risk_segments = build_zhuque_optimization_context(
+                mode, title, source_text, segments, scanner_result=scanner_result,
+                style_profile=style_profile,
+            )
+        except ValueError as exc:
+            QMessageBox.information(self, "朱雀优化", str(exc))
+            return
+
+        provider, model, error = self._current_novel_ai_selection()
+        if error:
+            QMessageBox.information(self, "朱雀优化", error)
+            return
+        api_key = str(provider.get("api_key", "") or "").strip()
+        if not api_key:
+            QMessageBox.information(self, "朱雀优化", "当前所选服务商没有配置 API Key。")
+            return
+
+        chapter = chapters[index]
+        chapter_id = str(chapter.get("id", "") or "").strip() or f"index:{index}"
+        project_path = str(getattr(self, "current_project_path", "") or "")
+        text_hash = hashlib.sha256(source_text.encode("utf-8", errors="replace")).hexdigest()
+        request_id = uuid.uuid4().hex
+        self._zhuque_optimization_target = {
+            "request_id": request_id,
+            "stage": "structure",
+            "action": OPTIMIZATION_ACTIONS[str(mode)],
+            "mode": mode,
+            "title": title,
+            "text": source_text,
+            "text_sha256": text_hash,
+            "chapter_id": chapter_id,
+            "chapter_index": index,
+            "project_path": project_path,
+            "zhuque_segments": risk_segments,
+            "scanner_result": scanner_result,
+            "style_profile": style_profile,
+            "provider": dict(provider),
+            "model": model,
+        }
+        self._start_zhuque_optimization_stage(request_id, "structure", context)
+
+    def _start_zhuque_optimization_stage(self, request_id, stage, context):
+        target = getattr(self, "_zhuque_optimization_target", {}) or {}
+        if target.get("request_id") != request_id:
+            return
+        action = {
+            "structure": "zhuque_structure_optimize",
+            "expression": "zhuque_expression_optimize",
+        }.get(stage)
+        if not action:
+            return
+        provider = target.get("provider", {})
+        try:
+            worker = NovelWritingWorker(
+                provider.get("base_url", ""),
+                provider.get("api_key", ""),
+                target.get("model", ""),
+                action,
+                context,
+                provider.get("proxy_url", ""),
+                self._provider_proxy_mode(provider),
+            )
+        except Exception as exc:
+            self._zhuque_optimization_target = {}
+            QMessageBox.warning(self, "朱雀优化", f"无法启动{stage}阶段请求：{exc}")
+            return
+        target["stage"] = stage
+        target["action"] = action
+        self.zhuque_optimization_worker = worker
+        worker.result_ready.connect(
+            lambda result_action, content, rid=request_id, current_stage=stage, current_worker=worker:
+            self._on_zhuque_optimization_stage_ready(
+                rid, current_stage, current_worker, result_action, content
+            )
+        )
+        worker.failed.connect(
+            lambda error, rid=request_id, current_stage=stage, current_worker=worker:
+            self._on_zhuque_optimization_stage_failed(
+                rid, current_stage, current_worker, error
+            )
+        )
+        worker.progress.connect(
+            lambda message: self.set_status_tip(f"朱雀优化：{message}")
+        )
+        worker.finished.connect(
+            lambda current_worker=worker, rid=request_id:
+            self._cleanup_zhuque_optimization_worker(current_worker, rid)
+        )
+        self.set_status_tip(
+            "正在优化结构层..." if stage == "structure" else "正在优化表达层..."
+        )
+        worker.start()
+
+    def _zhuque_optimization_target_is_current(self, target):
+        return bool(
+            str(getattr(self, "current_project_path", "") or "") == target.get("project_path")
+            and int(getattr(self, "current_chapter_index", -1) or 0) == target.get("chapter_index")
+            and (self._current_chapter_id() or f"index:{self.current_chapter_index}") == target.get("chapter_id")
+            and self.chapter_text.toPlainText().strip() == target.get("text")
+        )
+
+    def _on_zhuque_optimization_stage_ready(
+        self, request_id, stage, worker, action, content,
+    ):
+        target = dict(getattr(self, "_zhuque_optimization_target", {}) or {})
+        expected_action = {
+            "structure": "zhuque_structure_optimize",
+            "expression": "zhuque_expression_optimize",
+        }.get(stage)
+        if (
+            not target or target.get("request_id") != request_id
+            or target.get("stage") != stage or action != expected_action
+        ):
+            return
+        try:
+            payload = parse_zhuque_optimization_response(content)
+            if stage == "structure":
+                candidate, review = validate_zhuque_structure_response(target["text"], payload)
+                if not self._zhuque_optimization_target_is_current(target):
+                    QMessageBox.information(
+                        self, "朱雀优化", "章节正文已变化，已停止结构优化流程，没有启动表达阶段。"
+                    )
+                    self._zhuque_optimization_target = {}
+                    return
+                structure_scan = run_story_deslop_scan(candidate, target.get("project_path", ""))
+                target["structured_text"] = candidate
+                target["structure_review"] = review
+                target["structure_scan"] = structure_scan
+                self._zhuque_optimization_target.update(target)
+                expression_context = build_zhuque_expression_context(
+                    target["title"], target["text"], candidate,
+                    target["zhuque_segments"], structure_review=review,
+                    scanner_result=structure_scan,
+                    style_profile=target.get("style_profile", ""),
+                )
+                self._start_zhuque_optimization_stage(request_id, "expression", expression_context)
+                return
+
+            candidate, expression_review = validate_zhuque_optimization_response(payload)
+            if not candidate.strip() or re.sub(r"\s+", "", candidate) == re.sub(
+                r"\s+", "", target.get("structured_text", "")
+            ):
+                raise ValueError("表达阶段没有生成正文改写，候选未提交预览。")
+            structure_review = target.get("structure_review", {})
+            review = {
+                "paragraph_structure": structure_review.get("structure", ""),
+                "craft": structure_review.get("craft", ""),
+                "story": structure_review.get("story", ""),
+                "expression": expression_review.get("expression", ""),
+                "paragraph_changes": list(structure_review.get("paragraph_changes", []) or [])
+                + list(expression_review.get("paragraph_changes", []) or []),
+                "issues": list(structure_review.get("issues", []) or [])
+                + list(expression_review.get("issues", []) or []),
+                "unresolved": list(structure_review.get("unresolved", []) or [])
+                + list(expression_review.get("unresolved", []) or []),
+            }
+            postprocess = postprocess_zhuque_candidate(candidate, target.get("project_path", ""))
+        except ValueError as exc:
+            self._on_zhuque_optimization_stage_failed(
+                request_id, stage, worker, exc, source="validation", response_chars=len(content or "")
+            )
+            return
+
+        if not self._zhuque_optimization_target_is_current(target):
+            QMessageBox.information(
+                self, "朱雀优化", "项目、章节或正文已变化，候选没有应用。请对当前版本重新检测。"
+            )
+            self._zhuque_optimization_target = {}
+            return
+        preview = ZhuqueOptimizationPreviewDialog(
+            target["mode"], target["title"], target["text"], postprocess["text"],
+            zhuque_segments=target["zhuque_segments"],
+            review=review,
+            postprocess=postprocess,
+            parent=self,
+        )
+        if preview.exec() != QDialog.Accepted:
+            return
+        if not self._zhuque_optimization_target_is_current(target):
+            QMessageBox.information(
+                self, "朱雀优化", "项目、章节或正文已变化，候选没有应用。请对当前版本重新检测。"
+            )
+            self._zhuque_optimization_target = {}
+            return
+        candidate = preview.candidate_text()
+        if candidate == target["text"]:
+            return
+        self.chapter_text.setPlainText(candidate)
+        self.set_status_tip("结构和表达两阶段优化已应用；原检测报告保留为旧正文版本记录。")
+
+    def _on_zhuque_optimization_stage_failed(
+        self, request_id, stage, worker, error, *, source="request", response_chars=None,
+    ):
+        target = getattr(self, "_zhuque_optimization_target", {}) or {}
+        if target.get("request_id") != request_id or target.get("stage") != stage:
+            return
+        message = clean_error_text(error) or "未知错误"
+        stage_label = "结构" if stage == "structure" else "表达"
+        diagnostics = getattr(worker, "diagnostics", {}) or {}
+        self._log_novel_diagnostic(
+            "zhuque_optimization_failed", level="warning", request_id=request_id,
+            chapter_id=target.get("chapter_id", ""), action=target.get("action", ""),
+            provider=target.get("provider", {}), model=target.get("model", ""),
+            stage=stage, failure_source=source,
+            api_protocol=diagnostics.get("api_protocol", ""),
+            http_status=diagnostics.get("http_status"),
+            finish_reason=diagnostics.get("finish_reason", ""),
+            response_chars=diagnostics.get("response_chars", 0) if response_chars is None else response_chars,
+            error=message if source == "validation" else self._novel_diagnostic_error_category(message),
+        )
+        self._zhuque_optimization_target = {}
+        self.set_status_tip(f"朱雀{stage_label}优化失败：{message[:120]}")
+        QMessageBox.warning(self, f"朱雀{stage_label}优化失败", message)
+
+    def _cleanup_zhuque_optimization_worker(self, worker=None, request_id=""):
+        worker = worker or getattr(self, "zhuque_optimization_worker", None)
+        if getattr(self, "zhuque_optimization_worker", None) is worker:
+            self.zhuque_optimization_worker = None
+            target = getattr(self, "_zhuque_optimization_target", {}) or {}
+            if not request_id or target.get("request_id") == request_id:
+                self._zhuque_optimization_target = {}
+        if worker is not None:
+            worker.deleteLater()
+
+    def _on_zhuque_detection_failed(self, error):
+        message = clean_error_text(error) or "未知错误"
+        self.set_status_tip(f"朱雀检测失败：{message[:120]}")
+        QMessageBox.warning(self, "朱雀检测失败", message)
+
+    def _cleanup_zhuque_worker(self):
+        target = self._zhuque_target if isinstance(self._zhuque_target, dict) else {}
+        worker = self.zhuque_worker
+        self.zhuque_worker = None
+        if hasattr(self, "chapter_zhuque_btn"):
+            self.chapter_zhuque_btn.setEnabled(True)
+            self.chapter_zhuque_btn.setText("朱雀检测")
+        if worker is not None:
+            worker.deleteLater()
+        report_dialog = target.get("report_dialog")
+        if report_dialog is not None:
+            try:
+                report_dialog.set_redetection_running(False)
+            except RuntimeError:
+                pass
+        self._zhuque_target = {}
 
     def _on_lore_selected(self, row):
         self._switch_indexed_editor(row, "current_lore_index", self._save_lore_at_index, self._load_lore_to_editor)
@@ -11953,8 +12486,16 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
 
     def _start_chapter_plan_event_placement_worker(self, state, stage_data):
         """Run the small, validated node-placement request for one stage batch."""
-        provider = self._chapter_plan_provider
-        model = self._chapter_plan_model
+        provider = (
+            getattr(self, "_chapter_plan_event_placement_provider", None)
+            or self._chapter_plan_provider
+        )
+        model = (
+            getattr(self, "_chapter_plan_event_placement_model", "")
+            or self._chapter_plan_model
+        )
+        self._chapter_plan_provider = provider
+        self._chapter_plan_model = model
         batch_start = int(stage_data.get("batch_start", 0) or 0)
         batch_end = int(stage_data.get("batch_end", 0) or 0)
         context = self._chapter_plan_event_placement_context(stage_data)
@@ -12193,8 +12734,16 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
             self.set_status_tip(f"章节规划已全部生成：{len(generated)}章。预览确认后可一次应用。")
             return
 
-        provider = self._chapter_plan_provider
-        model = self._chapter_plan_model
+        provider = (
+            getattr(self, "_chapter_plan_outline_provider", None)
+            or self._chapter_plan_provider
+        )
+        model = (
+            getattr(self, "_chapter_plan_outline_model", "")
+            or self._chapter_plan_model
+        )
+        self._chapter_plan_provider = provider
+        self._chapter_plan_model = model
         batch_number = 0
         total_batches = 0
         absolute_start = 0
@@ -12345,7 +12894,17 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
         if chapter_plan_worker is not None and chapter_plan_worker.isRunning():
             self.set_status_tip("章节规划正在生成，请稍等。")
             return
-        provider, model, error = self._novel_ai_selection_for_workflow("chapter_plan")
+        fallback_selection = self._current_novel_ai_selection()
+        event_provider, event_model, error = self._novel_ai_selection_for_workflow(
+            CHAPTER_PLAN_WORKFLOW_KEYS["event_placement"], fallback_selection
+        )
+        if error:
+            self.set_ai_settings_expanded(True)
+            self.set_status_tip(f"章节规划生成失败：{error}")
+            return
+        outline_provider, outline_model, error = self._novel_ai_selection_for_workflow(
+            CHAPTER_PLAN_WORKFLOW_KEYS["outline_generation"], fallback_selection
+        )
         if error:
             self.set_ai_settings_expanded(True)
             self.set_status_tip(f"章节规划生成失败：{error}")
@@ -12441,8 +13000,12 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
             self.set_status_tip("已恢复完成的章节规划，可直接预览并应用。")
             return
         self._pending_chapter_plan = {}
-        self._chapter_plan_provider = provider
-        self._chapter_plan_model = model
+        self._chapter_plan_event_placement_provider = event_provider
+        self._chapter_plan_event_placement_model = event_model
+        self._chapter_plan_outline_provider = outline_provider
+        self._chapter_plan_outline_model = outline_model
+        self._chapter_plan_provider = outline_provider
+        self._chapter_plan_model = outline_model
         self._chapter_plan_continue_pending = False
         self._chapter_plan_auto_active = True
         self._chapter_plan_sequence_token = int(getattr(self, "_chapter_plan_sequence_token", 0) or 0) + 1
@@ -14641,6 +15204,10 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
         self._chapter_plan_request_kind = ""
         self._chapter_plan_provider = {}
         self._chapter_plan_model = ""
+        self._chapter_plan_event_placement_provider = {}
+        self._chapter_plan_event_placement_model = ""
+        self._chapter_plan_outline_provider = {}
+        self._chapter_plan_outline_model = ""
         self._chapter_plan_diagnostic_request_id = ""
         self._chapter_plan_diagnostic_started_at = 0.0
         self._pending_chapter_plan = {}

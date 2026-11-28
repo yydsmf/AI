@@ -561,7 +561,12 @@ def default_config():
             "resolution": "720p",
         },
         "agent": {"provider_id": "", "model": ""},
-        "novel": {"provider_id": "", "model": "", "workflow_models": {}},
+        "novel": {
+            "provider_id": "",
+            "model": "",
+            "workflow_models": {},
+            "zhuque_api_key": "",
+        },
         "blender": {"path": "", "width": "1280", "height": "720"},
     }
 
@@ -664,6 +669,9 @@ def normalize_config(cfg):
         }
     cfg["novel"].setdefault("candidate_analysis_concurrency", 3)
     cfg["novel"].setdefault("read_aloud_rate", "+0%")
+    cfg["novel"]["zhuque_api_key"] = str(
+        cfg["novel"].get("zhuque_api_key", "") or ""
+    ).strip()
     cfg["blender"].setdefault("path", "")
     cfg["blender"].setdefault("width", "1280")
     cfg["blender"].setdefault("height", "720")

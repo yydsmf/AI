@@ -26,6 +26,10 @@ for resource_name in novel_resource_names:
     resource_path = novel_resources_dir / resource_name
     if resource_path.is_file():
         datas.append((str(resource_path), "gpt_desktop/resources/novel"))
+optimization_resources_dir = novel_resources_dir / "zhuque_optimization"
+for resource_path in optimization_resources_dir.rglob("*"):
+    if resource_path.is_file():
+        datas.append((str(resource_path), str(resource_path.relative_to(project_dir).parent)))
 
 
 a = Analysis(

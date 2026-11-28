@@ -112,6 +112,74 @@ class NovelWritingStateTests(unittest.TestCase):
             ["S01-E03"],
         )
 
+    def test_chapter_plan_event_placement_uses_its_own_workflow_model(self):
+        class PlacementWorker:
+            instances = []
+
+            def __init__(self, *args, **kwargs):
+                self.args = args
+                self.kwargs = kwargs
+                self.diagnostics = {}
+                PlacementWorker.instances.append(self)
+
+            def _analysis_prompt(self):
+                return "事件定位系统提示"
+
+            def start(self):
+                self.started = True
+
+        tab = NovelWritingTab.__new__(NovelWritingTab)
+        event_provider = {
+            "base_url": "http://events.example",
+            "api_key": "event-key",
+            "proxy_url": "",
+        }
+        outline_provider = {
+            "base_url": "http://outline.example",
+            "api_key": "outline-key",
+            "proxy_url": "",
+        }
+        tab._chapter_plan_event_placement_provider = event_provider
+        tab._chapter_plan_event_placement_model = "event-model"
+        tab._chapter_plan_outline_provider = outline_provider
+        tab._chapter_plan_outline_model = "outline-model"
+        tab._chapter_plan_provider = outline_provider
+        tab._chapter_plan_model = "outline-model"
+        tab._chapter_plan_cache_context = "stable cache context"
+        tab._chapter_plan_sequence_token = 3
+        tab._chapter_plan_event_placement_context = lambda _stage_data: "event context"
+        tab._provider_proxy_mode = lambda _provider: "不使用代理"
+        tab._persist_chapter_plan_generation_state = lambda _state: None
+        tab._show_chapter_plan_generation_progress = lambda *_args: None
+        tab._canonical_project_path = lambda path: path
+        tab.current_project_path = "/tmp/project.json"
+        tab.current_project = {"meta": {"title": "测试项目"}}
+        tab._connect_chapter_task_worker = lambda *_args: None
+        tab._next_novel_diagnostic_request_id = lambda _prefix: "request-id"
+        tab._log_novel_diagnostic = lambda *_args, **_kwargs: None
+        tab._set_chapter_ai_actions_enabled = lambda _enabled: None
+        tab.set_status_tip = lambda _text: None
+
+        stage_data = {
+            "batch_start": 1,
+            "batch_end": 4,
+            "nodes": [{"id": "S01-E01"}],
+            "stage_id": "S01",
+        }
+        with patch(
+            "gpt_desktop.novel_writing_tab.NovelChapterEventPlacementWorker",
+            PlacementWorker,
+        ):
+            tab._start_chapter_plan_event_placement_worker({}, stage_data)
+
+        worker = PlacementWorker.instances[-1]
+        self.assertEqual(worker.args[:3], ("http://events.example", "event-key", "event-model"))
+        self.assertEqual(worker.args[3], "event context")
+        self.assertEqual(worker.kwargs["request_context"], "stable cache context")
+        self.assertIs(tab._chapter_plan_provider, event_provider)
+        self.assertEqual(tab._chapter_plan_model, "event-model")
+        self.assertTrue(worker.started)
+
     def test_chapter_outline_display_separates_realm_progress_marker(self):
         compact = "主角突破瓶颈，本章境界推进：从炼气三层升到四层。"
         self.assertEqual(
@@ -9663,6 +9731,12 @@ class NovelWritingStateTests(unittest.TestCase):
             "proxy_url": "",
         }
         tab._chapter_plan_model = "model"
+        tab._chapter_plan_outline_provider = {
+            "base_url": "http://outline.example",
+            "api_key": "outline-key",
+            "proxy_url": "",
+        }
+        tab._chapter_plan_outline_model = "outline-model"
         tab._chapter_plan_auto_active = True
         tab._chapter_plan_sequence_token = 1
         tab._provider_proxy_mode = lambda _provider: "不使用代理"
@@ -9712,6 +9786,10 @@ class NovelWritingStateTests(unittest.TestCase):
             tab._start_chapter_plan_worker_for_state(batch_state)
 
         worker = FakePlanWorker.instances[-1]
+        self.assertEqual(
+            worker.args[:3],
+            ("http://outline.example", "outline-key", "outline-model"),
+        )
         self.assertEqual(tab._chapter_plan_request_kind, "batch")
         self.assertEqual(worker.args[6], 50)
         self.assertEqual(worker.args[8], 50)

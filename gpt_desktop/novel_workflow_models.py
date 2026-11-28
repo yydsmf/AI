@@ -19,7 +19,8 @@ NOVEL_WORKFLOW_OPTIONS = (
     ("wizard_story", "向导第一步：故事定位"),
     ("wizard_bible", "向导第二步：故事底盘"),
     ("wizard_stage_plan", "向导第三步：十万字阶段规划"),
-    ("chapter_plan", "AI 章节规划"),
+    ("chapter_plan_event_placement", "AI章节规划：阶段事件定位"),
+    ("chapter_plan_outline_generation", "AI章节规划：章节提纲生成"),
     ("prose_expansion", "正文扩写"),
     ("prose_review", "正文审读／修补"),
     ("chapter_memory", "章节资料与长期记忆整理"),
@@ -32,6 +33,11 @@ WIZARD_STEP_WORKFLOW_KEYS = {
     "premise": "wizard_story",
     "bible": "wizard_bible",
     "stage_plan": "wizard_stage_plan",
+}
+
+CHAPTER_PLAN_WORKFLOW_KEYS = {
+    "event_placement": "chapter_plan_event_placement",
+    "outline_generation": "chapter_plan_outline_generation",
 }
 
 CHAPTER_ACTION_WORKFLOW_KEYS = {
@@ -50,8 +56,14 @@ def resolve_workflow_selection(config, workflow_key, fallback_selection):
         novel_config.get("workflow_models", {})
         if isinstance(novel_config, dict) else {}
     )
-    selection = workflow_models.get(workflow_key, {}) if isinstance(workflow_models, dict) else {}
-    if isinstance(selection, dict):
+    selections = []
+    if isinstance(workflow_models, dict):
+        selections.append(workflow_models.get(workflow_key, {}))
+        if workflow_key in CHAPTER_PLAN_WORKFLOW_KEYS.values():
+            selections.append(workflow_models.get("chapter_plan", {}))
+    for selection in selections:
+        if not isinstance(selection, dict):
+            continue
         provider_id = str(selection.get("provider_id", "") or "").strip()
         model = str(selection.get("model", "") or "").strip()
         provider = get_provider(config, provider_id) if provider_id and model else None
@@ -104,12 +116,18 @@ class NovelWorkflowModelsDialog(QDialog):
         novel = novel if isinstance(novel, dict) else {}
         saved = novel.get("workflow_models", {})
         saved = saved if isinstance(saved, dict) else {}
+        legacy_chapter_plan = saved.get("chapter_plan", {})
+        legacy_chapter_plan = (
+            legacy_chapter_plan if isinstance(legacy_chapter_plan, dict) else {}
+        )
         providers = self._config.get("providers", [])
         providers = [item for item in providers if isinstance(item, dict)] if isinstance(providers, list) else []
 
         for workflow_key, label in NOVEL_WORKFLOW_OPTIONS:
             value = saved.get(workflow_key, {})
             value = value if isinstance(value, dict) else {}
+            if workflow_key in CHAPTER_PLAN_WORKFLOW_KEYS.values() and not value:
+                value = legacy_chapter_plan
             provider_id = str(value.get("provider_id", "") or "").strip()
             model = str(value.get("model", "") or "").strip()
 

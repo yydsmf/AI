@@ -9378,11 +9378,16 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
 
         existing = payload.get("existing_chapters", [])
         if isinstance(existing, list):
+            # 批次模式：保持完整的 existing_chapters，只压缩字段长度
+            # 非批次模式：截断为最后6章
+            truncated_existing = existing if batch_mode else existing[-6:]
+            # 批次模式使用更大的 total_limit 防止采样截断
+            second_tier_limit = 50000 if batch_mode else 9000
             payload["existing_chapters"] = _compact_volume_handoff_records(
-                existing[-6:],
+                truncated_existing,
                 ("index", "title", "status", "target_words", "outline", "summary", "key_facts", "linked_characters", "body_tail"),
                 {"index": 20, "title": 80, "status": 40, "target_words": 30, "outline": 360, "summary": 240, "key_facts": 260, "body_tail": 240},
-                9000,
+                second_tier_limit,
                 minimal_fields=("index", "title", "summary"),
             )
         profile = payload.get("narrative_strategy_profile", {})
@@ -9489,11 +9494,16 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
         )
         payload.pop("existing_chapter_index", None)
         if isinstance(payload.get("existing_chapters"), list):
+            # 批次模式：保持完整章节，进一步压缩字段
+            # 非批次模式：只保留最后3章
+            existing_for_final_tier = payload["existing_chapters"] if batch_mode else payload["existing_chapters"][-3:]
+            # 批次模式使用更大的 total_limit 防止采样截断
+            final_tier_limit = 30000 if batch_mode else 2500
             payload["existing_chapters"] = _compact_volume_handoff_records(
-                payload["existing_chapters"][-3:],
+                existing_for_final_tier,
                 ("index", "title", "summary", "key_facts", "body_tail"),
                 {"index": 20, "title": 70, "summary": 180, "key_facts": 180, "body_tail": 160},
-                2500,
+                final_tier_limit,
                 minimal_fields=("index", "title", "summary"),
             )
         if isinstance(payload.get("imported_chapter_plan_reference"), dict):
@@ -10587,8 +10597,13 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
             # an earlier batch makes a model close the whole novel as soon as
             # the current stage reaches its local climax.
             batch_creative_intent_contract.pop("ending_boundaries", None)
-        detailed_existing_count = 10 if batch_mode else 16
-        if len(existing_chapter_records) > detailed_existing_count:
+        detailed_existing_count = 16  # 非批次模式的详细章节数量
+        if batch_mode:
+            # 批次生成模式：传入所有已存在章节的完整提纲，不截断
+            existing_chapters = existing_chapter_records
+            existing_chapter_index = []
+        elif len(existing_chapter_records) > detailed_existing_count:
+            # 非批次模式：只取最后N章详细信息，其余章节压缩为索引
             existing_chapters = existing_chapter_records[-detailed_existing_count:]
             existing_chapter_index = _compact_volume_handoff_records(
                 existing_chapter_records,

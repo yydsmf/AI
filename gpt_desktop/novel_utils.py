@@ -28,7 +28,7 @@ CHAPTER_ANALYSIS_QUICK_SIMILARITY_LOCAL_RATIO_LIMIT = 0.50
 # Shared character ceiling for chapter context construction and API transport.
 # Keep a reserve for the system prompt and model output while allowing long
 # chapters and loaded style references to retain more quality-critical context.
-NOVEL_AI_CONTEXT_LIMIT = 160000
+NOVEL_AI_CONTEXT_LIMIT = 256000  # 提升到256K以支持长篇小说（100万+字）的完整记忆传递
 FANQIE_UPLOAD_SELECTED_ACCOUNT_FIELD = "fanqie_upload_selected_account_id"
 
 
@@ -200,7 +200,7 @@ VOLUME_HANDOFF_RECENT_CHAPTER_COUNT = 8
 # coverage may grow beyond that. The overall 160k context builder remains the
 # final safety boundary.
 LONG_FORM_SELECTION_INDEX_LIMIT = 56000
-LONG_FORM_STATE_DIRECTORY_LIMIT = 24000
+LONG_FORM_STATE_DIRECTORY_LIMIT = 22000  # 全局紧凑状态目录限制
 LONG_FORM_MEMORY_FINALIZE_INDEX_LIMIT = 30000
 LONG_FORM_MEMORY_IDENTITY_INDEX_LIMIT = 8000
 LONG_FORM_CONTEXT_SAFETY_MARGIN = 2048
@@ -11760,6 +11760,27 @@ def _long_form_memory_sections(project, selection=None):
     fact_ids = {str(item or "").strip() for item in selection.get("fact_ids", []) if str(item or "").strip()}
     archive_ids = {str(item or "").strip() for item in selection.get("stage_archive_ids", []) if str(item or "").strip()}
     active_facts = [item for item in memory.get("active_facts", []) if isinstance(item, (dict, str))]
+
+    # === 第二层安全网：fact_ids 数量检测与扩展 ===
+    # 防止 fact_ids 过少导致关键记忆遗漏（100万字项目必需）
+    FACT_IDS_MIN_THRESHOLD = 10  # 最少10个facts（可根据项目规模调整）
+    original_fact_ids_count = len(fact_ids)
+    safety_mode_activated = False
+
+    if fact_ids:
+        # 策略：少于阈值时，降级为显示所有 active_facts
+        if original_fact_ids_count < FACT_IDS_MIN_THRESHOLD:
+            import logging
+            logger = logging.getLogger(__name__)
+            logger.warning(
+                f"[Memory Safety Layer] fact_ids count ({original_fact_ids_count}) below threshold ({FACT_IDS_MIN_THRESHOLD}), "
+                f"falling back to all active_facts to prevent memory loss. fact_ids were: {list(fact_ids)[:5]}"
+            )
+            fact_ids = set()  # 清空，触发显示所有 active_facts
+            safety_mode_activated = True
+            selection["_memory_safety_mode_activated"] = True
+            selection["_original_fact_ids_count"] = original_fact_ids_count
+
     if fact_ids or selection.get("_restrict_facts"):
         active_facts = [
             item for item in active_facts
@@ -22156,10 +22177,67 @@ def _build_chapter_ai_context(project, chapter_index, action):
     if not isinstance(linked_characters, list):
         linked_characters = []
     planned_linked_characters = _normalize_name_list(linked_characters)
+
+    # 自动继承前一章的 memory_selection（批次边界记忆修复）
+    current_memory_selection = chap.get("memory_selection", {})
+    if not isinstance(current_memory_selection, dict):
+        current_memory_selection = {}
+
+    # === 第五层强化：批次边界检测与记忆刷新 ===
+    # 检测是否处于批次边界或记忆过窄状态
+    is_batch_boundary = False
+    batch_boundary_reason = ""
+
+    if action in {"draft", "outline"}:
+        # 条件1：章节索引是30的倍数（批次边界）
+        if chapter_index > 0 and chapter_index % 30 == 0:
+            is_batch_boundary = True
+            batch_boundary_reason = f"章节{chapter_index + 1}为批次边界（每30章）"
+
+        # 条件2：memory_selection 完全为空
+        elif not current_memory_selection:
+            is_batch_boundary = True
+            batch_boundary_reason = "memory_selection为空"
+
+        # 条件3：fact_ids 数量过少（少于5个，严重风险）
+        elif isinstance(current_memory_selection, dict):
+            fact_ids_count = len(current_memory_selection.get("fact_ids", []))
+            if fact_ids_count > 0 and fact_ids_count < 5:
+                is_batch_boundary = True
+                batch_boundary_reason = f"fact_ids数量过少（{fact_ids_count}个）"
+
+    # 在批次边界，从前一章继承 character_ids 等，但 fact_ids 保持空
+    # 这样会触发"显示所有 active_facts"的安全机制
+    if is_batch_boundary and chapter_index > 0:
+        prev_chap = chapters[chapter_index - 1]
+        if isinstance(prev_chap, dict):
+            prev_selection = prev_chap.get("memory_selection", {})
+            if isinstance(prev_selection, dict):
+                import logging
+                logger = logging.getLogger(__name__)
+                logger.info(
+                    f"[Batch Boundary Safety] Chapter {chapter_index + 1}: {batch_boundary_reason}, "
+                    f"inheriting memory_selection but clearing fact_ids for full active_facts access"
+                )
+                # 继承人物/设定/伏笔选择，但不继承 fact_ids
+                # fact_ids 为空时会显示所有活跃事实，避免遗漏新增或更新的 fact
+                current_memory_selection = {
+                    "character_ids": list(prev_selection.get("character_ids", [])),
+                    "lore_ids": list(prev_selection.get("lore_ids", [])),
+                    "setting_ids": list(prev_selection.get("setting_ids", [])),
+                    "foreshadow_ids": list(prev_selection.get("foreshadow_ids", [])),
+                    "_compact_facts": True,  # 使用紧凑格式避免JSON被截断
+                    "_batch_boundary_inherited": True,
+                    "_inherited_from_chapter": chapter_index,
+                    "_boundary_reason": batch_boundary_reason,
+                    "_fact_ids_not_inherited": "批次边界安全继承，fact_ids留空以显示所有活跃事实",
+                }
+                # 注意：这里只是用于上下文构建，不会写回 chapter 数据
+
     memory_selection, _planned_routes = _active_foreshadow_selection(
         project,
         chapter_index,
-        chap.get("memory_selection", {}) if isinstance(chap.get("memory_selection"), dict) else {},
+        current_memory_selection,
     )
     selected_character_id_list = _normalize_name_list(memory_selection.get("character_ids", []))
     selected_character_ids = set(selected_character_id_list)
@@ -22988,33 +23066,33 @@ def _build_chapter_ai_context(project, chapter_index, action):
     )
     if reverse_from_body:
         knowledge_sections = [
-            ("小说圣经", _dedupe_text_lines(project.get("bible", "")) or "暂无", 2400, True),
-            ("世界观 / 规则", _dedupe_text_lines(project.get("world_rules", "")) or "暂无", 1800, True),
-            ("当前状态快照", memory_sections["当前状态快照"], 10000, True),
+            ("小说圣经", _dedupe_text_lines(project.get("bible", "")) or "暂无", 8000, True),
+            ("世界观 / 规则", _dedupe_text_lines(project.get("world_rules", "")) or "暂无", 6000, True),
+            ("当前状态快照", memory_sections["当前状态快照"], 18000, True),
             ("全局紧凑状态目录", memory_sections["全局紧凑状态目录"], LONG_FORM_STATE_DIRECTORY_LIMIT, False),
-            ("活跃连续性事实", memory_sections["活跃连续性事实"], 10000, True),
-            ("近期阶段档案", memory_sections["近期阶段档案"], 12000, True),
-            ("前文继承摘要", previous_summary, 5000, True),
-            ("近几章连续性", recent_context_section, 2600, True),
-            ("历史连续性依据", continuity_context, 2600, False),
-            ("本章相关人物", "\n".join(character_lines) or "暂无", 4200, False),
-            ("本章相关设定", "\n".join(lore_lines) or "暂无", 2800, False),
+            ("活跃连续性事实", memory_sections["活跃连续性事实"], 80000, True),
+            ("近期阶段档案", memory_sections["近期阶段档案"], 18000, True),
+            ("前文继承摘要", previous_summary, 15000, True),
+            ("近几章连续性", recent_context_section, 10000, True),
+            ("历史连续性依据", continuity_context, 5000, False),
+            ("本章相关人物", "\n".join(character_lines) or "暂无", 18000, False),
+            ("本章相关设定", "\n".join(lore_lines) or "暂无", 14000, False),
         ]
     else:
         knowledge_sections = [
-            ("小说圣经", _dedupe_text_lines(project.get("bible", "")) or "暂无", 5000, True),
-            ("世界观 / 规则", _dedupe_text_lines(project.get("world_rules", "")) or "暂无", 4000, True),
-            ("当前状态快照", memory_sections["当前状态快照"], 10000, True),
+            ("小说圣经", _dedupe_text_lines(project.get("bible", "")) or "暂无", 8000, True),
+            ("世界观 / 规则", _dedupe_text_lines(project.get("world_rules", "")) or "暂无", 6000, True),
+            ("当前状态快照", memory_sections["当前状态快照"], 18000, True),
             ("全局紧凑状态目录", memory_sections["全局紧凑状态目录"], LONG_FORM_STATE_DIRECTORY_LIMIT, False),
-            ("活跃连续性事实", memory_sections["活跃连续性事实"], 10000, True),
-            ("近期阶段档案", memory_sections["近期阶段档案"], 12000, True),
-            ("续写承接点", continuation_text or "暂无", 6000, True),
-            ("前文继承摘要", previous_summary, 5000 if action == "draft" else 15000, True),
-            ("近几章连续性", recent_context_section, 5000, True),
-            ("历史连续性依据", continuity_context, 2600, False),
-            ("本章相关人物", "\n".join(character_lines) or "暂无", 12000, False),
-            ("本章相关设定", "\n".join(lore_lines) or "暂无", 10000, False),
-            ("本章相关伏笔", foreshadow_context, 9000, True),
+            ("活跃连续性事实", memory_sections["活跃连续性事实"], 80000, True),
+            ("近期阶段档案", memory_sections["近期阶段档案"], 18000, True),
+            ("续写承接点", continuation_text or "暂无", 8000, True),
+            ("前文继承摘要", previous_summary, 15000 if action == "draft" else 15000, True),
+            ("近几章连续性", recent_context_section, 10000, True),
+            ("历史连续性依据", continuity_context, 5000, False),
+            ("本章相关人物", "\n".join(character_lines) or "暂无", 18000, False),
+            ("本章相关设定", "\n".join(lore_lines) or "暂无", 14000, False),
+            ("本章相关伏笔", foreshadow_context, 12000, True),
         ]
     if action == "summary":
         knowledge_sections.insert(

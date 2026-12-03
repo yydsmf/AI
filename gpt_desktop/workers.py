@@ -48,15 +48,14 @@ from .core import (
 from .novel_utils import (
     CORE_STORY_QUALITY_GUIDANCE,
     NOVEL_AI_CONTEXT_LIMIT,
-    VOLUME_CONTINUATION_REQUEST_CHAR_BUDGET,
-    VOLUME_FRAMEWORK_HANDOFF_CHAR_BUDGET,
-    VOLUME_HANDOFF_SOURCE_CHAR_BUDGET,
+    CHAPTER_PLAN_TITLE_LANGUAGE_GUIDANCE,
     _compact_volume_continuity_anchors,
     _compact_volume_handoff_for_framework,
     _compact_volume_handoff_source_for_request,
     _build_chapter_ai_context,
     _canonical_chapter_plan_event_id,
     CHAPTER_EVENT_HANDOFF_GUIDANCE,
+    CHAPTER_PLAN_EVENT_HANDOFF_GUIDANCE,
     _clean_chapter_plan_story_boundary,
     _clip_context_text,
     _dedupe_volume_handoff_terminal_records,
@@ -101,6 +100,9 @@ from .novel_cache_context import (
     append_cache_dynamic,
     anthropic_user_content,
     cache_context_diagnostics,
+    CacheContext,
+    NovelRequestContextLimitError,
+    enforce_novel_request_payload_context_limit,
     gemini_user_parts,
     openai_user_messages,
 )
@@ -463,19 +465,50 @@ def _normalize_novel_usage(data):
         usage.get("cache_write_input_tokens"),
         usage.get("cache_write_tokens"),
     )
+    input_tokens = number(
+        usage.get("prompt_tokens"), usage.get("input_tokens"),
+        usage.get("promptTokenCount"), usage.get("prompt_token_count"),
+    )
+    explicit_output_tokens = number(
+        usage.get("completion_tokens"), usage.get("output_tokens"),
+    )
+    candidate_output_tokens = number(
+        usage.get("candidatesTokenCount"), usage.get("candidates_token_count"),
+    )
+    reasoning_tokens = number(
+        usage.get("thoughtsTokenCount"), usage.get("thoughts_token_count"),
+        usage.get("reasoning_tokens"), details.get("reasoning_tokens"),
+    )
+    tool_prompt_tokens = number(
+        usage.get("toolUsePromptTokenCount"), usage.get("tool_use_prompt_token_count"),
+    )
+    total_tokens = number(
+        usage.get("total_tokens"), usage.get("totalTokenCount"),
+        usage.get("total_token_count"),
+    )
+    gemini_usage = any(key in usage for key in (
+        "promptTokenCount", "prompt_token_count", "candidatesTokenCount",
+        "candidates_token_count", "thoughtsTokenCount", "thoughts_token_count",
+    ))
+    if gemini_usage and not explicit_output_tokens:
+        # Gemini reports candidate output and model thinking separately, but
+        # provider dashboards count both as output tokens.
+        if not reasoning_tokens and input_tokens and total_tokens:
+            reasoning_tokens = max(
+                0, total_tokens - input_tokens - tool_prompt_tokens - candidate_output_tokens
+            )
+        output_tokens = candidate_output_tokens + reasoning_tokens
+    else:
+        # OpenAI/Anthropic completion tokens already include their reasoning
+        # budget where those providers report one.
+        output_tokens = explicit_output_tokens or candidate_output_tokens
     result = {
-        "input_tokens": number(
-            usage.get("prompt_tokens"), usage.get("input_tokens"),
-            usage.get("promptTokenCount"), usage.get("prompt_token_count"),
-        ),
-        "output_tokens": number(
-            usage.get("completion_tokens"), usage.get("output_tokens"),
-            usage.get("candidatesTokenCount"), usage.get("candidates_token_count"),
-        ),
-        "total_tokens": number(
-            usage.get("total_tokens"), usage.get("totalTokenCount"),
-            usage.get("total_token_count"),
-        ),
+        "input_tokens": input_tokens,
+        "output_tokens": output_tokens,
+        "candidate_output_tokens": candidate_output_tokens if gemini_usage else output_tokens,
+        "reasoning_tokens": reasoning_tokens,
+        "total_tokens": total_tokens or input_tokens + tool_prompt_tokens + output_tokens,
+        "billed_output_tokens": output_tokens,
         "cached_input_tokens": cached_tokens,
         "cache_write_input_tokens": cache_write_tokens,
         "cache_reported": bool(cached_present or cache_write_tokens > 0),
@@ -486,6 +519,18 @@ def _normalize_novel_usage(data):
         ),
     }
     return result
+
+
+def _record_novel_token_usage_diagnostics(diagnostics, usage):
+    """Keep reported input tokens separate from the character-based gate."""
+    if not isinstance(diagnostics, dict) or not isinstance(usage, dict):
+        return
+    try:
+        reported = max(0, int(usage.get("input_tokens", 0) or 0))
+    except (TypeError, ValueError):
+        reported = 0
+    if reported:
+        diagnostics["provider_reported_input_tokens"] = reported
 
 
 def _is_gemini_model_list_endpoint(base_url):
@@ -578,6 +623,18 @@ def _novel_reasoning_output_limit(protocol, payload, requested=0):
         return 0
 
 
+def _enforce_novel_payload_before_request(payload, user_text, diagnostics=None):
+    """Run the shared gate immediately before every novel network attempt."""
+    diagnostics = diagnostics if isinstance(diagnostics, dict) else {}
+    result = enforce_novel_request_payload_context_limit(
+        payload,
+        user_text,
+        NOVEL_AI_CONTEXT_LIMIT,
+    )
+    diagnostics.update(result)
+    return result
+
+
 def _build_novel_generation_request(
     base_url,
     api_key,
@@ -593,6 +650,17 @@ def _build_novel_generation_request(
     protocol=None,
 ):
     """Build an OpenAI, Anthropic, or Gemini native generation request."""
+    def finalize(url, headers, payload, request_protocol):
+        # This is the single transport gate.  Every provider branch and every
+        # protocol-rebuilt request must pass the final payload through it so
+        # future string fields cannot bypass the shared 256K ceiling.
+        enforce_novel_request_payload_context_limit(
+            payload,
+            user_text,
+            NOVEL_AI_CONTEXT_LIMIT,
+        )
+        return url, headers, payload, request_protocol
+
     system_prompt_text = str(system_prompt or "")
     stable_system_prompt, dynamic_system_prompt = _split_novel_system_prompt(
         system_prompt_text
@@ -614,7 +682,7 @@ def _build_novel_generation_request(
             reasoning_options = _novel_anthropic_reasoning_options(
                 model, output_limit, reasoning_effort,
             )
-        return (
+        return finalize(
             api_url(base_url, "/v1/messages"),
             {
                 "x-api-key": str(api_key or ""),
@@ -691,7 +759,7 @@ def _build_novel_generation_request(
         }
         if generation_config:
             payload["generationConfig"] = generation_config
-        return (
+        return finalize(
             _gemini_generation_endpoint(base_url, model, stream=stream),
             {
                 "x-goog-api-key": str(api_key or ""),
@@ -733,7 +801,12 @@ def _build_novel_generation_request(
     }
     if stream:
         headers["Accept"] = "text/event-stream"
-    return _novel_openai_api_url(base_url, model, "chat/completions"), headers, payload, protocol
+    return finalize(
+        _novel_openai_api_url(base_url, model, "chat/completions"),
+        headers,
+        payload,
+        protocol,
+    )
 
 
 def _ai_text_from_value(value):
@@ -1111,9 +1184,6 @@ def _terminal_window_plan_guidance(start, end, overlap_start, overlap_end):
 _CHAPTER_PLAN_STORY_LANGUAGE_GUIDANCE = (
     "【章节规划表达】\n"
     "章节规划是给后续正文扩写使用的结构化事实底稿，不是发布简介，也不是最终小说正文。"
-    "章节标题主体会直接展示给读者，也属于可以公开发布的内容；标题主体必须使用自然的网络小说叙述语言风格，具体、好读，长度不超过15个汉字（不含章节序号和空白），"
-    "落到本章真实发生的人物、场景、动作、冲突、结果或变化上，和本章outline保持一致，不另造剧情。"
-    "标题不要写成策划标签、抽象概念、空泛情绪、案件名称、报告名称、编辑摘要或工作说明。"
     "每章先抓住正文真正需要的故事事实；人物、地点、前置状态、具体行动、现实阻力、结果和章末变化按本章实际需要自然取用，尽量不用固定清单式要求。"
     "outline只写本章具体发生的故事事实，可以用清楚的短段落或分句表达，不要求文学化，也不要求单独生成一份自然语言版规划。"
     "规划可以使用清楚的结构化表达，不套固定句式；字段内容直接写人物正在经历的事情、当下压力、选择和结果。"
@@ -2616,6 +2686,7 @@ class NovelAnalysisWorker(QThread):
             usage = attempt.get("usage", {})
             if isinstance(usage, dict) and usage:
                 self.diagnostics["usage"] = deepcopy(usage)
+                _record_novel_token_usage_diagnostics(self.diagnostics, usage)
                 self.diagnostics["cached_input_tokens"] = int(
                     usage.get("cached_input_tokens", 0) or 0
                 )
@@ -3317,6 +3388,7 @@ class NovelAnalysisWorker(QThread):
             response_format=bool(use_response_format),
             protocol=protocol,
         )
+        _enforce_novel_payload_before_request(payload, user_text, self.diagnostics)
         self.api_protocol = protocol
         self.diagnostics["api_protocol"] = protocol
         self.diagnostics["request_endpoint"] = url
@@ -3381,6 +3453,7 @@ class NovelAnalysisWorker(QThread):
                     self.diagnostics["prompt_cache_key"] = str(
                         payload.get("prompt_cache_key", "") or ""
                     )
+                    _enforce_novel_payload_before_request(payload, user_text, self.diagnostics)
                     response = session.post(url, headers=headers, json=payload, timeout=(10, 180), proxies=self._proxies())
                     time_to_headers_ms = round((time.perf_counter() - diagnostic_started) * 1000, 1)
                     response_headers = self._diagnostic_response_headers(response)
@@ -3395,6 +3468,7 @@ class NovelAnalysisWorker(QThread):
                             pass
                         _remove_openai_cache_options(payload, cache_error)
                         self.diagnostics["prompt_cache_options_fallback"] = True
+                        _enforce_novel_payload_before_request(payload, user_text, self.diagnostics)
                         response = session.post(
                             url,
                             headers=headers,
@@ -3418,6 +3492,7 @@ class NovelAnalysisWorker(QThread):
                             pass
                     _remove_anthropic_cache_options(payload)
                     self.diagnostics["prompt_cache_options_fallback"] = True
+                    _enforce_novel_payload_before_request(payload, user_text, self.diagnostics)
                     response = session.post(
                         url,
                         headers=headers,
@@ -3442,6 +3517,7 @@ class NovelAnalysisWorker(QThread):
                             pass
                     _remove_openai_cache_options(payload, cache_error)
                     self.diagnostics["prompt_cache_options_fallback"] = True
+                    _enforce_novel_payload_before_request(payload, user_text, self.diagnostics)
                     response = session.post(
                         url,
                         headers=headers,
@@ -3462,6 +3538,7 @@ class NovelAnalysisWorker(QThread):
                             pass
                     payload.pop("temperature", None)
                     self.diagnostics["temperature_fallback"] = True
+                    _enforce_novel_payload_before_request(payload, user_text, self.diagnostics)
                     response = session.post(
                         url,
                         headers=headers,
@@ -3482,6 +3559,7 @@ class NovelAnalysisWorker(QThread):
                             pass
                     payload.pop("reasoning_effort", None)
                     self.diagnostics["reasoning_effort_fallback"] = True
+                    _enforce_novel_payload_before_request(payload, user_text, self.diagnostics)
                     response = session.post(
                         url,
                         headers=headers,
@@ -3583,6 +3661,7 @@ class NovelAnalysisWorker(QThread):
             response_format=bool(use_response_format),
             protocol=protocol,
         )
+        _enforce_novel_payload_before_request(payload, user_text, self.diagnostics)
         self.api_protocol = protocol
         self.diagnostics["api_protocol"] = protocol
         self.diagnostics["request_endpoint"] = url
@@ -3618,6 +3697,7 @@ class NovelAnalysisWorker(QThread):
         received_done = False
         parsed_stream_result = None
         try:
+            _enforce_novel_payload_before_request(payload, user_text, self.diagnostics)
             r = session.post(
                 url,
                 headers=headers,
@@ -3640,6 +3720,7 @@ class NovelAnalysisWorker(QThread):
                     pass
                 _remove_anthropic_cache_options(payload)
                 self.diagnostics["prompt_cache_options_fallback"] = True
+                _enforce_novel_payload_before_request(payload, user_text, self.diagnostics)
                 r = session.post(
                     url,
                     headers=headers,
@@ -3680,6 +3761,7 @@ class NovelAnalysisWorker(QThread):
                     self.diagnostics["prompt_cache_key"] = str(
                         payload.get("prompt_cache_key", "") or ""
                     )
+                    _enforce_novel_payload_before_request(payload, user_text, self.diagnostics)
                     r = session.post(
                         url,
                         headers=headers,
@@ -3702,6 +3784,7 @@ class NovelAnalysisWorker(QThread):
                     pass
                 _remove_openai_cache_options(payload, cache_error)
                 self.diagnostics["prompt_cache_options_fallback"] = True
+                _enforce_novel_payload_before_request(payload, user_text, self.diagnostics)
                 r = session.post(
                     url,
                     headers=headers,
@@ -3722,6 +3805,7 @@ class NovelAnalysisWorker(QThread):
                         pass
                     payload.pop("reasoning_effort", None)
                     self.diagnostics["reasoning_effort_fallback"] = True
+                    _enforce_novel_payload_before_request(payload, user_text, self.diagnostics)
                     r = session.post(
                         url,
                         headers=headers,
@@ -3742,6 +3826,7 @@ class NovelAnalysisWorker(QThread):
                         pass
                     payload.pop("temperature", None)
                     self.diagnostics["temperature_fallback"] = True
+                    _enforce_novel_payload_before_request(payload, user_text, self.diagnostics)
                     r = session.post(
                         url,
                         headers=headers,
@@ -4117,6 +4202,8 @@ class NovelAnalysisWorker(QThread):
         return parsed
 
     def _is_retryable_analysis_error(self, error):
+        if isinstance(error, NovelRequestContextLimitError):
+            return False
         if self._is_stream_read_failure(error):
             return True
         if self._is_analysis_rate_limit_error(error):
@@ -5539,19 +5626,8 @@ class NovelVolumeHandoffWorker(NovelAnalysisWorker):
         prefix = (
             "以下是上一卷交接资料。请逐项核对来源，只输出有依据的交接信息。\n\n"
         )
-        source_budget = min(
-            VOLUME_HANDOFF_SOURCE_CHAR_BUDGET,
-            max(
-                12000,
-                VOLUME_CONTINUATION_REQUEST_CHAR_BUDGET
-                - len(self._analysis_prompt())
-                - len(prefix)
-                - 256,
-            ),
-        )
         source = _compact_volume_handoff_source_for_request(
             self.source_context,
-            source_budget,
         )
         user_text = prefix + json.dumps(source, ensure_ascii=False, indent=2)
         self.diagnostics["input_chars"] = len(user_text)
@@ -5641,7 +5717,7 @@ class NovelVolumeHandoffWorker(NovelAnalysisWorker):
         # mandatory for the sequel.
         selected_characters = model_reusable.get("characters", [])
         if not selected_characters:
-            selected_characters = list(source_records.get("characters", []))[:12]
+            selected_characters = list(source_records.get("characters", []))
 
         # Preserve explicit relationship anchors even when the handoff model
         # omits them from its reusable-character index. This is intentionally
@@ -5956,9 +6032,7 @@ class NovelVolumeIntentWorker(NovelAnalysisWorker):
     def _chunk_user_text(self, chunk_text, chunk_index, total_chunks):
         payload = {
             "本卷基本信息": self.setup_meta,
-            "用户原始要求": _clip_context_text(
-                self.user_requirements, 8000, keep_tail=True, preserve_lines=True
-            ),
+            "用户原始要求": self.user_requirements,
             "上一卷交接事实（只作连续性依据）": self.handoff,
         }
         return json.dumps(payload, ensure_ascii=False, indent=2)
@@ -6109,33 +6183,9 @@ class NovelVolumeFrameworkWorker(NovelFrameworkImportWorker):
         )
 
     def _framework_user_text(self):
-        requirements = _clip_context_text(
-            self.user_requirements,
-            8000,
-            keep_tail=True,
-            preserve_lines=True,
-        )
-        fixed_payload = {
-            "上一卷交接资料（含卷末最后一章正文）": {},
-            "本卷基本信息": deepcopy(self.setup_meta),
-            "本卷用户要求": requirements,
-            "creative_intent_contract（用户已确认，最高优先级）": deepcopy(self.creative_intent_contract),
-            "小说模板": self.template_text,
-        }
-        fixed_chars = len(json.dumps(fixed_payload, ensure_ascii=False, indent=2))
-        handoff_budget = min(
-            VOLUME_FRAMEWORK_HANDOFF_CHAR_BUDGET,
-            max(
-                12000,
-                VOLUME_CONTINUATION_REQUEST_CHAR_BUDGET
-                - len(self._analysis_prompt())
-                - fixed_chars
-                - 256,
-            ),
-        )
+        requirements = self.user_requirements
         prompt_handoff = _compact_volume_handoff_for_framework(
             self.volume_handoff,
-            handoff_budget,
         )
         payload = {
             "上一卷交接资料（含卷末最后一章正文）": prompt_handoff,
@@ -6302,9 +6352,7 @@ class NovelVolumeFrameworkAlignmentWorker(NovelAnalysisWorker):
     def _chunk_user_text(self, chunk_text, chunk_index, total_chunks):
         payload = {
             "creative_intent_contract": self.creative_intent_contract,
-            "用户原始要求": _clip_context_text(
-                self.user_requirements, 6000, keep_tail=True, preserve_lines=True
-            ),
+            "用户原始要求": self.user_requirements,
             "待对齐框架": {
                 "meta": deepcopy(self.framework.get("meta", {}))
                 if isinstance(self.framework.get("meta", {}), dict) else {},
@@ -6618,9 +6666,7 @@ class NovelChapterTitleWorker(NovelAnalysisWorker):
 
     def _chapter_excerpt(self, text, edge_chars=500):
         text = re.sub(r"\s+", "\n", str(text or "").strip())
-        if len(text) <= edge_chars * 2:
-            return text
-        return text[:edge_chars].rstrip() + "\n...\n" + text[-edge_chars:].lstrip()
+        return text
 
     def _title_batches(self, max_chars=18000, max_count=16):
         items = []
@@ -6662,7 +6708,7 @@ class NovelChapterTitleWorker(NovelAnalysisWorker):
                 "类型": self.genre,
                 "风格": self.style,
             },
-            "previous_titles": previous_titles[-8:],
+            "previous_titles": previous_titles,
             "标题差异化要求": [
                 "优先让标题来自本章正文独有内容，不要套固定标题模板。",
                 "相邻标题不要使用同一结构、同一尾词、同一意象或同一语气。",
@@ -6810,7 +6856,7 @@ class NovelChapterTitleWorker(NovelAnalysisWorker):
             for index, batch in enumerate(batches, 1):
                 if self._stop_requested or self.isInterruptionRequested():
                     return
-                self._title_context_previous_titles = list(all_titles[-8:])
+                self._title_context_previous_titles = list(all_titles)
                 self.progress.emit(f"正在生成拆分章节标题：{index}/{total}...")
                 all_titles.extend(self._request_title_batch_with_retries(batch, index, total))
             if len(all_titles) != len(self.chapters):
@@ -6839,7 +6885,7 @@ class NovelWritingWorker(QThread):
         self.model = model
         self.api_protocol = _novel_api_protocol(self.base_url, self.model)
         self.action = str(action or "")
-        self.context = str(context or "")
+        self.context = context if isinstance(context, CacheContext) else str(context or "")
         self.proxy_url = str(proxy_url or "").strip()
         self.proxy_mode = str(proxy_mode or "不使用代理").strip()
         self._session = requests.Session()
@@ -6857,11 +6903,7 @@ class NovelWritingWorker(QThread):
         self.last_system_prompt = ""
         self.last_user_context = ""
         context_bytes = self.context.encode("utf-8", errors="replace")
-        initial_sent_context = (
-            self.context
-            if self.action in _ZHUQUE_OPTIMIZATION_ACTIONS
-            else self.context[:NOVEL_AI_CONTEXT_LIMIT]
-        )
+        initial_sent_context = self.context
         sent_context_bytes = initial_sent_context.encode("utf-8", errors="replace")
         self.diagnostics = {
             "action": self.action,
@@ -6881,10 +6923,10 @@ class NovelWritingWorker(QThread):
             "sent_context_chars": len(initial_sent_context),
             "sent_context_utf8_bytes": len(sent_context_bytes),
             "sent_context_sha256": hashlib.sha256(sent_context_bytes).hexdigest(),
-            "context_truncated": len(initial_sent_context) != len(self.context),
-            "context_limit": (
-                None if self.action in _ZHUQUE_OPTIMIZATION_ACTIONS else NOVEL_AI_CONTEXT_LIMIT
-            ),
+            "context_truncated": False,
+            "context_unit": "chars",
+            "context_limit": NOVEL_AI_CONTEXT_LIMIT,
+            "context_limit_chars": NOVEL_AI_CONTEXT_LIMIT,
             "max_output_tokens": self._max_tokens_for_request(),
             "response_char_limit": self._response_char_limit(),
             "response_char_limit_exceeded": False,
@@ -6901,6 +6943,7 @@ class NovelWritingWorker(QThread):
             "system_prompt_chars": 0,
             "system_prompt_sha256": "",
             "http_status": None,
+            "api_call_count": 0,
             "response_headers": {},
             "sse_lines": 0,
             "invalid_sse_json_lines": 0,
@@ -6981,6 +7024,9 @@ class NovelWritingWorker(QThread):
             name="novel-ai-http-request",
             daemon=True,
         )
+        self.diagnostics["api_call_count"] = int(
+            self.diagnostics.get("api_call_count", 0) or 0
+        ) + 1
         self._request_thread = request_thread
         request_thread.start()
         while not finished.wait(0.05):
@@ -7636,11 +7682,7 @@ class NovelWritingWorker(QThread):
 
             self.progress.emit(self._initial_progress_text())
             system_prompt = self._action_prompt()
-            sent_context = (
-                self.context
-                if self.action in _ZHUQUE_OPTIMIZATION_ACTIONS
-                else self.context[:NOVEL_AI_CONTEXT_LIMIT]
-            )
+            sent_context = self.context
             self.last_system_prompt = system_prompt
             self.last_user_context = sent_context
             self.diagnostics.update({
@@ -7683,6 +7725,7 @@ class NovelWritingWorker(QThread):
                 response_format=self._uses_json_response_format(),
                 protocol=protocol,
             )
+            _enforce_novel_payload_before_request(payload, sent_context, self.diagnostics)
             self.diagnostics["api_protocol"] = protocol
             self.api_protocol = protocol
             self.diagnostics["request_endpoint"] = url
@@ -7700,6 +7743,7 @@ class NovelWritingWorker(QThread):
                 _remove_json_response_format(payload)
                 self.diagnostics["json_response_format_cached_fallback"] = True
             try:
+                _enforce_novel_payload_before_request(payload, sent_context, self.diagnostics)
                 r = self._post_stream_request_interruptibly(url, headers, payload)
             except Exception as first_error:
                 if (
@@ -7711,6 +7755,7 @@ class NovelWritingWorker(QThread):
                     self.diagnostics["json_response_format_fallback"] = True
                     self.diagnostics["json_response_format_transport_fallback"] = True
                     self.progress.emit("结构化模式在响应前断开，已切换普通流式 JSON 重试当前步骤...")
+                    _enforce_novel_payload_before_request(payload, sent_context, self.diagnostics)
                     r = self._post_stream_request_interruptibly(url, headers, payload)
                 else:
                     raise
@@ -7732,6 +7777,7 @@ class NovelWritingWorker(QThread):
                 _remove_anthropic_cache_options(payload)
                 self.diagnostics["prompt_cache_options_fallback"] = True
                 self.progress.emit("当前 Claude 兼容接口不支持原生缓存参数，已自动兼容重试当前步骤...")
+                _enforce_novel_payload_before_request(payload, sent_context, self.diagnostics)
                 r = self._post_stream_request_interruptibly(url, headers, payload)
                 if r is None:
                     self.diagnostics.update({
@@ -7769,6 +7815,7 @@ class NovelWritingWorker(QThread):
                     self.diagnostics["prompt_cache_key"] = str(
                         payload.get("prompt_cache_key", "") or ""
                     )
+                    _enforce_novel_payload_before_request(payload, sent_context, self.diagnostics)
                     r = self._post_stream_request_interruptibly(url, headers, payload)
                     if r is None:
                         self.diagnostics.update({
@@ -7789,6 +7836,7 @@ class NovelWritingWorker(QThread):
                 _remove_openai_cache_options(payload, cache_error)
                 self.diagnostics["prompt_cache_options_fallback"] = True
                 self.progress.emit("当前 OpenAI 兼容接口不支持缓存扩展参数，已自动兼容重试当前步骤...")
+                _enforce_novel_payload_before_request(payload, sent_context, self.diagnostics)
                 r = self._post_stream_request_interruptibly(url, headers, payload)
                 if r is None:
                     self.diagnostics.update({
@@ -7807,6 +7855,7 @@ class NovelWritingWorker(QThread):
                     payload.pop("reasoning_effort", None)
                     self.diagnostics["reasoning_effort_fallback"] = True
                     self.progress.emit("接口不支持低延迟推理参数，已自动兼容重试当前步骤...")
+                    _enforce_novel_payload_before_request(payload, sent_context, self.diagnostics)
                     r = self._post_stream_request_interruptibly(url, headers, payload)
                     if r is None:
                         self.diagnostics.update({
@@ -7827,6 +7876,7 @@ class NovelWritingWorker(QThread):
                     _remove_json_response_format(payload)
                     self.diagnostics["json_response_format_fallback"] = True
                     self.progress.emit("接口不支持结构化 JSON，已自动兼容重试当前步骤...")
+                    _enforce_novel_payload_before_request(payload, sent_context, self.diagnostics)
                     r = self._post_stream_request_interruptibly(url, headers, payload)
                     if r is None:
                         self.diagnostics.update({
@@ -7847,6 +7897,7 @@ class NovelWritingWorker(QThread):
                     payload.pop("temperature", None)
                     self.diagnostics["temperature_fallback"] = True
                     self.progress.emit("接口不支持非默认 temperature，已自动兼容重试当前步骤...")
+                    _enforce_novel_payload_before_request(payload, sent_context, self.diagnostics)
                     r = self._post_stream_request_interruptibly(url, headers, payload)
                     if r is None:
                         self.diagnostics.update({
@@ -7922,6 +7973,7 @@ class NovelWritingWorker(QThread):
                 if normalized.get("usage"):
                     usage = normalized["usage"]
                     self.diagnostics["usage"] = deepcopy(usage)
+                    _record_novel_token_usage_diagnostics(self.diagnostics, usage)
                     self.diagnostics["cached_input_tokens"] = int(
                         usage.get("cached_input_tokens", 0) or 0
                     )
@@ -8096,6 +8148,8 @@ class NovelWritingWorker(QThread):
             self.result_ready.emit(self.action, delivered_content)
         except Exception as e:
             stopped = bool(self._stop_requested or self.isInterruptionRequested())
+            if isinstance(e, NovelRequestContextLimitError):
+                self.diagnostics.update(e.diagnostics)
             self.diagnostics.update({
                 "outcome": "stopped" if stopped else "error",
                 "finish_reason": finish_reason,
@@ -8380,7 +8434,10 @@ class NovelChapterEventPlacementWorker(NovelAnalysisWorker):
         self.stage_id = str(stage_id or "").strip().upper()
         self.batch_start = max(1, int(batch_start or 1))
         self.batch_end = max(self.batch_start, int(batch_end or self.batch_start))
-        self._request_context = str(request_context or "")
+        self._request_context = (
+            request_context if isinstance(request_context, CacheContext)
+            else str(request_context or "")
+        )
         self._dynamic_analysis_guidance = ""
 
     @staticmethod
@@ -8606,7 +8663,10 @@ class NovelChapterPlanWorker(NovelAnalysisWorker):
         self.locked_node_schedule = deepcopy(
             locked_node_schedule if isinstance(locked_node_schedule, dict) else {}
         )
-        self._request_context = str(request_context or "")
+        self._request_context = (
+            request_context if isinstance(request_context, CacheContext)
+            else str(request_context or "")
+        )
 
     def _chapter_slot_node_map_guidance(self, absolute_start, absolute_end):
         """Expand locked absolute node ranges into one row per chapter slot.
@@ -8811,7 +8871,7 @@ class NovelChapterPlanWorker(NovelAnalysisWorker):
                 "只增加解释、讨论、等待或同一地点的换说法不算新推进。"
                 "输出对象的数量以逐章槽位表为准，不以节点数量为准。"
                 + self._chapter_event_boundary_guidance()
-                + CHAPTER_EVENT_HANDOFF_GUIDANCE
+                + CHAPTER_PLAN_EVENT_HANDOFF_GUIDANCE
                 + final_stage_climax_guidance
                 + locked_schedule_guidance
                 + chapter_slot_node_guidance
@@ -8878,7 +8938,8 @@ class NovelChapterPlanWorker(NovelAnalysisWorker):
             "故事主线跟随用户选定的题材和人物关系展开，感情、日常、经商、成长或其它题材推进方式以题材本身的现场压力为依据。\n"
             "前 10%为强钩子期，中间 70%为扩展期，后 20%为收束期；这些只是宏观节奏参考，具体场景和冲突由当前故事自然决定。"
             "source_stage、narrative_stage和dominant_line由程序根据阶段资料补齐。\n"
-            "输入中的narrative_strategy_profile和master_plan是用户已确认的只读规划基础，本次输出直接承接其中的事实、"
+            "narrative_strategy_profile是用户已确认的叙事方向；向导项目以wizard_framework和planning_contract为只读规划基础，"
+            "导入项目以master_plan及原框架资料为只读规划基础。本次输出直接承接其中的事实、"
             "阶段边界和题材方向；不同题材使用各自的冲突入口、状态变化与兑现方式。"
             "author_inspiration是作者第一步留下的原始灵感，只读且优先于模型自行概括；如果其中写了阶段或章节级的"
             "境界、修为、等级、能力推进，必须映射到对应章节，不能只保留成一句总目标。"
@@ -8904,18 +8965,9 @@ class NovelChapterPlanWorker(NovelAnalysisWorker):
                 ""
             )
             + _CHAPTER_PLAN_STORY_LANGUAGE_GUIDANCE
+            + CHAPTER_PLAN_TITLE_LANGUAGE_GUIDANCE
             + ending_guidance
             + "提纲正文应讲述人物真正会经历的故事，外部事务融入人物当下的行动、关系和现场后果。\n"
-            "title 只写章节名，不要带“第几章”和序号。章节标题必须像读者会看到的正式网络小说标题，"
-            "不是作者后台的策划标签，也不是对本章作用的概括。先阅读outline，抓住本章最有辨识度的一个具体事件、"
-            "人物动作、现场冲突、关键物件、地点变化、关系结果或当场反转，再从这个事实自然命名；标题至少要让人能想象出一个正在发生的画面，"
-            "优先使用‘谁在什么地方做了什么、什么东西出了问题、谁被迫做了什么选择、某件事造成了什么结果’这类可视化表达。"
-            "不要把抽象设定、主题、阶段作用或剧情术语直接当标题，例如‘规则写进别墅’‘命运的转折’‘格局初成’‘关系推进’‘真相揭示’‘局势变化’；"
-            "这些词即使出现在资料里，也必须还原成具体人物、动作、物件和结果，不能只换几个抽象近义词。比如实际写的是有人把遗嘱锁进别墅保险柜，标题应命名这个现场动作；"
-            "实际写的是停电后有人在地下室敲门，标题应命名这个具体异动。示例只说明具体程度，不得脱离outline编造事件，也不要机械套用示例句式。"
-            "标题可以使用对白式、结果式、冲突式、反转式或带悬念的网文表达，但悬念也必须落在具体的人、物、地点或动作上；"
-            "不得出现策划术语、抽象形容、办案式风格、编辑式说明、编辑式总结，也不要用案件、报告、流程或概念名称代替故事标题。"
-            "标题不能脱离outline另造事件。章节字数已经由程序输入，不要返回target_words。\n"
             "章节规划返回一份本章提纲；人物、地点、具体事情、现实阻力、人物行动、结果和章末变化集中写进outline，"
             "结构字段只保留程序确实需要的索引，避免重复表达同一内容。"
             "outline只写本章给正文使用的具体故事事实，建议250-380字；可以是清楚的事实段落，不要求像发布简介，也不要求写成有题材气质的叙述，更不要写成代码、字段说明或工作流程。"
@@ -8962,20 +9014,30 @@ class NovelChapterPlanWorker(NovelAnalysisWorker):
         return False
 
     def _chapter_plan_structure_retry_prompt(self, prompt, error):
-        """Carry an exact slot-validation failure into the next full-batch retry."""
-        if not self.creation_wizard_mode:
+        """Carry chapter structure failures into the next full-batch retry."""
+        if not self.creation_wizard_mode and not self.has_explicit_power_levels:
             return prompt
-        absolute_start = self.existing_chapter_count + 1
-        absolute_end = self.existing_chapter_count + self.chapter_count
-        return (
+        retry_prompt = (
             str(prompt or "")
             + "\n【上一轮结构校验结果】"
-            + str(error or "当前批次章节槽位未完整覆盖").strip()
-            + "。本次重新生成时只修正章节槽位结构，不要解释原因；"
-            + f"必须返回c数组且恰好包含{self.chapter_count}项，i必须一次性覆盖1到{self.chapter_count}，"
-            + f"对应全书第{absolute_start}-{absolute_end}章；不要按节点数量输出，"
-            "必须按逐章槽位映射为每个槽位各输出一个章节对象；不要漏项、重复、合并章节或新增范围外章节。"
+            + str(error or "当前批次章节结构校验未通过").strip()
+            + "。本次重新生成时只修正上述校验问题，不要解释原因，也不要改动其它正确的故事事实。"
         )
+        if self.has_explicit_power_levels:
+            retry_prompt += (
+                "项目资料已由现有判断逻辑确认为包含明确境界体系；每个生成章节的outline末尾都必须有非空的"
+                "‘本章境界推进：’说明。没有境界变化时，根据已提供的状态资料写明保持不变及本章原因，"
+                "不得凭空推断或新增境界变化。"
+            )
+        if self.creation_wizard_mode:
+            absolute_start = self.existing_chapter_count + 1
+            absolute_end = self.existing_chapter_count + self.chapter_count
+            retry_prompt += (
+                f"必须返回c数组且恰好包含{self.chapter_count}项，i必须一次性覆盖1到{self.chapter_count}，"
+                f"对应全书第{absolute_start}-{absolute_end}章；不要按节点数量输出，"
+                "必须按逐章槽位映射为每个槽位各输出一个章节对象；不要漏项、重复、合并章节或新增范围外章节。"
+            )
+        return retry_prompt
 
     def _clean_title(self, value, fallback):
         title = str(value or "").strip()
@@ -9099,6 +9161,7 @@ class NovelChapterPlanWorker(NovelAnalysisWorker):
                     details.append(f"实际返回{len(chapters)}项而不是{self.chapter_count}项")
                 raise ValueError("章节规划槽位不完整：" + "；".join(details) + "。")
         normalized = []
+        power_progression_errors = []
         for fallback_index, item in enumerate(chapters, 1):
             if not isinstance(item, dict):
                 continue
@@ -9177,6 +9240,13 @@ class NovelChapterPlanWorker(NovelAnalysisWorker):
                 "outline_mode": self._normalize_outline_mode(item.get("outline_mode", "")),
                 "characters": self._string_list(item.get("characters", [])),
             }
+            if self.has_explicit_power_levels and normalized_item["outline_mode"] != "use_imported":
+                marker = re.search(r"本章境界推进\s*[:：]", outline)
+                progression = outline[marker.end():].strip() if marker else ""
+                if not progression:
+                    absolute_index = self.existing_chapter_count + index
+                    problem = "缺少标签" if marker is None else "标签后说明为空"
+                    power_progression_errors.append(f"第{absolute_index}章{problem}")
             ending_hook = str(item.get("ending_hook", "") or "").strip()
             if ending_hook:
                 normalized_item["ending_hook"] = ending_hook
@@ -9249,6 +9319,11 @@ class NovelChapterPlanWorker(NovelAnalysisWorker):
                 f"章节规划数量不一致：本批次第{self.existing_chapter_count + 1}-"
                 f"{self.existing_chapter_count + self.chapter_count}章需要{self.chapter_count}章，"
                 f"实际返回{len(normalized)}章{slot_hint}。"
+            )
+        if power_progression_errors:
+            raise ValueError(
+                "境界推进结构不完整：" + "；".join(power_progression_errors) + "。"
+                "每个适用章节都必须在outline末尾提供非空的‘本章境界推进：’说明。"
             )
         for index, item in enumerate(normalized, 1):
             item["index"] = index

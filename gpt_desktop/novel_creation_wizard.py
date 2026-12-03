@@ -27,7 +27,11 @@ from PySide6.QtWidgets import (
 
 from .core import HISTORY_DIR, load_json_file, now_str, safe_remove_file, save_json_file
 from .novel_storage import load_character_style_library, remove_character_style
-from .novel_cache_context import append_cache_dynamic, build_cache_context
+from .novel_cache_context import (
+    NovelRequestContextLimitError,
+    append_cache_dynamic,
+    build_cache_context,
+)
 from .novel_utils import (
     CORE_STORY_QUALITY_GUIDANCE,
     _core_motive_progression_guidance,
@@ -4300,41 +4304,25 @@ def _creation_stage_batch_specs(total_words, average_chapter_words):
 
 
 def _compact_stage_plan_handoff(stage_plan):
-    """给下一阶段保留连续性事实，去掉重复的空分类和展示字段。"""
+    """Copy prior-stage facts without constraining the stage/event schema."""
     compacted = []
     for stage in stage_plan if isinstance(stage_plan, list) else []:
         if not isinstance(stage, dict):
             continue
-        row = {}
-        for key in ("id", "name", "start_chapter", "end_chapter"):
-            value = stage.get(key)
-            if value not in (None, "", [], {}):
-                row[key] = deepcopy(value)
-        for key in (
-            "entry_state", "exit_state", "carry_over", "closure_plan",
-            "mainline_pressure",
-        ):
-            value = stage.get(key)
-            if value not in (None, "", [], {}):
-                row[key] = deepcopy(value)
+        row = {
+            key: deepcopy(value)
+            for key, value in stage.items()
+            if value not in (None, "", [], {})
+        }
         events = []
         for event in stage.get("ordered_events", []) if isinstance(stage.get("ordered_events"), list) else []:
             if not isinstance(event, dict):
                 continue
-            event_row = {}
-            for key in (
-                "id", "allowed_chapters", "references", "preconditions",
-                "event", "result", "state_delta",
-            ):
-                value = event.get(key)
-                if key == "state_delta" and isinstance(value, dict):
-                    value = {
-                        child_key: deepcopy(child_value)
-                        for child_key, child_value in value.items()
-                        if child_value not in (None, "", [], {})
-                    }
-                if value not in (None, "", [], {}):
-                    event_row[key] = value
+            event_row = {
+                key: deepcopy(value)
+                for key, value in event.items()
+                if value not in (None, "", [], {})
+            }
             if event_row:
                 events.append(event_row)
         if events:
@@ -4882,6 +4870,10 @@ def format_creation_context(context, premise_minimal=False):
             "total_words",
             "average_chapter_words",
             "custom_protagonist_style",
+            # These are explicit author constraints used by the first-step
+            # premise prompt.  They are story rules, not UI metadata.
+            "no_injury",
+            "ending",
         }
         author_input = transport.get("a", {})
         if isinstance(author_input, dict):
@@ -6082,6 +6074,8 @@ class NovelCreationWorker(NovelAnalysisWorker):
         failures all deserve the same retry budget here; incomplete results
         are still never emitted as a successful result.
         """
+        if isinstance(error, NovelRequestContextLimitError):
+            return False
         return True
 
     def _analysis_retry_wait_seconds(self, error, attempt):
@@ -6372,7 +6366,7 @@ c 中每项只能使用 n、r、g、s、p、v、q；l 中每项只能使用 n、
                 "\n\n上一轮返回已经到达程序，但未通过结构或资料完整性校验。"
                 "本次只根据下面的错误反馈修正缺口，仍然返回完整的当前批次 JSON；"
                 "不要解释错误，也不要只返回缺失项：\n"
-                + retry_feedback[:2000]
+                + retry_feedback
             )
             if self.creation_batch == "stage_plan_stage":
                 stage_dynamic_guidance.append(retry_guidance.strip())
@@ -8765,7 +8759,7 @@ class NovelCreationWizardDialog(QDialog):
                 )
         retry_feedback = _as_text(retry_feedback).strip()
         if retry_feedback:
-            context["generation_retry_feedback"] = retry_feedback[:2000]
+            context["generation_retry_feedback"] = retry_feedback
         return context
 
     def _current_premise(self):

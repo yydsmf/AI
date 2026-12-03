@@ -13,6 +13,7 @@ from .core import now_str
 from .novel_cache_context import (
     CACHE_STABLE_END_MARKER,
     CACHE_STABLE_START_MARKER,
+    NOVEL_AI_CONTEXT_LIMIT,
     build_cache_context,
     split_cache_context,
 )
@@ -25,10 +26,9 @@ CHAPTER_ANALYSIS_STATUS_SMALL_CHANGE = "small_change"
 CHAPTER_ANALYSIS_STATUS_PENDING = "pending"
 CHAPTER_ANALYSIS_STATUS_UNWRITTEN = "unwritten"
 CHAPTER_ANALYSIS_QUICK_SIMILARITY_LOCAL_RATIO_LIMIT = 0.50
-# Shared character ceiling for chapter context construction and API transport.
-# Keep a reserve for the system prompt and model output while allowing long
-# chapters and loaded style references to retain more quality-critical context.
-NOVEL_AI_CONTEXT_LIMIT = 256000  # 提升到256K以支持长篇小说（100万+字）的完整记忆传递
+# Shared character ceiling for the final provider payload and its diagnostics.
+# Context builders do not reserve or consume this ceiling independently.
+# NOVEL_AI_CONTEXT_LIMIT is now imported from novel_cache_context
 FANQIE_UPLOAD_SELECTED_ACCOUNT_FIELD = "fanqie_upload_selected_account_id"
 
 
@@ -157,6 +157,33 @@ CHAPTER_EVENT_HANDOFF_GUIDANCE = (
     "source_event_ids由程序根据固定章节槽位回填，模型不需要返回事件编号；历史返回的索引也不能改变程序归属。"
 ).strip()
 
+CHAPTER_PLAN_EVENT_HANDOFF_GUIDANCE = (
+    "当前阶段完整事件事实只读取wizard_framework.stage_plan.ordered_events；"
+    "locked_node_schedule只提供事件ID、顺序与固定章节槽位，按事件ID对应，不在两处重复读取事件内容。"
+    "event_handoff.completed_events只核对此前事件的完成章号，不承载第二份剧情事实；此前已经发生的行动、结果与状态以planned_chapter_ledger中的完整章节提纲为准。"
+    "同一物件、故障、证据或技术结论再次出现时，必须转化为新人物、新目标、新对手、新代价、新关系结果或新的公开后果；"
+    "只增加解释、讨论、等待、记录、复核、确认、整理或同一地点的换说法，不算剧情推进。"
+    "source_event_ids由程序根据固定章节槽位回填，模型不需要返回事件编号；历史返回的索引也不能改变程序归属。"
+).strip()
+
+CHAPTER_PLAN_TITLE_LANGUAGE_GUIDANCE = (
+    "【章节标题规则】"
+    "标题只写章节主体，不带‘第几章’和序号；标题主体会直接展示给读者，必须是自然、具体、好读的网络小说标题，长度不超过15个汉字（不含章节序号和空白）。"
+    "标题只从outline已经写明的具体事实中命名，优先让实际行动的人物或明确发生变化的事物成为句子主体；"
+    "应落到本章真实发生的人物、场景、动作、冲突、结果或变化，不另造剧情。"
+    "先抓住本章最有辨识度的一个具体事件、人物动作、现场冲突、关键物件、地点变化、关系结果或当场反转，再从这个事实自然命名；"
+    "标题至少要让人能想象出一个正在发生的画面，可以使用对白式、结果式、冲突式、反转式或带悬念的表达，但悬念也必须落在具体的人、物、地点或动作上。"
+    "标题不要写成策划标签、抽象概念、空泛情绪、案件名称、报告名称、编辑摘要、工作说明、流程名称或剧情术语，"
+    "也不要用‘规则写进别墅’‘命运的转折’‘格局初成’‘关系推进’‘真相揭示’‘局势变化’等抽象表达代替故事标题；"
+    "资料中的抽象总结必须还原成具体人物、动作、物件和结果，不能只换几个抽象近义词。"
+    "不要把检查单、化验单、病历、报告等资料载体写成会解释、判断、争执或决定的主体；"
+    "避免‘检查单解释不了虚弱’这类把资料拟人化、又省略人物行动与因果关系的生硬标题。"
+    "应从outline明确写出的具体人物、行动、现场变化或结果命名，不补造资料中没有的行为。"
+    "‘规矩’‘体面’等词过于笼统，不要单独用作标题核心、标题主语或含混的行动主体；"
+    "若outline确实写到相关冲突，就用其中明确的人物、具体行为和当场后果命名；没有明确事实时不要强行带入。"
+    "标题不能脱离outline另造事件，也不要机械套用示例句式。章节字数已经由程序输入，不要返回target_words。"
+)
+
 
 # Continuation data is kept separate from ordinary writing state so a new
 # volume can inherit continuity without importing the previous manuscript.
@@ -185,29 +212,9 @@ VOLUME_TWO_FRAMEWORK_TEMPLATE = (
     "类型：地点、日常场景、物件、势力、规则、制度、异常线索，以及必要时的物件与规则、势力与制度、地点与异常边界等组合类型\n"
     "说明"
 )
-# Volume handoff is a planning request, not a manuscript request. Keep a
-# reserve for prompts and the model response instead of filling the whole
-# application context window with raw project records.
-VOLUME_HANDOFF_SOURCE_CHAR_BUDGET = 120000
-VOLUME_FRAMEWORK_HANDOFF_CHAR_BUDGET = 110000
-VOLUME_HANDOFF_LAST_CHAPTER_CHAR_LIMIT = 24000
-# A volume handoff is sent as a system prompt plus a structured user payload.
-# Keep a fixed reserve so either request remains below the application's
-# 160,000-character context ceiling even when its prompt changes slightly.
-VOLUME_CONTINUATION_REQUEST_CHAR_BUDGET = NOVEL_AI_CONTEXT_LIMIT - 8000
-VOLUME_HANDOFF_RECENT_CHAPTER_COUNT = 8
-# The compact index normally stays close to 15k, but quality-critical reference
-# coverage may grow beyond that. The overall 160k context builder remains the
-# final safety boundary.
-LONG_FORM_SELECTION_INDEX_LIMIT = 56000
-LONG_FORM_STATE_DIRECTORY_LIMIT = 22000  # 全局紧凑状态目录限制
-LONG_FORM_MEMORY_FINALIZE_INDEX_LIMIT = 30000
-LONG_FORM_MEMORY_IDENTITY_INDEX_LIMIT = 8000
-LONG_FORM_CONTEXT_SAFETY_MARGIN = 2048
-LONG_FORM_CONTEXT_HARD_RESERVE = 20000
-LONG_FORM_CONTEXT_SOFT_LIMIT = NOVEL_AI_CONTEXT_LIMIT - LONG_FORM_CONTEXT_HARD_RESERVE
+# Request payloads are limited only by the transport gate. Context builders
+# must not impose an independent category budget.
 LONG_FORM_STAGE_REVIEW_SCOPE = "stage_boundary_delta"
-LONG_FORM_RECONCILIATION_CONTEXT_LIMIT = 110000
 LONG_FORM_MAX_FACT_UPDATES = 12
 LONG_FORM_MAX_LONG_TERM_EVENTS = 8
 LONG_FORM_MAX_RECORD_UPDATES = 6
@@ -733,7 +740,7 @@ def _clean_continuation_record_markers(item, text_fields):
     return cleaned
 
 
-def _normalize_volume_continuity_anchors(value, limit=16):
+def _normalize_volume_continuity_anchors(value):
     """Normalize temporary cross-volume facts used only by planning calls."""
     if not isinstance(value, list):
         return []
@@ -765,31 +772,22 @@ def _normalize_volume_continuity_anchors(value, limit=16):
         elif not isinstance(source_chapters, list):
             source_chapters = []
         source_chapters = [
-            _clip_complete_text(item, 80)
+            str(item or "").strip()
             for item in source_chapters
             if str(item or "").strip()
-        ][:8]
-        item = {"fact": _clip_complete_text(fact, 260)}
+        ]
+        item = {"fact": fact}
         if category:
-            item["category"] = _clip_complete_text(category, 60)
+            item["category"] = category
         if source_chapters:
             item["source_chapters"] = source_chapters
         result.append(item)
         seen.add(key)
-        if len(result) >= max(1, int(limit or 16)):
-            break
     return result
 
 
-def _compact_volume_continuity_anchors(value, total_limit=3000):
-    anchors = _normalize_volume_continuity_anchors(value)
-    return _compact_volume_handoff_records(
-        anchors,
-        ("category", "fact", "source_chapters"),
-        {"category": 60, "fact": 260, "source_chapters": 180},
-        total_limit,
-        minimal_fields=("fact",),
-    )
+def _compact_volume_continuity_anchors(value):
+    return _normalize_volume_continuity_anchors(value)
 
 
 def _normalize_series_continuation(value):
@@ -994,7 +992,12 @@ def _normalize_mainline_pressure_curve(value):
     return result
 
 
-def _derive_mainline_pressure_curve(stages, core_result="", terminal_result=""):
+def _derive_mainline_pressure_curve(
+    stages,
+    core_result="",
+    terminal_result="",
+    preserve_full_fields=False,
+):
     """Build a compact fallback curve from existing stage fields.
 
     This is deliberately descriptive rather than prescriptive. It gives older
@@ -1029,7 +1032,7 @@ def _derive_mainline_pressure_curve(stages, core_result="", terminal_result=""):
         exit_state = stage.get("exit_state", {})
         exit_state = exit_state if isinstance(exit_state, dict) else {}
 
-        def state_text(state, keys, item_limit=2, text_limit=900):
+        def state_text(state, keys):
             parts = []
             for key in keys:
                 value = state.get(key, "")
@@ -1038,11 +1041,7 @@ def _derive_mainline_pressure_curve(stages, core_result="", terminal_result=""):
                     text = _as_text(item).strip()
                     if text and text not in parts:
                         parts.append(text)
-                    if len(parts) >= item_limit:
-                        break
-                if len(parts) >= item_limit:
-                    break
-            return _clip_context_text("；".join(parts), text_limit)
+            return "；".join(parts)
 
         event_results = []
         for event in stage.get("ordered_events", []) if isinstance(stage.get("ordered_events"), list) else []:
@@ -1054,35 +1053,27 @@ def _derive_mainline_pressure_curve(stages, core_result="", terminal_result=""):
                 result = _as_text(state_delta.get("summary", "")).strip()
             if result and result not in event_results:
                 event_results.append(result)
-        event_pressure = _clip_context_text(
-            event_results[-1] if event_results else "", 700, preserve_lines=False
-        )
-        event_cost = _clip_context_text(
-            event_results[0] if event_results else "", 700, preserve_lines=False
-        )
+        event_pressure = event_results[-1] if event_results else ""
+        event_cost = event_results[0] if event_results else ""
         carry_over = stage.get("carry_over", [])
-        carry_over_text = _clip_context_text(
+        raw_carry_over = (
             "；".join(_as_text(item).strip() for item in carry_over if _as_text(item).strip())
-            if isinstance(carry_over, list) else _as_text(carry_over),
-            800,
+            if isinstance(carry_over, list) else _as_text(carry_over)
         )
-        legacy_scope = stage_name or state_text(entry_state, ("location", "open_threads"), 1)
-        legacy_opponents = state_text(
-            entry_state, ("open_threads", "character_states"), item_limit=2, text_limit=650
+        carry_over_text = raw_carry_over
+        legacy_scope = stage_name or state_text(entry_state, ("location", "open_threads"))
+        legacy_opponents = state_text(entry_state, ("open_threads", "character_states"))
+        raw_legacy_cost = event_cost or state_text(
+            exit_state, ("known_facts", "open_threads")
         )
-        legacy_cost = _clip_context_text(
-            event_cost or state_text(exit_state, ("known_facts", "open_threads"), 2, 700),
-            700,
+        legacy_cost = raw_legacy_cost
+        raw_legacy_exit = "；".join(
+            text for text in (
+                state_text(exit_state, ("character_states", "known_facts")),
+                carry_over_text,
+            ) if text
         )
-        legacy_exit = _clip_context_text(
-            "；".join(
-                text for text in (
-                    state_text(exit_state, ("character_states", "known_facts"), 2, 700),
-                    carry_over_text,
-                ) if text
-            ),
-            900,
-        )
+        legacy_exit = raw_legacy_exit
         row = {
             "stage_id": _as_text(explicit.get("stage_id")) or stage_id,
             "conflict_scope": _as_text(explicit.get("conflict_scope")) or main_conflict or legacy_scope,
@@ -1110,7 +1101,13 @@ def _derive_mainline_pressure_curve(stages, core_result="", terminal_result=""):
     return result
 
 
-def _mainline_pressure_context(project, chapter_index=None, limit=3600, include_guidance=True):
+def _mainline_pressure_context(
+    project,
+    chapter_index=None,
+    limit=3600,
+    include_guidance=True,
+    preserve_full_fields=False,
+):
     """Render the current causal pressure without imposing a genre template."""
     project = project if isinstance(project, dict) else {}
     foundation = project.get("chapter_plan_foundation", {})
@@ -1137,10 +1134,15 @@ def _mainline_pressure_context(project, chapter_index=None, limit=3600, include_
             stages,
             core_result=(
                 _as_text(curve.get("core_result"))
-                or _project_core_motive_text(project, limit=1200)
+                or _project_core_motive_text(
+                    project,
+                    limit=1200,
+                    preserve_full_fields=preserve_full_fields,
+                )
             ),
             terminal_result=_as_text(curve.get("terminal_result"))
             or _as_text(foundation.get("ending_promise", "")),
+            preserve_full_fields=preserve_full_fields,
         )
     ladder = curve.get("stage_ladder", []) if isinstance(curve, dict) else []
     if not ladder and not curve.get("core_result"):
@@ -1201,7 +1203,7 @@ def _mainline_pressure_context(project, chapter_index=None, limit=3600, include_
             ("不可逆代价", "irreversible_cost"),
             ("阶段出口", "exit_change"),
         ):
-            text = _clip_context_text(_as_text(row.get(key, "")), 520)
+            text = _as_text(row.get(key, ""))
             if text:
                 parts.append(f"{display}：{text}")
         rows.append("；".join(parts))
@@ -1225,7 +1227,7 @@ def _mainline_pressure_context(project, chapter_index=None, limit=3600, include_
             "本章或本事件必须把压力落到当前题材已有的人物、关系、场景和行动上，形成新的选择与结果；"
             "不能靠重复处理同一对象的说明、维护、分配、确认或等待制造推进。"
         )
-    return _clip_context_text("\n".join(header), int(limit or 3600), preserve_lines=True)
+    return "\n".join(header)
 
 
 def _mainline_pressure_memory_guidance(project, chapter_index):
@@ -1935,7 +1937,7 @@ def _normalize_long_form_memory(value):
                 base["record_runtime"][kind] = {
                     str(item_id): deepcopy(item)
                     for item_id, item in items.items()
-                    if str(item_id).strip() and isinstance(item, dict)
+                    if str(item_id).strip() and isinstance(item, (dict, list))
                 }
     issued_state_ids = value.get("issued_state_ids", {})
     if isinstance(issued_state_ids, dict):
@@ -1949,7 +1951,9 @@ def _normalize_long_form_memory(value):
                 })
     journal = value.get("update_journal", [])
     if isinstance(journal, list):
-        base["update_journal"] = [deepcopy(item) for item in journal if isinstance(item, dict)][-500:]
+        base["update_journal"] = [
+            deepcopy(item) for item in journal if isinstance(item, dict)
+        ]
     try:
         base["revision"] = max(0, int(value.get("revision", 0) or 0))
     except Exception:
@@ -1958,7 +1962,7 @@ def _normalize_long_form_memory(value):
     return base
 
 
-def _fact_with_continuity_context(item, detail_limit=500):
+def _fact_with_continuity_context(item):
     if not isinstance(item, dict):
         return ""
     fact = str(item.get("fact", "") or "").strip()
@@ -1978,11 +1982,7 @@ def _fact_with_continuity_context(item, detail_limit=500):
         detail_texts.append(text)
     if not detail_texts:
         return fact
-    retained = _clip_context_text(
-        "；".join(detail_texts),
-        max(0, int(detail_limit or 0)),
-        preserve_lines=True,
-    )
+    retained = "；".join(detail_texts)
     if not retained:
         return fact
     return (
@@ -1991,7 +1991,7 @@ def _fact_with_continuity_context(item, detail_limit=500):
     )
 
 
-def _fact_with_memory_history_context(item, memory, detail_limit=500):
+def _fact_with_memory_history_context(item, memory):
     if not isinstance(item, dict):
         return ""
     item_id = str(item.get("id", "") or "").strip()
@@ -2022,10 +2022,8 @@ def _fact_with_memory_history_context(item, memory, detail_limit=500):
                     or ""
                 ).strip(),
             })
-            if len(details) >= LONG_FORM_MAX_FACT_CONTINUITY_DETAILS:
-                break
     enriched["continuity_details"] = details
-    return _fact_with_continuity_context(enriched, detail_limit=detail_limit)
+    return _fact_with_continuity_context(enriched)
 
 
 _PRIVATE_PROJECT_NOTE_KEYS = {
@@ -3131,7 +3129,8 @@ def _normalize_project(data):
     return base
 
 
-def _volume_handoff_record(item, fields, field_limit=520):
+def _volume_handoff_record(item, fields, field_limit=None):
+    """Project selected handoff fields, preserving established entity caps."""
     item = item if isinstance(item, dict) else {}
     result = {}
     for key in fields:
@@ -3145,256 +3144,41 @@ def _volume_handoff_record(item, fields, field_limit=520):
             if values:
                 result[key] = values
             continue
-        text = _clip_context_text(value, field_limit, preserve_lines=True).strip()
+        if isinstance(value, dict):
+            if value:
+                result[key] = deepcopy(value)
+            continue
+        text = str(value or "").strip()
+        if field_limit is not None:
+            text = _clip_context_text(text, field_limit, preserve_lines=True).strip()
         if text:
             result[key] = text
     return result
 
 
-def _volume_handoff_json_chars(value):
-    return len(json.dumps(value, ensure_ascii=False, indent=2))
-
-
-def _compact_volume_handoff_records(
-    items,
-    fields,
-    field_limits,
-    total_limit,
-    minimal_fields=None,
-):
-    """Bound a record list by characters while preserving entity names."""
+def _compact_volume_handoff_records(items, fields):
+    """Project selected handoff fields without applying a size budget."""
     items = items if isinstance(items, list) else []
     fields = tuple(fields or ())
-    field_limits = field_limits if isinstance(field_limits, dict) else {}
-    minimal_fields = tuple(minimal_fields or ("name",))
-
-    def render(scale, only_minimal=False, selected_fields_override=None):
-        rendered = []
-        for item in items:
-            if not isinstance(item, dict):
-                continue
-            row = {}
-            selected_fields = (
-                tuple(selected_fields_override)
-                if selected_fields_override is not None
-                else minimal_fields if only_minimal else fields
-            )
-            for key in selected_fields:
-                if key not in item:
-                    continue
-                value = item.get(key, "")
-                if isinstance(value, (int, float)) and not isinstance(value, bool):
-                    row[key] = value
-                    continue
-                if isinstance(value, list):
-                    values = [
-                        deepcopy(child)
-                        for child in value
-                        if isinstance(child, (dict, str)) and str(child or "").strip()
-                    ]
-                    if values:
-                        row[key] = values
-                    continue
-                limit = int(field_limits.get(key, 120) or 120)
-                if only_minimal:
-                    limit = min(limit, 80)
-                else:
-                    limit = max(24, int(limit * scale))
-                text = _clip_complete_text(value, limit, keep_tail=False)
-                if text:
-                    row[key] = text
-            if row:
-                rendered.append(row)
-        return rendered
-
-    total_limit = max(1000, int(total_limit or 0))
-    for scale in (1.0, 0.75, 0.5, 0.35, 0.2):
-        result = render(scale)
-        if _volume_handoff_json_chars(result) <= total_limit:
-            return result
-
-    result = render(1.0, only_minimal=True)
-    if _volume_handoff_json_chars(result) <= total_limit:
-        return result
-
-    # When descriptions alone exceed the group budget, keep every stable
-    # identity before falling back to a sampled list. Most project records use
-    # ``name``, while planning ledgers need the paired ``index``/``title``
-    # identity. Trying the pair first prevents an oversized ledger from
-    # retaining titles while losing the absolute chapter numbers.
-    identity_groups = (
-        ("index", "title"),
-        ("code", "name"),
-        ("id", "name"),
-        ("name",),
-        ("title",),
-        ("code",),
-        ("id",),
-    )
-    for group in identity_groups:
-        if not all(
-            any(
-                isinstance(item, dict)
-                and candidate in item
-                and (
-                    isinstance(item.get(candidate), (int, float))
-                    or bool(str(item.get(candidate, "") or "").strip())
-                )
-                for item in items
-            )
-            for candidate in group
-        ):
+    result = []
+    for item in items:
+        if not isinstance(item, dict):
             continue
-        paired = render(1.0, only_minimal=True, selected_fields_override=group)
-        if _volume_handoff_json_chars(paired) <= total_limit:
-            return paired
-
-    # A still oversized group may not fit a stable pair. Keep one stable
-    # identity field as the last structured fallback rather than dropping the
-    # entire record list.
-    identity_field = ""
-    for candidate in ("name", "title", "code", "id", *minimal_fields, *fields):
-        if any(
-            isinstance(item, dict)
-            and candidate in item
-            and (
-                isinstance(item.get(candidate), (int, float))
-                or bool(str(item.get(candidate, "") or "").strip())
-            )
-            for item in items
-        ):
-            identity_field = candidate
-            break
-    if not identity_field:
-        return []
-    result = render(1.0, only_minimal=True, selected_fields_override=(identity_field,))
-    if _volume_handoff_json_chars(result) <= total_limit:
-        return result
-
-    # Names and ordering are more useful than dropping the whole group. This
-    # final fallback keeps a balanced head/tail sample and states the omission.
-    if not result:
-        return []
-    head = max(1, len(result) // 3)
-    tail = max(1, len(result) // 3)
-    while head + tail >= len(result) and (head > 1 or tail > 1):
-        if head >= tail and head > 1:
-            head -= 1
-        elif tail > 1:
-            tail -= 1
-        else:
-            break
-    omitted = max(0, len(result) - head - tail)
-    selected = result[:head] + [{
-        "note": f"中间 {omitted} 条记录已按字符预算省略，名称未参与正文写作。"
-    }] + result[-tail:]
-    while _volume_handoff_json_chars(selected) > total_limit and len(selected) > 3:
-        marker_index = next(
-            (index for index, item in enumerate(selected) if isinstance(item, dict) and "note" in item),
-            -1,
-        )
-        if marker_index > 1:
-            selected.pop(marker_index - 1)
-        elif 0 <= marker_index < len(selected) - 2:
-            selected.pop(marker_index + 1)
-        else:
-            break
-    return selected
-
-
-def _compact_volume_handoff_text_list(items, total_limit, item_limit=320):
-    items = items if isinstance(items, list) else []
-    total_limit = max(300, int(total_limit or 0))
-
-    def render(scale):
-        rows = []
-        limit = max(24, int(item_limit * scale))
-        for item in items:
-            if isinstance(item, dict):
-                text = json.dumps(item, ensure_ascii=False, indent=0)
-            else:
-                text = str(item or "").strip()
-            text = _clip_complete_text(text, limit, keep_tail=False)
-            if text:
-                rows.append(text)
-        return rows
-
-    for scale in (1.0, 0.75, 0.5, 0.35, 0.2):
-        rows = render(scale)
-        if _volume_handoff_json_chars(rows) <= total_limit:
-            return rows
-    rows = render(0.2)
-    while _volume_handoff_json_chars(rows) > total_limit and len(rows) > 2:
-        rows.pop(len(rows) // 2)
-    return rows
-
-
-def _compact_volume_handoff_current_state(value, total_limit=4500):
-    """Compress live continuation state by semantic groups, never as one raw blob."""
-    value = value if isinstance(value, dict) else {}
-    total_limit = max(1200, int(total_limit or 0))
-    snapshot = value.get("state_snapshot", {})
-    snapshot = snapshot if isinstance(snapshot, dict) else {}
-
-    def build(snapshot_limit, facts_limit, history_limit, archives_limit):
-        compact_snapshot = {}
-        for key in ("as_of_chapter_id", "as_of_chapter_index", "story_time", "location", "notes", "updated_at"):
-            raw = snapshot.get(key, "")
-            if isinstance(raw, (int, float)) and not isinstance(raw, bool):
-                compact_snapshot[key] = raw
-            else:
-                text = _clip_context_text(raw, 360, keep_tail=True, preserve_lines=True)
-                if text:
-                    compact_snapshot[key] = text
-        state_list_limits = {
-            "character_states": 900,
-            "relationship_states": 900,
-            "object_states": 600,
-            "active_conflicts": 900,
-            "unresolved_tasks": 900,
-        }
-        for key, group_limit in state_list_limits.items():
-            rows = _compact_volume_handoff_text_list(
-                snapshot.get(key, []),
-                max(180, int(group_limit * snapshot_limit / 4500)),
-                260,
-            )
-            if rows:
-                compact_snapshot[key] = rows
-
-        result = {"state_snapshot": compact_snapshot}
-        for key, limit in (("active_facts", facts_limit), ("fact_history", history_limit)):
-            rows = _compact_volume_handoff_text_list(value.get(key, []), limit, 300)
-            if rows:
-                result[key] = rows
-        archives = _compact_volume_handoff_records(
-            value.get("stage_archives", []),
-            (
-                "id", "start_chapter_index", "end_chapter_index", "summary",
-                "irreversible_facts", "relationship_changes", "unresolved_threads", "next_stage_entry",
-            ),
-            {
-                "id": 40, "start_chapter_index": 24, "end_chapter_index": 24,
-                "summary": 240, "irreversible_facts": 220, "relationship_changes": 200,
-                "unresolved_threads": 220, "next_stage_entry": 200,
-            },
-            archives_limit,
-            minimal_fields=("id", "start_chapter_index", "end_chapter_index", "summary"),
-        )
-        if archives:
-            result["stage_archives"] = archives
-        return result
-
-    for scale in (1.0, 0.7, 0.45, 0.25):
-        result = build(
-            int(4500 * scale),
-            max(300, int(1600 * scale)),
-            max(160, int(500 * scale)),
-            max(300, int(900 * scale)),
-        )
-        if _volume_handoff_json_chars(result) <= total_limit:
-            return result
-    return build(900, 300, 160, 300)
+        row = {}
+        for key in fields:
+            if key not in item:
+                continue
+            value = item.get(key, "")
+            if isinstance(value, (dict, list)):
+                if value not in ({}, []):
+                    row[key] = deepcopy(value)
+            elif isinstance(value, (int, float)) and not isinstance(value, bool):
+                row[key] = value
+            elif str(value or "").strip():
+                row[key] = str(value).strip()
+        if row:
+            result.append(row)
+    return result
 
 
 def _volume_handoff_record_key(item):
@@ -3434,410 +3218,19 @@ def _dedupe_volume_handoff_terminal_records(*groups):
     return result
 
 
-def _compact_volume_handoff_source_for_request(source, total_limit=VOLUME_HANDOFF_SOURCE_CHAR_BUDGET):
-    """Apply a deterministic final envelope to the first continuation request."""
-    source = deepcopy(source if isinstance(source, dict) else {})
-    total_limit = max(12000, int(total_limit or VOLUME_HANDOFF_SOURCE_CHAR_BUDGET))
-
-    def size():
-        return _volume_handoff_json_chars(source)
-
-    def compact_state(limit):
-        value = source.get("current_state", {})
-        if _volume_handoff_json_chars(value) <= limit:
-            return
-        source["current_state"] = _compact_volume_handoff_current_state(value, limit)
-
-    def compact_records(
-        characters_limit,
-        lore_limit,
-        active_limit,
-        resolved_limit,
-        discarded_limit,
-        chapter_outline_limit,
-        field_scale=1.0,
-    ):
-        records = source.get("records", {})
-        records = records if isinstance(records, dict) else {}
-        source["records"] = records
-        records["characters"] = _compact_volume_handoff_records(
-            records.get("characters", []),
-            ("name", "role", "goal", "secret", "personality", "voice", "notes"),
-            {
-                "name": int(80 * field_scale), "role": int(80 * field_scale),
-                "goal": int(100 * field_scale), "secret": int(100 * field_scale),
-                "personality": int(80 * field_scale),
-                "voice": int(80 * field_scale), "notes": int(120 * field_scale),
-            },
-            characters_limit,
-            minimal_fields=("name", "role", "goal"),
-        )
-        records["lore"] = _compact_volume_handoff_records(
-            records.get("lore", []),
-            ("name", "type", "description", "story_known"),
-            {
-                "name": int(70 * field_scale), "type": max(16, int(24 * field_scale)),
-                "description": int(80 * field_scale), "story_known": int(60 * field_scale),
-            },
-            lore_limit,
-            minimal_fields=("name", "type"),
-        )
-        records["foreshadows"] = _compact_volume_handoff_records(
-            records.get("foreshadows", []),
-            (
-                "code", "name", "status", "setup_chapter", "payoff_chapter",
-                "description", "revealed", "remaining_secret",
-            ),
-            {
-                "code": 28, "name": 70, "status": 20, "setup_chapter": 36,
-                "payoff_chapter": 36, "description": 100, "revealed": 80,
-                "remaining_secret": 100,
-            },
-            active_limit,
-            minimal_fields=("code", "name", "status", "remaining_secret"),
-        )
-        records["resolved_foreshadows"] = _compact_volume_handoff_records(
-            records.get("resolved_foreshadows", []),
-            ("code", "name", "status", "payoff_chapter", "description", "result"),
-            {"code": 28, "name": 70, "status": 20, "payoff_chapter": 36, "description": 60, "result": 80},
-            resolved_limit,
-            minimal_fields=("code", "name", "status", "payoff_chapter", "result"),
-        )
-        records["discarded_foreshadows"] = _compact_volume_handoff_records(
-            records.get("discarded_foreshadows", []),
-            ("code", "name", "status"),
-            {"code": 28, "name": 70, "status": 20},
-            discarded_limit,
-            minimal_fields=("code", "name", "status"),
-        )
-        source["chapter_outlines"] = _compact_volume_handoff_records(
-            source.get("chapter_outlines", []),
-            ("index", "title", "outline"),
-            {
-                "index": 20, "title": 90, "outline": max(120, int(1800 * field_scale)),
-            },
-            chapter_outline_limit,
-            minimal_fields=("index", "title"),
-        )
-        for chapter_key in ("first_chapter", "last_chapter"):
-            chapter = source.get(chapter_key, {})
-            if not isinstance(chapter, dict):
-                continue
-            for key in ("title", "outline"):
-                chapter[key] = _clip_context_text(
-                    chapter.get(key, ""),
-                    max(120, int(900 * field_scale)),
-                    keep_tail=True,
-                    preserve_lines=True,
-                )
-            chapter["text"] = _clip_context_text(
-                chapter.get("text", ""),
-                max(12000, int(24000 * field_scale)),
-                keep_tail=True,
-                preserve_lines=True,
-                preserve_boundaries=True,
-            )
-            source[chapter_key] = chapter
-
-    if size() <= total_limit:
-        return source
-
-    # First remove detail from historical material. The final chapter and
-    # active records remain the highest-value continuity evidence.
-    source["timeline"] = _clip_context_text(source.get("timeline", ""), 4000, keep_tail=True, preserve_lines=True)
-    source["summary"] = _clip_context_text(source.get("summary", ""), 4000, keep_tail=True, preserve_lines=True)
-    compact_state(4200)
-    compact_records(7000, 20000, 9000, 4500, 900, 9000, 1.0)
-    if size() <= total_limit:
-        return source
-
-    # A damaged or unusually dense project gets a second, still structured
-    # reduction. Never turn the whole payload into an arbitrary sliced string.
-    source["source_project"] = {
-        key: _clip_context_text(value, 500 if key == "premise" else 120, preserve_lines=True)
-        for key, value in (source.get("source_project", {}) or {}).items()
-        if str(value or "").strip()
-    }
-    source["bible"] = _clip_context_text(source.get("bible", ""), 3200, keep_tail=True, preserve_lines=True)
-    source["world_rules"] = _clip_context_text(source.get("world_rules", ""), 3200, keep_tail=True, preserve_lines=True)
-    source["timeline"] = _clip_context_text(source.get("timeline", ""), 2800, keep_tail=True, preserve_lines=True)
-    source["summary"] = _clip_context_text(source.get("summary", ""), 2800, keep_tail=True, preserve_lines=True)
-    compact_state(2600)
-    compact_records(4500, 20000, 7000, 3200, 650, 5200, 0.7)
-    if size() <= total_limit:
-        return source
-
-    # Last fallback keeps the continuity anchor usable while making the cap
-    # mathematically reachable for pathological record libraries.
-    source["bible"] = _clip_context_text(source.get("bible", ""), 2200, keep_tail=True, preserve_lines=True)
-    source["world_rules"] = _clip_context_text(source.get("world_rules", ""), 2200, keep_tail=True, preserve_lines=True)
-    source["timeline"] = _clip_context_text(source.get("timeline", ""), 1800, keep_tail=True, preserve_lines=True)
-    source["summary"] = _clip_context_text(source.get("summary", ""), 1800, keep_tail=True, preserve_lines=True)
-    compact_state(1500)
-    compact_records(3200, 20000, 5600, 2400, 500, 3200, 0.45)
-    if isinstance(source.get("last_chapter"), dict):
-        source["last_chapter"]["text"] = _clip_context_text(
-            source["last_chapter"].get("text", ""),
-            16000,
-            keep_tail=True,
-            preserve_lines=True,
-        )
-    if isinstance(source.get("first_chapter"), dict):
-        source["first_chapter"]["text"] = _clip_context_text(
-            source["first_chapter"].get("text", ""),
-            14000,
-            keep_tail=True,
-            preserve_lines=True,
-        )
-    return source
+def _compact_volume_handoff_source_for_request(source):
+    """Return the complete selected source package without a size budget."""
+    return deepcopy(source if isinstance(source, dict) else {})
 
 
-def _compact_volume_handoff_for_framework(handoff, total_limit=VOLUME_FRAMEWORK_HANDOFF_CHAR_BUDGET):
-    """Create the second-call view without changing the persisted handoff."""
-    handoff = deepcopy(handoff if isinstance(handoff, dict) else {})
-    # Deferred first-volume foreshadows remain an archive only. They are not
-    # sent to the second-volume framework call and therefore cannot be
-    # mistaken for active sequel tasks.
-    handoff.pop("deferred_foreshadows", None)
-    continuity_anchors = _compact_volume_continuity_anchors(
-        handoff.get("continuity_anchors", []), 3000
-    )
-    if continuity_anchors:
-        handoff["continuity_anchors"] = continuity_anchors
-    else:
-        handoff.pop("continuity_anchors", None)
-    handoff["volume_summary"] = _clip_complete_text(handoff.get("volume_summary", ""), 5000)
-    handoff["world_state"] = _clip_complete_text(handoff.get("world_state", ""), 5000)
-    handoff["open_threads"] = _compact_volume_handoff_text_list(
-        handoff.get("open_threads", []), 5000, 420
-    )
-    handoff["resolved_threads"] = _compact_volume_handoff_text_list(
-        handoff.get("resolved_threads", []), 3500, 300
-    )
-    if "continuity_boundaries" in handoff:
-        handoff["continuity_boundaries"] = _compact_volume_handoff_text_list(
-            handoff.get("continuity_boundaries", []), 4500, 360
-        )
-    handoff["character_states"] = _compact_volume_handoff_text_list(
-        handoff.get("character_states", []), 5000, 360
-    )
-    handoff["relationship_states"] = _compact_volume_handoff_text_list(
-        handoff.get("relationship_states", []), 4000, 360
-    )
-    handoff["reusable_characters"] = _compact_volume_handoff_records(
-        handoff.get("reusable_characters", []),
-        ("name", "role", "goal", "secret", "personality", "voice", "notes"),
-        {"name": 80, "role": 80, "goal": 100, "secret": 100, "personality": 80, "voice": 80, "notes": 120},
-        9000,
-        minimal_fields=("name", "role", "goal"),
-    )
-    handoff["reusable_lore"] = _compact_volume_handoff_records(
-        handoff.get("reusable_lore", []),
-        ("name", "type", "description", "story_known"),
-        {"name": 70, "type": 24, "description": 80, "story_known": 60},
-        20000,
-        minimal_fields=("name", "type"),
-    )
-    handoff["reusable_foreshadows"] = _compact_volume_handoff_records(
-        handoff.get("reusable_foreshadows", []),
-        (
-            "code", "name", "status", "setup_chapter", "payoff_chapter",
-            "description", "revealed", "remaining_secret",
-        ),
-        {
-            "code": 28, "name": 70, "status": 20, "setup_chapter": 36,
-            "payoff_chapter": 36, "description": 100, "revealed": 80,
-            "remaining_secret": 100,
-        },
-        12000,
-        minimal_fields=("code", "name", "status", "remaining_secret"),
-    )
-    handoff["resolved_foreshadows"] = _compact_volume_handoff_records(
-        handoff.get("resolved_foreshadows", []),
-        ("code", "name", "status", "payoff_chapter", "description", "result"),
-        {"code": 28, "name": 70, "status": 20, "payoff_chapter": 36, "description": 60, "result": 80},
-        5000,
-        minimal_fields=("code", "name", "status", "payoff_chapter", "result"),
-    )
-    handoff["discarded_foreshadows"] = _compact_volume_handoff_records(
-        handoff.get("discarded_foreshadows", []),
-        ("code", "name", "status"),
-        {"code": 28, "name": 70, "status": 20},
-        1200,
-        minimal_fields=("code", "name", "status"),
-    )
-    inherited = handoff.get("inherited_materials", {})
-    inherited = inherited if isinstance(inherited, dict) else {}
-    handoff["inherited_materials"] = {
-        "bible": _clip_context_text(inherited.get("bible", ""), 6000, keep_tail=True, preserve_lines=True),
-        "world_rules": _clip_context_text(inherited.get("world_rules", ""), 6000, keep_tail=True, preserve_lines=True),
-    }
-    last_chapter = handoff.get("last_chapter", {})
-    if isinstance(last_chapter, dict):
-        last_chapter["text"] = _clip_context_text(
-            last_chapter.get("text", ""),
-            VOLUME_HANDOFF_LAST_CHAPTER_CHAR_LIMIT,
-            keep_tail=True,
-            preserve_lines=True,
-            preserve_boundaries=True,
-        )
-        handoff["last_chapter"] = last_chapter
-
-    # The group budgets above normally leave ample room. If a model returns
-    # unusually verbose state fields, trim those fields once more before the
-    # request is serialized.
-    if _volume_handoff_json_chars(handoff) > int(total_limit or VOLUME_FRAMEWORK_HANDOFF_CHAR_BUDGET):
-        handoff["volume_summary"] = _clip_complete_text(handoff.get("volume_summary", ""), 3000)
-        handoff["world_state"] = _clip_complete_text(handoff.get("world_state", ""), 3000)
-        handoff["open_threads"] = _compact_volume_handoff_text_list(handoff.get("open_threads", []), 3000, 260)
-        if "continuity_boundaries" in handoff:
-            handoff["continuity_boundaries"] = _compact_volume_handoff_text_list(
-                handoff.get("continuity_boundaries", []), 3000, 260
-            )
-        handoff["reusable_characters"] = _compact_volume_handoff_records(
-            handoff.get("reusable_characters", []),
-            ("name", "role", "goal", "secret", "personality", "voice", "notes"),
-            {"name": 70, "role": 60, "goal": 70, "secret": 70, "personality": 60, "voice": 60, "notes": 80},
-            6000,
-            minimal_fields=("name", "role"),
-        )
-        handoff["reusable_lore"] = _compact_volume_handoff_records(
-            handoff.get("reusable_lore", []),
-            ("name", "type", "description", "story_known"),
-            {"name": 60, "type": 20, "description": 50, "story_known": 40},
-            12000,
-            minimal_fields=("name", "type"),
-        )
-        handoff["reusable_foreshadows"] = _compact_volume_handoff_records(
-            handoff.get("reusable_foreshadows", []),
-            ("code", "name", "status", "remaining_secret", "description"),
-            {"code": 24, "name": 60, "status": 18, "remaining_secret": 70, "description": 60},
-            9000,
-            minimal_fields=("code", "name", "status"),
-        )
-        handoff["resolved_foreshadows"] = _compact_volume_handoff_records(
-            handoff.get("resolved_foreshadows", []),
-            ("code", "name", "status", "payoff_chapter", "result"),
-            {"code": 24, "name": 60, "status": 18, "payoff_chapter": 30, "result": 60},
-            3000,
-            minimal_fields=("code", "name", "status", "result"),
-        )
-        handoff["discarded_foreshadows"] = _compact_volume_handoff_records(
-            handoff.get("discarded_foreshadows", []),
-            ("code", "name", "status"),
-            {"code": 24, "name": 60, "status": 18},
-            800,
-            minimal_fields=("code", "name", "status"),
-        )
-        handoff["continuity_anchors"] = _compact_volume_continuity_anchors(
-            handoff.get("continuity_anchors", []), 1800
-        )
-        handoff["inherited_materials"] = {
-            "bible": _clip_context_text(inherited.get("bible", ""), 4000, keep_tail=True, preserve_lines=True),
-            "world_rules": _clip_context_text(inherited.get("world_rules", ""), 4000, keep_tail=True, preserve_lines=True),
-        }
-        if isinstance(last_chapter, dict):
-            for key in ("outline", "summary", "key_facts"):
-                last_chapter[key] = _clip_context_text(
-                    last_chapter.get(key, ""), 700, keep_tail=True, preserve_lines=True
-                )
-            handoff["last_chapter"] = last_chapter
-    # Keep the ending anchor well-formed even when a model returns verbose
-    # free-form state fields that were not part of the normal source package.
-    ending_state = handoff.get("ending_state", {})
-    if isinstance(ending_state, dict):
-        handoff["ending_state"] = {
-            key: _clip_context_text(value, 900, keep_tail=True, preserve_lines=True)
-            for key, value in ending_state.items()
-            if str(value or "").strip()
-        }
-    return _enforce_volume_framework_handoff_limit(handoff, total_limit)
+def _compact_volume_handoff_for_framework(handoff):
+    """Copy the selected handoff without a total-size budget."""
+    selected = deepcopy(handoff if isinstance(handoff, dict) else {})
+    selected.pop("deferred_foreshadows", None)
+    return selected
 
 
-def _enforce_volume_framework_handoff_limit(handoff, total_limit):
-    """Guarantee the second continuation call keeps structured priorities."""
-    handoff = deepcopy(handoff if isinstance(handoff, dict) else {})
-    total_limit = max(12000, int(total_limit or VOLUME_FRAMEWORK_HANDOFF_CHAR_BUDGET))
-    if _volume_handoff_json_chars(handoff) <= total_limit:
-        return handoff
-
-    handoff["volume_summary"] = _clip_context_text(handoff.get("volume_summary", ""), 1800, keep_tail=True, preserve_lines=True)
-    handoff["world_state"] = _clip_context_text(handoff.get("world_state", ""), 1800, keep_tail=True, preserve_lines=True)
-    handoff["open_threads"] = _compact_volume_handoff_text_list(handoff.get("open_threads", []), 2400, 180)
-    handoff["resolved_threads"] = _compact_volume_handoff_text_list(handoff.get("resolved_threads", []), 1400, 140)
-    if "continuity_boundaries" in handoff:
-        handoff["continuity_boundaries"] = _compact_volume_handoff_text_list(
-            handoff.get("continuity_boundaries", []), 2200, 180
-        )
-    handoff["character_states"] = _compact_volume_handoff_text_list(handoff.get("character_states", []), 2400, 180)
-    handoff["relationship_states"] = _compact_volume_handoff_text_list(handoff.get("relationship_states", []), 1600, 160)
-    handoff["reusable_characters"] = _compact_volume_handoff_records(
-        handoff.get("reusable_characters", []),
-        ("name", "role", "goal", "secret", "personality", "voice", "notes"),
-        {"name": 60, "role": 50, "goal": 60, "secret": 60, "personality": 50, "voice": 50, "notes": 70},
-        4000,
-        minimal_fields=("name", "role"),
-    )
-    handoff["reusable_lore"] = _compact_volume_handoff_records(
-        handoff.get("reusable_lore", []),
-        ("name", "type", "description", "story_known"),
-        {"name": 50, "type": 20, "description": 45, "story_known": 35},
-        8000,
-        minimal_fields=("name", "type"),
-    )
-    handoff["reusable_foreshadows"] = _compact_volume_handoff_records(
-        handoff.get("reusable_foreshadows", []),
-        ("code", "name", "status", "remaining_secret", "description"),
-        {"code": 24, "name": 55, "status": 18, "remaining_secret": 55, "description": 45},
-        6000,
-        minimal_fields=("code", "name", "status"),
-    )
-    handoff["resolved_foreshadows"] = _compact_volume_handoff_records(
-        handoff.get("resolved_foreshadows", []),
-        ("code", "name", "status", "payoff_chapter", "result", "description"),
-        {"code": 24, "name": 55, "status": 18, "payoff_chapter": 28, "result": 50, "description": 40},
-        2000,
-        minimal_fields=("code", "name", "status", "payoff_chapter", "result"),
-    )
-    handoff["discarded_foreshadows"] = _compact_volume_handoff_records(
-        handoff.get("discarded_foreshadows", []),
-        ("code", "name", "status"),
-        {"code": 24, "name": 55, "status": 18},
-        500,
-        minimal_fields=("code", "name", "status"),
-    )
-    handoff["continuity_anchors"] = _compact_volume_continuity_anchors(
-        handoff.get("continuity_anchors", []), 1200
-    )
-    inherited = handoff.get("inherited_materials", {})
-    inherited = inherited if isinstance(inherited, dict) else {}
-    handoff["inherited_materials"] = {
-        "bible": _clip_context_text(inherited.get("bible", ""), 3000, keep_tail=True, preserve_lines=True),
-        "world_rules": _clip_context_text(inherited.get("world_rules", ""), 3000, keep_tail=True, preserve_lines=True),
-    }
-    ending_state = handoff.get("ending_state", {})
-    ending_state = ending_state if isinstance(ending_state, dict) else {}
-    handoff["ending_state"] = {
-        key: _clip_context_text(value, 500, keep_tail=True, preserve_lines=True)
-        for key, value in ending_state.items()
-        if str(value or "").strip()
-    }
-    last_chapter = handoff.get("last_chapter", {})
-    if isinstance(last_chapter, dict):
-        for key in ("title", "outline", "summary", "key_facts"):
-            last_chapter[key] = _clip_context_text(last_chapter.get(key, ""), 500, keep_tail=True, preserve_lines=True)
-        last_chapter["text"] = _clip_context_text(
-            last_chapter.get("text", ""),
-            16000,
-            keep_tail=True,
-            preserve_lines=True,
-            preserve_boundaries=True,
-        )
-        handoff["last_chapter"] = last_chapter
-    return handoff
-
-
-def _build_volume_opening_handoff_context(project, total_limit=12000):
+def _build_volume_opening_handoff_context(project):
     """Build a compact first-volume ending anchor for a sequel's opening."""
     project = project if isinstance(project, dict) else {}
     continuation = _normalize_series_continuation(project.get("series_continuation", {}))
@@ -3850,11 +3243,10 @@ def _build_volume_opening_handoff_context(project, total_limit=12000):
     if volume_number < 2 or not handoff:
         return ""
 
-    total_limit = max(3000, int(total_limit or 12000))
     ending_state = handoff.get("ending_state", {})
     ending_state = ending_state if isinstance(ending_state, dict) else {}
     compact_ending_state = {
-        str(key): _clip_context_text(value, 700, keep_tail=True, preserve_lines=True)
+        str(key): deepcopy(value) if isinstance(value, (dict, list)) else str(value or "").strip()
         for key, value in ending_state.items()
         if str(value or "").strip()
     }
@@ -3863,9 +3255,7 @@ def _build_volume_opening_handoff_context(project, total_limit=12000):
     fixed_parts = [
         "用途：以下内容是上一卷已经发生的连续性证据，只用于确定本卷开场的初始状态；不是要求复述上一卷，也不是新的剧情任务。",
     ]
-    volume_summary = _clip_context_text(
-        handoff.get("volume_summary", ""), 2600, keep_tail=True, preserve_lines=True
-    )
+    volume_summary = str(handoff.get("volume_summary", "") or "").strip()
     if volume_summary:
         fixed_parts.append("上一卷交接摘要：\n" + volume_summary)
     if compact_ending_state:
@@ -3873,44 +3263,25 @@ def _build_volume_opening_handoff_context(project, total_limit=12000):
             "上一卷卷末即时状态：\n"
             + json.dumps(compact_ending_state, ensure_ascii=False, indent=2)
         )
-    for label, key, limit in (
-        ("上一卷最后一章标题", "title", 180),
-        ("上一卷最后一章摘要", "summary", 1800),
-        ("上一卷最后一章关键事实", "key_facts", 2400),
+    for label, key in (
+        ("上一卷最后一章标题", "title"),
+        ("上一卷最后一章摘要", "summary"),
+        ("上一卷最后一章关键事实", "key_facts"),
     ):
-        value = _clip_context_text(
-            last_chapter.get(key, ""), limit, keep_tail=True, preserve_lines=True
-        )
+        value = str(last_chapter.get(key, "") or "").strip()
         if value:
             fixed_parts.append(f"{label}：\n{value}")
 
     fixed_text = "\n\n".join(fixed_parts)
-    if len(fixed_text) > total_limit:
-        return _clip_context_text(
-            fixed_text,
-            total_limit,
-            keep_tail=True,
-            preserve_lines=True,
-            preserve_boundaries=True,
-        )
-
     body = str(last_chapter.get("text", "") or "").strip()
     body_heading = "上一卷最后一章已发布正文（只继承卷末状态，本卷不要复述）：\n"
-    remaining = total_limit - len(fixed_text) - len(body_heading) - 2
-    if body and remaining >= 600:
-        body = _clip_context_text(
-            body,
-            min(8000, remaining),
-            keep_tail=True,
-            preserve_lines=True,
-            preserve_boundaries=True,
-        )
-        return f"{fixed_text}\n\n{body_heading}{body}"[:total_limit]
+    if body:
+        return f"{fixed_text}\n\n{body_heading}{body}"
     return fixed_text
 
 
 def _build_volume_handoff_source(project):
-    """Build a bounded, continuity-focused source package for a new volume."""
+    """Build a continuity-focused source package for a new volume."""
     project = project if isinstance(project, dict) else {}
     meta = project.get("meta", {}) if isinstance(project.get("meta"), dict) else {}
     chapters = project.get("chapters", [])
@@ -3928,7 +3299,7 @@ def _build_volume_handoff_source(project):
     def build_written_chapter_record(index, chapter):
         record = {
             "index": index,
-            "title": _clip_complete_text(chapter.get("title", ""), 120),
+            "title": str(chapter.get("title", "") or "").strip(),
             "outline": _strip_volume_handoff_outline_metadata(chapter.get("outline", "")),
         }
         record = {
@@ -3936,8 +3307,6 @@ def _build_volume_handoff_source(project):
             for key, value in record.items()
             if value not in (None, "", [], {})
         }
-        if record.get("outline"):
-            record["outline"] = _clip_complete_text(record["outline"], 1800)
         return record
 
     chapter_outlines = [
@@ -3951,17 +3320,10 @@ def _build_volume_handoff_source(project):
         record = _volume_handoff_record(
             chapter,
             ("title", "outline"),
-            field_limit=1600,
         )
         record["outline"] = _strip_volume_handoff_outline_metadata(record.get("outline", ""))
         record["index"] = index
-        record["text"] = _clip_context_text(
-            str(chapter.get("text", "") or "").strip(),
-            VOLUME_HANDOFF_LAST_CHAPTER_CHAR_LIMIT,
-            keep_tail=True,
-            preserve_lines=True,
-            preserve_boundaries=True,
-        )
+        record["text"] = str(chapter.get("text", "") or "").strip()
         return {
             key: value
             for key, value in record.items()
@@ -3978,7 +3340,7 @@ def _build_volume_handoff_source(project):
 
 
     stage_archive_records = []
-    for archive in memory.get("stage_archives", [])[-8:]:
+    for archive in memory.get("stage_archives", []):
         if not isinstance(archive, dict):
             continue
         stage_archive_records.append(_volume_handoff_record(
@@ -3993,7 +3355,6 @@ def _build_volume_handoff_source(project):
                 "unresolved_threads",
                 "next_stage_entry",
             ),
-            field_limit=900,
         ))
     compact_archives = _compact_volume_handoff_records(
         stage_archive_records,
@@ -4001,20 +3362,22 @@ def _build_volume_handoff_source(project):
             "id", "start_chapter_index", "end_chapter_index", "summary",
             "irreversible_facts", "relationship_changes", "unresolved_threads", "next_stage_entry",
         ),
-        {
-            "id": 40, "summary": 260, "irreversible_facts": 240,
-            "relationship_changes": 220, "unresolved_threads": 220, "next_stage_entry": 220,
-        },
-        3500,
-        minimal_fields=("id", "start_chapter_index", "end_chapter_index", "summary"),
     )
 
     character_records = [
-        _volume_handoff_record(item, ("name", "role", "goal", "secret", "personality", "voice", "notes"), field_limit=180)
+        _volume_handoff_record(
+            item,
+            ("name", "role", "goal", "secret", "personality", "voice", "notes"),
+            field_limit=180,
+        )
         for item in project.get("characters", []) if isinstance(item, dict) and str(item.get("name", "") or "").strip()
     ]
     lore_records = [
-        _volume_handoff_record(item, ("name", "type", "description", "story_known"), field_limit=180)
+        _volume_handoff_record(
+            item,
+            ("name", "type", "description", "story_known"),
+            field_limit=180,
+        )
         for item in project.get("lore", []) if isinstance(item, dict) and str(item.get("name", "") or "").strip()
     ]
     raw_foreshadows = project.get("foreshadow_items", [])
@@ -4077,62 +3440,34 @@ def _build_volume_handoff_source(project):
         "characters": _compact_volume_handoff_records(
             character_records,
             ("name", "role", "goal", "secret", "personality", "voice", "notes"),
-            {"name": 80, "role": 80, "goal": 100, "secret": 100, "personality": 80, "voice": 80, "notes": 120},
-            8000,
-            minimal_fields=("name", "role", "goal"),
         ),
         "lore": _compact_volume_handoff_records(
             lore_records,
             ("name", "type", "description", "story_known"),
-            {"name": 70, "type": 24, "description": 80, "story_known": 60},
-            20000,
-            minimal_fields=("name", "type"),
         ),
         # Only unresolved foreshadows stay in the active continuation pool.
         "foreshadows": _compact_volume_handoff_records(
             active_foreshadows,
             foreshadow_fields,
-            {
-                "code": 28, "name": 70, "status": 20, "setup_chapter": 36,
-                "payoff_chapter": 36, "description": 100, "revealed": 80,
-                "remaining_secret": 100,
-            },
-            12000,
-            minimal_fields=("code", "name", "status", "remaining_secret"),
         ),
         # Resolved lines are history: keep a one-line index so they are not
         # reopened in volume 2, but do not spend full-context detail on them.
         "resolved_foreshadows": _compact_volume_handoff_records(
             resolved_foreshadows,
             ("code", "name", "status", "payoff_chapter", "description", "result"),
-            {"code": 28, "name": 70, "status": 20, "payoff_chapter": 36, "description": 60, "result": 80},
-            5000,
-            minimal_fields=("code", "name", "status", "payoff_chapter", "result"),
         ),
         "discarded_foreshadows": _compact_volume_handoff_records(
             discarded_foreshadows,
             ("code", "name", "status"),
-            {"code": 28, "name": 70, "status": 20},
-            1200,
-            minimal_fields=("code", "name", "status"),
         ),
     }
 
     current_state = {
         "state_snapshot": snapshot,
-        "active_facts": deepcopy(memory.get("active_facts", [])[-100:]),
-        "fact_history": deepcopy(memory.get("fact_history", [])[-50:]),
+        "active_facts": deepcopy(memory.get("active_facts", [])),
+        "fact_history": deepcopy(memory.get("fact_history", [])),
         "stage_archives": compact_archives,
     }
-    if _volume_handoff_json_chars(current_state) > 4500:
-        current_state = {
-            "compressed_state": _clip_context_text(
-                json.dumps(current_state, ensure_ascii=False, indent=2),
-                4300,
-                keep_tail=True,
-                preserve_lines=True,
-            )
-        }
 
     source = {
         "source_project": {
@@ -4140,29 +3475,23 @@ def _build_volume_handoff_source(project):
             "genre": str(meta.get("genre", "") or "").strip(),
             "style": str(meta.get("style", "") or "").strip(),
             "pov": str(meta.get("pov", "") or "").strip(),
-            "premise": _clip_context_text(meta.get("premise", ""), 1600, preserve_lines=True),
+            "premise": str(meta.get("premise", "") or "").strip(),
             "target_words": str(meta.get("target_words", "") or "").strip(),
         },
-        "bible": _clip_context_text(project.get("bible", ""), 5000, keep_tail=True, preserve_lines=True),
-        "world_rules": _clip_context_text(project.get("world_rules", ""), 5000, keep_tail=True, preserve_lines=True),
-        "timeline": _clip_context_text(project.get("timeline", ""), 6000, keep_tail=True, preserve_lines=True),
-        "summary": _clip_context_text(project.get("summary", ""), 6000, keep_tail=True, preserve_lines=True),
+        "bible": str(project.get("bible", "") or "").strip(),
+        "world_rules": str(project.get("world_rules", "") or "").strip(),
+        "timeline": str(project.get("timeline", "") or "").strip(),
+        "summary": str(project.get("summary", "") or "").strip(),
         "current_state": current_state,
         "records": records,
         "chapter_outlines": _compact_volume_handoff_records(
             chapter_outlines,
             ("index", "title", "outline"),
-            {"index": 20, "title": 100, "outline": 1800},
-            24000,
-            minimal_fields=("index", "title"),
         ),
         "first_chapter": first_chapter,
         "last_chapter": last_chapter,
     }
-    return _compact_volume_handoff_source_for_request(
-        source,
-        VOLUME_HANDOFF_SOURCE_CHAR_BUDGET,
-    )
+    return _compact_volume_handoff_source_for_request(source)
 
 
 def _build_volume_handoff_record_catalog(project):
@@ -4567,51 +3896,9 @@ def _clip_lines_head(lines, limit):
     return "\n".join(kept).strip()
 
 
-def _tail_lines_by_limit(lines, limit):
-    lines = [str(line or "").strip() for line in (lines or []) if str(line or "").strip()]
-    limit = int(limit or 0)
-    if not lines or limit <= 0:
-        return []
-    if _line_join_length(lines) <= limit:
-        return lines
-    selected = []
-    total = 0
-    for line in reversed(lines):
-        line_len = len(line) + (1 if selected else 0)
-        if selected and total + line_len > limit:
-            break
-        if not selected and line_len > limit:
-            selected.append(_clip_complete_text(line, limit, keep_tail=True))
-            break
-        selected.append(line)
-        total += line_len
-    return list(reversed(selected))
-
-
 def _select_lines_by_char_budget(lines, limit, omitted_label="条"):
-    lines = [str(line or "").strip() for line in (lines or []) if str(line or "").strip()]
-    limit = int(limit or 0)
-    if not lines:
-        return []
-    if limit <= 0 or _line_join_length(lines) <= limit:
-        return lines
-    selected = []
-    for index, line in enumerate(lines):
-        omitted = len(lines) - index
-        marker = f"- ……另有 {omitted} {omitted_label}已省略"
-        candidate = "\n".join(selected + [line, marker]).strip()
-        if len(candidate) <= limit:
-            selected.append(line)
-            continue
-        break
-    omitted = len(lines) - len(selected)
-    if omitted > 0:
-        marker = f"- ……另有 {omitted} {omitted_label}已省略"
-        if selected and len("\n".join(selected + [marker]).strip()) <= limit:
-            selected.append(marker)
-        elif not selected:
-            selected.append(_clip_complete_text(lines[0], limit, keep_tail=True))
-    return selected
+    """Compatibility wrapper that no longer drops selected context lines."""
+    return [str(line or "").strip() for line in (lines or []) if str(line or "").strip()]
 
 
 def _semantic_text_units(value):
@@ -5354,7 +4641,9 @@ def _active_lore_summary_lines(project, limit=12):
     selected = ranked if limit is None or int(limit or 0) <= 0 else ranked[: int(limit or 0)]
     for _score, _index, name, item, stat in selected:
         typ = str(item.get("type", "") or "其他").strip()
-        desc = _clip_complete_text(_stable_lore_description_context(item.get("description", "")), 160)
+        desc = _clip_complete_text(
+            _stable_lore_description_context(item.get("description", "")), 160
+        )
         last_chapter = str(stat.get("last_chapter", "") or "").strip()
         progress = f"出现 {stat.get('chapters', 0)} 章"
         if last_chapter:
@@ -7403,29 +6692,23 @@ def _chapter_reference_line(
 ):
     chap = chap if isinstance(chap, dict) else {}
     title = str(chap.get("title", "") or "").strip() or f"章节 {index}"
-    summary = _clip_complete_text(chap.get("summary", ""), summary_limit)
-    key_facts = _clip_complete_text(chap.get("key_facts", ""), facts_limit)
+    summary = _dedupe_text_lines(chap.get("summary", ""))
+    key_facts = _dedupe_text_lines(chap.get("key_facts", ""))
     parts = []
     if summary:
         parts.append("摘要：" + summary)
     if key_facts:
         parts.append("关键事实：" + key_facts)
     if not parts and include_outline_fallback:
-        outline = _clip_complete_text(
-            _strip_volume_handoff_outline_metadata(
-                _strip_static_foreshadow_outline_fields(chap.get("outline", ""))
-            ), 420,
+        outline = _strip_volume_handoff_outline_metadata(
+            _strip_static_foreshadow_outline_fields(chap.get("outline", ""))
         )
         if outline:
             parts.append("提纲：" + outline)
     if not (summary or key_facts) and text_fallback_limit:
-        body_excerpt = _clip_context_text(
-            _dedupe_text_lines(chap.get("text", "")),
-            text_fallback_limit,
-            keep_tail=True,
-        )
-        if body_excerpt:
-            parts.append("正文摘录：" + body_excerpt)
+        body_text = _dedupe_text_lines(chap.get("text", ""))
+        if body_text:
+            parts.append("正文：" + body_text)
     if not parts:
         return ""
     return f"第{index}章 {title}｜" + "；".join(parts)
@@ -7443,39 +6726,7 @@ def _build_previous_inheritance_text(chapters, chapter_index, compact_for_draft=
             if _is_timeline_milestone(chap, line):
                 milestone_lines.append(line)
 
-    if compact_for_draft:
-        recent_lines = _tail_lines_by_limit(previous_lines, 4200)
-        parts = []
-        if recent_lines:
-            parts.append("近期章节（优先继承）：\n" + "\n".join(recent_lines))
-        recent_keys = set(recent_lines)
-        older_milestones = [
-            line for line in milestone_lines if line not in recent_keys
-        ]
-        used = len("\n\n".join(parts))
-        remaining = max(0, 5000 - used - len("\n\n历史关键转折锚点：\n"))
-        if older_milestones and remaining >= 240:
-            parts.append(
-                "历史关键转折锚点：\n"
-                + _clip_lines_balanced(older_milestones, remaining)
-            )
-        return "\n\n".join(parts) or "暂无"
-
-    recent_lines = _tail_lines_by_limit(previous_lines, 5200)
-    recent_keys = set(recent_lines)
-    older_lines = [line for line in previous_lines if line not in recent_keys]
-    older_milestone_lines = [line for line in milestone_lines if line not in recent_keys]
-
-    parts = []
-    if recent_lines:
-        parts.append("近期章节（优先继承）：\n" + "\n".join(recent_lines))
-    if older_lines:
-        older_text = _clip_lines_balanced(older_lines, 6500)
-        parts.append("远期关键事实（已压缩，保留开端与近中段）：\n" + older_text)
-    if older_milestone_lines:
-        milestone_text = _clip_lines_balanced(older_milestone_lines, 2600)
-        parts.append("历史关键转折锚点：\n" + milestone_text)
-    return "\n\n".join(parts) or "暂无"
+    return "\n".join(previous_lines) or "暂无"
 
 
 _TIMELINE_MILESTONE_KEYWORDS = (
@@ -7496,91 +6747,20 @@ def _is_timeline_milestone(chap, line):
     return any(keyword in text for keyword in _TIMELINE_MILESTONE_KEYWORDS)
 
 
-def _timeline_section_lines(events, total_limit=9000):
+def _timeline_section_lines(events):
     events = events if isinstance(events, list) else []
     if not events:
         return []
     event_lines = [line for _index, line, _is_milestone in events]
-    if _line_join_length(event_lines) <= total_limit:
-        return [line for _index, line, _is_milestone in events]
-
-    recent_lines = _tail_lines_by_limit(event_lines, max(3200, total_limit // 3))
-    recent_keys = set(recent_lines)
-    older_events = [
-        (index, line, is_milestone)
-        for index, line, is_milestone in events
-        if line not in recent_keys
-    ]
-    milestone_events = [
-        (index, line, is_milestone)
-        for index, line, is_milestone in older_events
-        if is_milestone
-    ]
-
-    lines = ["近期章节："]
-    lines.extend(recent_lines)
-    if older_events:
-        lines.extend([
-            "",
-            "早期/中段时间线（已平衡压缩）：",
-            _clip_lines_balanced(
-                [line for _index, line, _is_milestone in older_events],
-                max(2400, total_limit // 2),
-            ),
-        ])
-    if milestone_events:
-        lines.extend([
-            "",
-            "关键转折锚点：",
-            _clip_lines_balanced(
-                [line for _index, line, _is_milestone in milestone_events],
-                max(1800, total_limit // 3),
-            ),
-        ])
-    return lines
+    return event_lines
 
 
-def _summary_section_lines(events, total_limit=8200):
+def _summary_section_lines(events):
     events = events if isinstance(events, list) else []
     if not events:
         return []
     event_lines = [line for _index, line, _is_milestone in events]
-    if _line_join_length(event_lines) <= total_limit:
-        return ["近期章节：", *event_lines]
-
-    recent_lines = _tail_lines_by_limit(event_lines, max(3000, total_limit // 3))
-    recent_keys = set(recent_lines)
-    older_events = [
-        (index, line, is_milestone)
-        for index, line, is_milestone in events
-        if line not in recent_keys
-    ]
-    milestone_events = [
-        (index, line, is_milestone)
-        for index, line, is_milestone in older_events
-        if is_milestone
-    ]
-    lines = ["近期章节："]
-    lines.extend(recent_lines)
-    if older_events:
-        lines.extend([
-            "",
-            "长期关键事实（已平衡压缩）：",
-            _clip_lines_balanced(
-                [line for _index, line, _is_milestone in older_events],
-                max(3000, total_limit // 2),
-            ),
-        ])
-    if milestone_events:
-        lines.extend([
-            "",
-            "关键转折锚点：",
-            _clip_lines_balanced(
-                [line for _index, line, _is_milestone in milestone_events],
-                max(2200, total_limit // 3),
-            ),
-        ])
-    return lines
+    return ["近期章节：", *event_lines]
 
 
 def _build_project_summary_draft(project, through_index=None):
@@ -7605,7 +6785,7 @@ def _build_project_summary_draft(project, through_index=None):
         "阶段摘要草稿",
         f"书名：{meta.get('title', '') or '未命名小说'}",
     ]
-    premise = _clip_context_text(meta.get("premise", ""), 800)
+    premise = _dedupe_text_lines(meta.get("premise", ""))
     if premise:
         lines.append(f"故事核心：{premise}")
     lines.extend(["", *_summary_section_lines(events)])
@@ -7615,14 +6795,14 @@ def _build_project_summary_draft(project, through_index=None):
         lines.extend([
             "",
             "高频人物快照：",
-            *_select_lines_by_char_budget(active_character_lines, 3000, omitted_label="人物"),
+            *active_character_lines,
         ])
     active_lore_lines = _active_lore_summary_lines(project, limit=0)
     if active_lore_lines:
         lines.extend([
             "",
             "高频设定快照：",
-            *_select_lines_by_char_budget(active_lore_lines, 3000, omitted_label="设定"),
+            *active_lore_lines,
         ])
 
     active_foreshadows = [
@@ -7636,7 +6816,7 @@ def _build_project_summary_draft(project, through_index=None):
         )
     ]
     if active_foreshadows:
-        lines.extend(["", "未完成伏笔：", *_select_lines_by_char_budget(active_foreshadows, 3000, omitted_label="伏笔")])
+        lines.extend(["", "未完成伏笔：", *active_foreshadows])
     return "\n".join(str(line) for line in lines).strip()
 
 
@@ -7698,7 +6878,9 @@ def _build_foreshadow_notes_draft(project):
         group = status if status in grouped else "其他"
         setup = str(item.get("setup_chapter", "") or "").strip()
         payoff = str(item.get("payoff_chapter", "") or "").strip()
-        desc = _clip_complete_text(_stable_foreshadow_description_context(item.get("description", "")), 180)
+        desc = _clip_complete_text(
+            _stable_foreshadow_description_context(item.get("description", "")), 180
+        )
         route = " -> ".join(x for x in (setup, payoff) if x) or "未填写章节"
         tail = f"｜{desc}" if desc else ""
         line = f"- {head}｜{route}{tail}"
@@ -7712,7 +6894,6 @@ def _build_foreshadow_notes_draft(project):
     if not any(grouped.values()):
         return ""
 
-    budgets = {"未埋": 2600, "已埋": 4200, "已回收": 1800, "无需回收": 700, "废弃": 800, "其他": 1400}
     lines = ["伏笔汇总草稿"]
     for status in ("未埋", "已埋", "已回收", "无需回收", "废弃", "其他"):
         group_items = grouped[status]
@@ -7720,8 +6901,7 @@ def _build_foreshadow_notes_draft(project):
             continue
         group_items.sort()
         group_lines = [line for _score, _tie_index, line in group_items]
-        selected = _select_lines_by_char_budget(group_lines, budgets.get(status, 1200), omitted_label=f"{status}伏笔")
-        lines.extend(["", status + "：", *selected])
+        lines.extend(["", status + "：", *group_lines])
     return "\n".join(lines).strip()
 
 
@@ -7759,7 +6939,9 @@ def _open_foreshadow_queue_score(item, index, current_order=None):
             score -= 900
         elif setup_order <= current_order:
             score += 260
-    desc = _stable_foreshadow_description_context(item.get("description", ""))
+    desc = _clip_complete_text(
+        _stable_foreshadow_description_context(item.get("description", "")), 180
+    )
     compact_desc = _compact_text(desc).strip("。.!！?？；;，,、")
     if compact_desc:
         score += 240 + min(220, len(compact_desc) // 2)
@@ -7860,8 +7042,7 @@ def _build_open_foreshadow_queue(
         current_order=current_order,
     )
     raw_lines = [line for _score, _tie_index, _item, line in candidates]
-    budget = int(limit or 0)
-    lines = _select_lines_by_char_budget(raw_lines, budget if budget > 0 else 2400, omitted_label="开放伏笔")
+    lines = raw_lines
     if not lines:
         return ""
     guide = (
@@ -8124,8 +7305,6 @@ def _record_recent_context_map(project, records, before_index, name_key="name", 
             else:
                 title = str(chap.get("title", "") or f"章节 {index + 1}").strip()
                 lines.append(f"第{index + 1}章 {title}｜出现/被提及")
-            if len(lines) >= max(1, int(limit_per_record or 1)):
-                break
         if lines:
             out[key] = "；".join(reversed(lines))
     return out
@@ -8191,7 +7370,7 @@ def _build_future_plan_text(
         )
         parts.append(label + "\n".join(planned_lines))
     if milestone_lines and not terminal_window:
-        parts.append("远期回收/转折锚点（只用于避免越界）：\n" + _clip_lines_balanced(milestone_lines, 2600, head=4, tail=4))
+        parts.append("远期回收/转折锚点（只用于避免越界）：\n" + "\n".join(milestone_lines))
     return "\n\n".join(parts) or "暂无"
 
 
@@ -8230,14 +7409,10 @@ def _chapter_previous_opening_boundary_text(project, chapter_index):
 def _build_chapter_continuation_text(chapters, chapter_index):
     chapters = chapters if isinstance(chapters, list) else []
     parts = []
-    has_current_text = False
-    if 0 <= chapter_index < len(chapters) and isinstance(chapters[chapter_index], dict):
-        has_current_text = bool(_compact_text(chapters[chapter_index].get("text", "")))
     if 0 <= chapter_index - 1 < len(chapters):
         prev = chapters[chapter_index - 1]
         if isinstance(prev, dict):
-            prev_limit = 1800 if has_current_text else 4200
-            prev_tail = _tail_text_window(prev.get("text", ""), limit=prev_limit)
+            prev_tail = str(prev.get("text", "") or "").strip()
             if prev_tail:
                 title = str(prev.get("title", "") or f"章节 {chapter_index}").strip()
                 parts.append(
@@ -8246,36 +7421,18 @@ def _build_chapter_continuation_text(chapters, chapter_index):
                     "以上一章以动作结束时，从动作造成的新结果或新阻力开始；以上一章以声音结束时，从声源揭示或人物听见后的新反应开始。\n"
                     + prev_tail
                 )
-    if 0 <= chapter_index < len(chapters):
-        current = chapters[chapter_index]
-        if isinstance(current, dict):
-            current_tail = _tail_text_window(current.get("text", ""), limit=3400)
-            if current_tail:
-                parts.append("当前正文结尾原文（续写应从这里自然接上，不要重复）：\n" + current_tail)
+    # The complete current draft already appears in the【当前章节】block.  Do
+    # not mirror it here: the duplicate copy only increases prompt size and
+    # makes the model more likely to repeat the same final lines.
     return "\n\n".join(parts)
 
 
-def _build_next_chapter_anchor_text(chapters, chapter_index, limit=500):
-    chapters = chapters if isinstance(chapters, list) else []
-    if not (0 <= chapter_index < len(chapters)):
-        return ""
-    current = chapters[chapter_index]
-    if not isinstance(current, dict) or _compact_text(current.get("text", "")):
-        return ""
-    next_index = chapter_index + 1
-    if not (0 <= next_index < len(chapters)):
-        return ""
-    next_chapter = chapters[next_index]
-    if not isinstance(next_chapter, dict):
-        return ""
-    next_head = _clip_complete_text(next_chapter.get("text", ""), int(limit or 500))
-    if not next_head:
-        return ""
-    title = str(next_chapter.get("title", "") or f"章节 {next_index + 1}").strip()
-    return (
-        f"下一章「{title}」开头原文（只用于当前章结尾对齐，不要复述、改写或提前写完下一章）：\n"
-        + next_head
-    )
+def _build_next_chapter_anchor_text(chapters, chapter_index, limit=0):
+    # A complete future chapter is not a safe continuation anchor: it can
+    # leak future events, reveal dialogue prematurely, and duplicate the
+    # future-plan section.  The next chapter's planned boundary is already
+    # supplied by【后续规划参考】when it is relevant.
+    return ""
 
 
 def _chapter_reference_score(value, chapter_index, chapter_title):
@@ -8407,7 +7564,9 @@ def _build_targeted_continuity_context(project, chapter_index, chapter_match_tex
         if "老杂役" in fact and "铜盘" in fact and any(word in fact for word in ("目睹", "亲眼", "现场")):
             continue
         lines.append((source, fact))
-    # Keep the block deliberately small and deterministic.
+    # Keep every matching confirmed fact.  Chapter scope and evidence-time
+    # checks above remain the business filters; a fixed item count here would
+    # silently discard valid continuity evidence.
     unique = []
     seen = set()
     for source, fact in sorted(lines, key=lambda value: (value[0], len(value[1])), reverse=True):
@@ -8415,9 +7574,6 @@ def _build_targeted_continuity_context(project, chapter_index, chapter_match_tex
         if key and key not in seen:
             seen.add(key)
             unique.append((source, fact))
-        if len(unique) >= 8:
-            break
-
     snapshot = memory.get("state_snapshot", {})
     if isinstance(snapshot, dict):
         try:
@@ -8432,15 +7588,13 @@ def _build_targeted_continuity_context(project, chapter_index, chapter_match_tex
                     name = str(item.get("name", "") or "").strip()
                     state = str(item.get("state", "") or "").strip()
                     if name and state and any(term in _compact_text(name + state) for term in triggers):
-                        unique.append((0, f"当前状态（{name}）：{_clip_complete_text(state, 420)}"))
+                        unique.append((0, f"当前状态（{name}）：{state}"))
     if not unique:
         return ""
     rendered = []
-    for source, fact in unique[:10]:
+    for source, fact in unique:
         source_label = f"第{source}章已确认" if source else "已确认"
-        rendered.append(
-            f"- {source_label}：{_clip_complete_text(fact, 620, keep_tail=False)}"
-        )
+        rendered.append(f"- {source_label}：{fact}")
     return (
         "以下是与本章场景相关的已确认连续性依据，用于保持时间顺序、人物视角和物件状态。\n"
         "章节提纲只是创作计划；如与已确认正文事实冲突，保留本章剧情目标，并按已确认依据调整细节。\n"
@@ -8915,7 +8069,12 @@ def _select_style_reference_excerpts(style_reference, query_text="", limit=6000)
         if accepted and used + addition > max_chars:
             continue
         if not accepted and addition > max_chars:
-            block = _clip_context_text(block, max(1, max_chars - len(label)), keep_tail=False, preserve_lines=True)
+            block = _clip_context_text(
+                block,
+                max(1, max_chars - len(label)),
+                keep_tail=False,
+                preserve_lines=True,
+            )
             addition = len(label) + len(block)
         accepted.append((index, block))
         used += addition
@@ -8925,14 +8084,10 @@ def _select_style_reference_excerpts(style_reference, query_text="", limit=6000)
     ]
     return "\n\n".join(chosen)[:max_chars]
 
-
 def _build_style_profile_request_context(style_reference):
     reference = str(style_reference or "").strip()
     numeric_profile = _build_style_reference_profile(reference, 0)
-    reference_for_ai = (
-        reference if len(reference) <= 50000
-        else _select_style_reference_excerpts(reference, limit=45000)
-    )
+    reference_for_ai = reference
     return (
         "【基于完整样本的本地文风指纹】\n"
         f"{numeric_profile}\n\n"
@@ -9160,7 +8315,7 @@ def _parse_style_cards_result(value, style_reference):
     return _normalize_style_cards(data.get("cards", []), style_reference)
 
 
-def _build_style_cards_context(style_reference, combined_sheet="", persona="", limit=NOVEL_AI_CONTEXT_LIMIT):
+def _build_style_cards_context(style_reference, combined_sheet="", persona=""):
     reference = str(style_reference or "").strip()
     sheet = str(combined_sheet or "").strip()
     persona_text = str(persona or "").strip()
@@ -9184,7 +8339,7 @@ def _build_style_cards_context(style_reference, combined_sheet="", persona="", l
         f"【作者完整原文】\n{reference}",
         instruction,
     ]
-    return "\n\n".join(part for part in parts if part)[:int(limit or NOVEL_AI_CONTEXT_LIMIT)]
+    return "\n\n".join(part for part in parts if part)
 
 
 def _format_style_cards(cards, limit=6500):
@@ -9199,7 +8354,7 @@ def _format_style_cards(cards, limit=6500):
             f"声纹观察：{card.get('voice_features', '')}\n"
             f"原文片段：\n{card.get('source_excerpt', '')}"
         )
-    return "\n\n".join(parts)[:max(0, int(limit or 6500))]
+    return "\n\n".join(parts)
 
 
 def _style_cards_selected_by_plan(cards, style_plan, max_cards=3):
@@ -9362,7 +8517,7 @@ def _style_narrative_mode_contract(output_target=0, narrative_mode=""):
     )
 
 
-def _build_style_profile_units(style_reference, max_units=10, target_chars=2400):
+def _build_style_profile_units(style_reference, max_units=None, target_chars=2400):
     reference = str(style_reference or "").replace("\r\n", "\n").replace("\r", "\n").strip()
     if not reference:
         return []
@@ -9384,15 +8539,10 @@ def _build_style_profile_units(style_reference, max_units=10, target_chars=2400)
     if current:
         blocks.append("\n\n".join(current))
 
-    limit = max(1, min(10, int(max_units or 10)))
-    if len(blocks) <= limit:
-        selected_indices = list(range(len(blocks)))
-    else:
-        selected_indices = []
-        for index in range(limit):
-            source_index = round(index * (len(blocks) - 1) / max(1, limit - 1))
-            if source_index not in selected_indices:
-                selected_indices.append(source_index)
+    # ``max_units`` is retained only for compatibility with cached callers.
+    # Every generated block is part of the selected style reference; sampling
+    # a fixed number of blocks silently drops writing evidence.
+    selected_indices = list(range(len(blocks)))
     return [
         {
             "id": index + 1,
@@ -9419,7 +8569,7 @@ def _build_style_baseline_context(unit, unit_index=0, unit_total=0):
         "在人物、事件、信息、先后顺序、叙事人称和大致篇幅不变的前提下，把上文改写成没有鲜明个人特征的普通中文小说写法。"
         "这是一篇用于对照分析的基准稿，不要追求模仿原作者，不要保留原文独特句式、段落节奏、修辞、重复用词和对白组织。"
         "不得新增、删减或改换剧情，不得总结，不得输出标题、说明或分析，只输出完整基准正文。"
-    )[:NOVEL_AI_CONTEXT_LIMIT]
+    )
 
 
 def _build_style_sheet_context(unit, unit_index=0, unit_total=0):
@@ -9448,7 +8598,7 @@ def _build_style_sheet_context(unit, unit_index=0, unit_total=0):
         "同一结论不要跨分类重复；没有可靠证据的项目跳过。每类最多保留4条，优先保留跨剧情可复用、"
         "最能区别普通基准稿的行为；词组清单和句式框架可以集中写在同一条内，不得因限长省略。"
         "全文控制在3800至4800个中文字符，直接输出结构化档案，不输出分析过程。"
-    )[:NOVEL_AI_CONTEXT_LIMIT]
+    )
 
 
 def _build_style_sheet_merge_context(previous_sheet, current_sheet, current_index=0, unit_total=0):
@@ -9470,7 +8620,7 @@ def _build_style_sheet_merge_context(previous_sheet, current_sheet, current_inde
         "不得为了篇幅删除此前档案中仍然独特且有证据的习惯词、句式或对白声纹。"
         "词组清单、句式框架和角色对白机制可以集中写在对应条目内。全文控制在4800至6000个中文字符，"
         "直接输出完整的新档案，不输出分析过程、合并说明或Markdown代码块。"
-    )[:NOVEL_AI_CONTEXT_LIMIT]
+    )
 
 
 def _build_style_persona_context(combined_sheet):
@@ -9488,7 +8638,7 @@ def _build_style_persona_context(combined_sheet):
         "只描述这位作者实际怎样写，保留其不工整、直白、重复、解释性叙述、长短段和慢快节奏等真实倾向。"
         "不要提到档案、证据、样本、基准稿或分析过程，不要加入通用商业网文规则，不要写具体人物、设定和剧情。"
         "控制在2200至3200个中文字符，直接输出人格与声纹契约正文。"
-    )[:NOVEL_AI_CONTEXT_LIMIT]
+    )
 
 
 def _compose_style_profile(combined_sheet, persona):
@@ -9643,25 +8793,19 @@ def _style_runtime_profile(profile_text, style_reference="", include_structure=T
     return "\n\n".join(part for part in (boundary, text) if part)
 
 
-def _append_ai_style_profile_to_context(context, profile_text, limit=NOVEL_AI_CONTEXT_LIMIT):
+def _append_ai_style_profile_to_context(context, profile_text):
     original = str(context or "").strip()
     profile = str(profile_text or "").strip()
     if not profile:
-        return original[:int(limit or NOVEL_AI_CONTEXT_LIMIT)]
+        return original
     profile_block = f"【AI文风画像】\n{profile}"
     marker = "【风格锁定规则】"
     position = original.find(marker)
     if position >= 0:
         head = original[:position].rstrip()
         tail = original[position:].lstrip()
-        available = int(limit or NOVEL_AI_CONTEXT_LIMIT) - len(profile_block) - len(tail) - 4
-        if available <= 0:
-            head = ""
-        elif len(head) > available:
-            head = _clip_context_text(head, available, keep_tail=False, preserve_lines=True)
-        return "\n\n".join(part for part in (head, profile_block, tail) if part)[:int(limit or NOVEL_AI_CONTEXT_LIMIT)]
-    available = max(0, int(limit or NOVEL_AI_CONTEXT_LIMIT) - len(profile_block) - 2)
-    return "\n\n".join(part for part in (original[:available], profile_block) if part)[:int(limit or NOVEL_AI_CONTEXT_LIMIT)]
+        return "\n\n".join(part for part in (head, profile_block, tail) if part)
+    return "\n\n".join(part for part in (original, profile_block) if part)
 
 
 def _style_execution_beat_range(context):
@@ -9938,13 +9082,11 @@ def _build_legacy_style_execution_context(
     style_reference="",
     project=None,
     chapter_index=0,
-    limit=NOVEL_AI_CONTEXT_LIMIT,
     vocabulary_profile_text="",
 ):
     original = _append_ai_style_profile_to_context(
         original_context,
         _style_runtime_profile(profile_text, style_reference, include_structure=False),
-        limit=limit,
     )
     beat_low, beat_high = _style_execution_beat_range(original)
     output_target = _style_output_target_from_context(original)
@@ -10077,13 +9219,6 @@ def _build_legacy_style_execution_context(
     # The base chapter context already carries the sample-derived style
     # fingerprint. Repeating its numeric structure bands and the entire card
     # library here made the prose stage behave like a checklist again.
-    budget = max(
-        0,
-        int(limit or NOVEL_AI_CONTEXT_LIMIT) - len(instruction)
-        - len(vocabulary_block) - len(recent_vocabulary_block) - 10,
-    )
-    if len(original) > budget:
-        original = _clip_context_text(original, budget, keep_tail=False, preserve_lines=True)
     return "\n\n".join(
         part for part in (
             original,
@@ -10091,7 +9226,7 @@ def _build_legacy_style_execution_context(
             recent_vocabulary_block,
             instruction,
         ) if part
-    )[:int(limit or NOVEL_AI_CONTEXT_LIMIT)]
+    )
 
 
 CORE_STORY_QUALITY_GUIDANCE = """
@@ -10196,7 +9331,7 @@ def _procedural_plot_guard_guidance(compact=False):
     )
 
 
-def _project_core_motive_text(project, limit=2200):
+def _project_core_motive_text(project, limit=None, preserve_full_fields=False):
     """Choose one existing mainline source for runtime writing context."""
     project = project if isinstance(project, dict) else {}
     contract = project.get("creative_intent_contract", {})
@@ -10221,11 +9356,14 @@ def _project_core_motive_text(project, limit=2200):
     for value in candidates:
         text = _dedupe_text_lines(str(value or "").strip())
         if text:
-            return _clip_complete_text(text, int(limit or 2200))
+            # ``limit`` remains a compatibility argument for older callers.
+            # Request-size enforcement belongs to the final provider payload
+            # gate, so the selected story core must stay complete here.
+            return text
     return ""
 
 
-def _chapter_mainline_focus(project, chapter_index, limit=1400):
+def _chapter_mainline_focus(project, chapter_index, limit=None):
     """Summarize only the current chapter's existing mainline handoff."""
     project = project if isinstance(project, dict) else {}
     chapters = project.get("chapters", [])
@@ -10280,7 +9418,9 @@ def _chapter_mainline_focus(project, chapter_index, limit=1400):
                     changes.append(f"{label}：{value}")
             if changes:
                 parts.append("已有连续性变化：" + "；".join(changes))
-    return _clip_complete_text("\n".join(parts), int(limit or 1400))
+    # Keep the full selected chapter handoff.  The provider gate is the only
+    # request-size limit; this helper must not silently remove mainline facts.
+    return "\n".join(parts)
 
 
 def _entity_naming_guidance(project=None, limit=2600):
@@ -10290,7 +9430,9 @@ def _entity_naming_guidance(project=None, limit=2600):
         "资料中已有的简称可以自然使用，但简称不改变人物、人物集合、所属势力、联盟和婚约对象的实体类型。",
         "只有资料明确写出的家族、势力、联盟、隶属或联姻关系才能作为事实；遇到含义不清的简称，优先使用已有正式名称或人物集合称呼，不要自行补出新的关系。",
     ]
-    return _clip_context_text("\n".join(lines), max(800, int(limit or 2600)), preserve_lines=True)
+    return _clip_context_text(
+        "\n".join(lines), max(800, int(limit or 2600)), preserve_lines=True
+    )
 
 
 def _prose_scene_grounding_guidance(compact=False):
@@ -10669,11 +9811,9 @@ def _build_style_execution_context(
     style_reference="",
     project=None,
     chapter_index=0,
-    limit=NOVEL_AI_CONTEXT_LIMIT,
     vocabulary_profile_text="",
 ):
     """Build the prose prompt from the full sample instead of a runtime rule pack."""
-    effective_limit = int(limit or NOVEL_AI_CONTEXT_LIMIT)
     original = str(original_context or "").strip()
     reference = str(style_reference or "").strip()
     style_context = ""
@@ -10736,50 +9876,8 @@ def _build_style_execution_context(
         "包络外不输出任何说明。\n"
     )
     contract = _grounded_prose_contract(style_active=bool(reference))
-    budget = max(0, effective_limit - len(instruction) - len(contract) - 2)
-    if len(original) > budget:
-        if budget <= 0:
-            original = ""
-            instruction += _without_repeated_prose_guidance(contract, original)
-            return "\n\n".join(part for part in (original, instruction) if part)[:effective_limit]
-        sections = split_cache_context(original)
-        if sections["marked"]:
-            stable = sections["stable"]
-            if stable.startswith(CACHE_STABLE_START_MARKER):
-                stable = stable[len(CACHE_STABLE_START_MARKER):]
-            if CACHE_STABLE_END_MARKER in stable:
-                stable = stable.rsplit(CACHE_STABLE_END_MARKER, 1)[0]
-            stable = stable.strip()
-            dynamic = sections["dynamic"]
-            dynamic_budget = min(len(dynamic), max(600, budget // 3)) if dynamic else 0
-            stable_budget = max(0, budget - dynamic_budget)
-            clipped_stable = (
-                _clip_context_text(
-                    stable, stable_budget, keep_tail=False, preserve_lines=True,
-                ) if stable_budget > 0 else ""
-            )
-            stable_length = len(clipped_stable)
-            dynamic_budget = max(0, budget - stable_length - 2)
-            clipped_dynamic = (
-                _clip_context_text(
-                    dynamic, dynamic_budget, keep_tail=True, preserve_lines=True,
-                ) if dynamic_budget > 0 else ""
-            )
-            original = build_cache_context(clipped_stable, clipped_dynamic)
-            if len(original) > budget:
-                clipped_dynamic = _clip_context_text(
-                    clipped_dynamic,
-                    max(0, dynamic_budget - (len(original) - budget)),
-                    keep_tail=True,
-                    preserve_lines=True,
-                )
-                original = build_cache_context(clipped_stable, clipped_dynamic)
-        else:
-            original = _clip_context_text(
-                original_priority_context, budget, keep_tail=False, preserve_lines=True,
-            )
     instruction += _without_repeated_prose_guidance(contract, original)
-    return "\n\n".join(part for part in (original, instruction) if part)[:effective_limit]
+    return "\n\n".join(part for part in (original, instruction) if part)
 
 
 def _parse_style_execution_result(value):
@@ -11017,11 +10115,11 @@ def _build_chapter_execution_hard_constraints(project, chapter_index):
         item_id = str(item.get("id", "") or "").strip()
         if selected_facts and item_id not in selected_facts:
             continue
-        fact = _fact_with_memory_history_context(item, memory, detail_limit=420)
+        fact = _fact_with_memory_history_context(item, memory)
         if fact:
             fact_lines.append(f"- {item_id}｜{fact}")
     if fact_lines:
-        lines.append("已选长期事实（只能按原确定性继承）：\n" + "\n".join(fact_lines[:12]))
+        lines.append("已选长期事实（只能按原确定性继承）：\n" + "\n".join(fact_lines))
     for label, key, formatter in (
         ("当前人物状态", "character_states", lambda item: f"{item.get('name', '')}：{item.get('state', '')}"),
         ("当前关系状态", "relationship_states", lambda item: f"{'、'.join(_normalize_name_list(item.get('characters', [])))}：{item.get('state', '')}"),
@@ -11038,8 +10136,8 @@ def _build_chapter_execution_hard_constraints(project, chapter_index):
             if row:
                 rows.append("- " + row)
         if rows:
-            lines.append(label + "（如无本章明确变化，保持不变）：\n" + "\n".join(rows[:10]))
-    return _clip_context_text("\n".join(lines), 4200, preserve_lines=True)
+            lines.append(label + "（如无本章明确变化，保持不变）：\n" + "\n".join(rows))
+    return "\n".join(lines)
 
 
 def _build_style_reference_profile(style_reference, output_target=0, include_structure=True):
@@ -11253,12 +10351,8 @@ def _build_style_reference_profile(style_reference, output_target=0, include_str
     return "\n".join(lines)
 
 
-def _render_complete_compact_directory(heading, sections, limit):
-    """Fit a reference directory by shortening descriptions, never by dropping refs."""
-    try:
-        budget = max(0, int(limit or 0))
-    except Exception:
-        budget = 0
+def _render_complete_compact_directory(heading, sections):
+    """Render every selected directory row; the request gate owns sizing."""
     normalized_sections = []
     for label, rows in sections:
         normalized_rows = []
@@ -11269,36 +10363,12 @@ def _render_complete_compact_directory(heading, sections, limit):
             normalized_rows.append((ref_text, str(description or "").strip()))
         normalized_sections.append((str(label or "").strip(), normalized_rows))
 
-    def render(description_limit):
-        lines = [str(heading or "").strip()]
-        for label, rows in normalized_sections:
-            lines.append(f"{label}：")
-            for ref, description in rows:
-                clipped = ""
-                if description and description_limit > 0:
-                    if len(description) <= description_limit:
-                        clipped = description
-                    elif description_limit == 1:
-                        clipped = description[:1]
-                    else:
-                        clipped = description[:description_limit - 1].rstrip() + "…"
-                lines.append(f"{ref}={clipped}" if clipped else ref)
-        return "\n".join(line for line in lines if line)
-
-    for description_limit in (160, 120, 96, 72, 56, 40, 28, 20, 12, 0):
-        text = render(description_limit)
-        if not budget or len(text) <= budget:
-            return text
-
-    # Extremely large projects still retain every reference. Packing removes
-    # per-item newlines only after all descriptions have already been removed.
-    packed_lines = [str(heading or "").strip()]
+    lines = [str(heading or "").strip()]
     for label, rows in normalized_sections:
-        refs = [ref for ref, _description in rows]
-        packed_lines.append(
-            f"{label}：" + json.dumps(refs, ensure_ascii=False, separators=(",", ":"))
-        )
-    return "\n".join(line for line in packed_lines if line)
+        lines.append(f"{label}：")
+        for ref, description in rows:
+            lines.append(f"{ref}={description}" if description else ref)
+    return "\n".join(line for line in lines if line)
 
 
 def _long_form_state_directory_sections(project, memory=None):
@@ -11384,7 +10454,7 @@ def _long_form_state_directory_sections(project, memory=None):
     ]
 
 
-def _build_long_form_state_directory(project, limit=LONG_FORM_STATE_DIRECTORY_LIMIT):
+def _build_long_form_state_directory(project):
     project = project if isinstance(project, dict) else {}
     memory = _normalize_long_form_memory(project.get("long_form_memory", {}))
     sections = _long_form_state_directory_sections(project, memory)
@@ -11394,7 +10464,7 @@ def _build_long_form_state_directory(project, limit=LONG_FORM_STATE_DIRECTORY_LI
         f"人物状态{counts[0]}项，关系状态{counts[1]}项，物件状态{counts[2]}项，"
         f"活跃冲突{counts[3]}项，未决任务{counts[4]}项。"
     )
-    return _render_complete_compact_directory(heading, sections, limit)
+    return _render_complete_compact_directory(heading, sections)
 
 
 def _long_form_existing_state_refs(project, memory=None):
@@ -11761,27 +10831,24 @@ def _long_form_memory_sections(project, selection=None):
     archive_ids = {str(item or "").strip() for item in selection.get("stage_archive_ids", []) if str(item or "").strip()}
     active_facts = [item for item in memory.get("active_facts", []) if isinstance(item, (dict, str))]
 
-    # === 第二层安全网：fact_ids 数量检测与扩展 ===
-    # 防止 fact_ids 过少导致关键记忆遗漏（100万字项目必需）
-    FACT_IDS_MIN_THRESHOLD = 10  # 最少10个facts（可根据项目规模调整）
-    original_fact_ids_count = len(fact_ids)
-    safety_mode_activated = False
-
-    if fact_ids:
-        # 策略：少于阈值时，降级为显示所有 active_facts
-        if original_fact_ids_count < FACT_IDS_MIN_THRESHOLD:
-            import logging
-            logger = logging.getLogger(__name__)
-            logger.warning(
-                f"[Memory Safety Layer] fact_ids count ({original_fact_ids_count}) below threshold ({FACT_IDS_MIN_THRESHOLD}), "
-                f"falling back to all active_facts to prevent memory loss. fact_ids were: {list(fact_ids)[:5]}"
-            )
-            fact_ids = set()  # 清空，触发显示所有 active_facts
-            safety_mode_activated = True
-            selection["_memory_safety_mode_activated"] = True
-            selection["_original_fact_ids_count"] = original_fact_ids_count
-
-    if fact_ids or selection.get("_restrict_facts"):
+    active_fact_ids = {
+        str(item.get("id", "") or "").strip()
+        for item in active_facts
+        if isinstance(item, dict) and str(item.get("id", "") or "").strip()
+    }
+    invalid_fact_ids = fact_ids - active_fact_ids
+    # A selected fact set is safe to project only when every requested ID is
+    # still present.  A partially stale set is widened to all active facts so
+    # an old chapter selection cannot silently hide a newly revised fact.
+    restrict_selected_facts = bool(fact_ids) and not invalid_fact_ids
+    if invalid_fact_ids:
+        import logging
+        logging.getLogger(__name__).warning(
+            "[Memory Selection Safety] stale fact_ids detected; "
+            "projecting all active facts instead of silently dropping records: %s",
+            sorted(invalid_fact_ids),
+        )
+    if restrict_selected_facts:
         active_facts = [
             item for item in active_facts
             if isinstance(item, dict) and str(item.get("id", "") or "").strip() in fact_ids
@@ -11789,26 +10856,6 @@ def _long_form_memory_sections(project, selection=None):
     archives = [item for item in memory.get("stage_archives", []) if isinstance(item, dict)]
     if archive_ids or selection.get("_restrict_archives"):
         archives = [item for item in archives if str(item.get("id", "") or "").strip() in archive_ids]
-    else:
-        archives = archives[-4:]
-    if selection.get("_compact_archives"):
-        archives = [
-            {
-                key: deepcopy(item.get(key))
-                for key in (
-                    "id",
-                    "start_chapter_index",
-                    "end_chapter_index",
-                    "summary",
-                    "irreversible_facts",
-                    "relationship_changes",
-                    "unresolved_threads",
-                    "next_stage_entry",
-                )
-                if item.get(key) not in (None, "", [], {})
-            }
-            for item in archives
-        ]
     snapshot = deepcopy(memory.get("state_snapshot", {}))
     if not isinstance(snapshot, dict):
         snapshot = {}
@@ -11872,78 +10919,29 @@ def _long_form_memory_sections(project, selection=None):
             if isinstance(item, dict)
             and str(item.get("id", "") or "").strip() in task_ids
         ]
-    if selection.get("_compact_state"):
-        reference_maps = _long_form_record_reference_maps(project)
-        character_aliases = reference_maps.get("characters", {}).get("id_to_alias", {})
-        lore_aliases = reference_maps.get("lore", {}).get("id_to_alias", {})
-        snapshot = {
-            "as_of_chapter_index": snapshot.get("as_of_chapter_index", 0),
-            "story_time": str(snapshot.get("story_time", "") or "").strip(),
-            "location": str(snapshot.get("location", "") or "").strip(),
-            "character_states": [
-                {
-                    "ref": character_aliases.get(
-                        str(item.get("character_id", "") or "").strip(),
-                        str(item.get("character_id", "") or "").strip(),
-                    ),
-                    "name": str(item.get("name", "") or "").strip(),
-                    "state": str(item.get("state", "") or "").strip(),
-                }
-                for item in snapshot.get("character_states", [])
-                if isinstance(item, dict)
-            ],
-            "relationship_states": [
-                {
-                    "refs": sorted(
-                        character_aliases.get(str(value or "").strip(), str(value or "").strip())
-                        for value in item.get("characters", [])
-                        if str(value or "").strip()
-                    ),
-                    "state": str(item.get("state", "") or "").strip(),
-                }
-                for item in snapshot.get("relationship_states", [])
-                if isinstance(item, dict)
-            ],
-            "object_states": [
-                {
-                    "key": str(item.get("key", item.get("name", "")) or "").strip(),
-                    "name": str(item.get("name", "") or "").strip(),
-                    "lore_ref": lore_aliases.get(
-                        str(item.get("lore_id", "") or "").strip(),
-                        str(item.get("lore_id", "") or "").strip(),
-                    ),
-                    "state": str(item.get("state", "") or "").strip(),
-                }
-                for item in snapshot.get("object_states", [])
-                if isinstance(item, dict)
-            ],
-            "active_conflicts": [
-                {
-                    "id": str(item.get("id", "") or "").strip(),
-                    "conflict": str(item.get("conflict", "") or "").strip(),
-                }
-                for item in snapshot.get("active_conflicts", [])
-                if isinstance(item, dict)
-            ],
-            "unresolved_tasks": [
-                {
-                    "id": str(item.get("id", "") or "").strip(),
-                    "task": str(item.get("task", "") or "").strip(),
-                }
-                for item in snapshot.get("unresolved_tasks", [])
-                if isinstance(item, dict)
-            ],
-            "notes": str(snapshot.get("notes", "") or "").strip(),
-        }
-    if selection.get("_compact_facts"):
-        active_facts_text = "\n".join(
-            f"- {str(item.get('id', '') or '').strip()}｜"
-            f"{str(item.get('scope', '') or '').strip()}｜"
-            f"{_fact_with_memory_history_context(item, memory, detail_limit=520)}"
-            for item in active_facts if isinstance(item, dict)
-        ) or "[]"
-    else:
-        active_facts_text = json.dumps(active_facts, ensure_ascii=False, separators=(",", ":"))
+    # Older selections may still carry ``_compact_*`` flags.  They are kept
+    # for persisted-project compatibility, but no longer project selected
+    # continuity data into a smaller request representation.
+
+    fact_history = [
+        deepcopy(item)
+        for item in memory.get("fact_history", [])
+        if isinstance(item, dict)
+    ]
+    if restrict_selected_facts:
+        fact_history = [
+            item for item in fact_history
+            if str(item.get("id", "") or "").strip() in fact_ids
+        ]
+
+    active_facts_text = json.dumps(
+        {
+            "active_facts": deepcopy(active_facts),
+            "fact_history": fact_history,
+        },
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
     return {
         "当前状态快照": json.dumps(snapshot, ensure_ascii=False, separators=(",", ":")),
         "全局紧凑状态目录": _build_long_form_state_directory(project),
@@ -12563,7 +11561,7 @@ def _chapter_outline_named_lore_refs(project, chapter_index):
     return result
 
 
-def _record_runtime_context(project, kind, item_id, limit=700):
+def _record_runtime_context(project, kind, item_id):
     memory = _normalize_long_form_memory(
         (project if isinstance(project, dict) else {}).get("long_form_memory", {})
     )
@@ -12576,7 +11574,9 @@ def _record_runtime_context(project, kind, item_id, limit=700):
         parts.append("当前动态：" + state)
     developments = entry.get("developments", [])
     if isinstance(developments, list):
-        for item in developments[-3:]:
+        # Keep the complete selected runtime history. Final request sizing is
+        # handled by the provider gate rather than this context builder.
+        for item in developments:
             if not isinstance(item, dict):
                 continue
             changes = item.get("changes", [])
@@ -12586,7 +11586,7 @@ def _record_runtime_context(project, kind, item_id, limit=700):
                 change_text = str(changes or "").strip()
             if change_text:
                 parts.append(f"第{item.get('chapter_index', '')}章变化：{change_text}")
-    return _clip_complete_text("｜".join(parts), limit)
+    return "｜".join(parts)
 
 
 def _record_story_layer_context(project, kind, item_id):
@@ -12603,16 +11603,9 @@ def _record_story_layer_context(project, kind, item_id):
     }
 
 
-def _build_long_form_record_identity_index(
-    project,
-    limit=LONG_FORM_MEMORY_IDENTITY_INDEX_LIMIT,
-):
+def _build_long_form_record_identity_index(project):
     """Keep stable C/L/F reference-to-name mappings when the full catalog is packed."""
     project = project if isinstance(project, dict) else {}
-    try:
-        index_limit = max(1200, int(limit or LONG_FORM_MEMORY_IDENTITY_INDEX_LIMIT))
-    except Exception:
-        index_limit = LONG_FORM_MEMORY_IDENTITY_INDEX_LIMIT
     reference_maps = _long_form_record_reference_maps(project)
     sections = []
     for kind, source_key, label in (
@@ -12644,17 +11637,14 @@ def _build_long_form_record_identity_index(
                 ) if part)
             rows.append((alias, description))
         sections.append((label, rows))
-    heading = "全量稳定名称映射：即使下方动态目录压缩，也必须用这里的C/L/F短引用匹配已有档案。"
-    return _render_complete_compact_directory(heading, sections, index_limit)
+    heading = "全量稳定名称映射：必须用这里的C/L/F短引用匹配已有档案。"
+    return _render_complete_compact_directory(heading, sections)
 
 
-def _build_long_form_selection_index(project, chapter_index, selection=None, limit=None):
+def _build_long_form_selection_index(
+    project, chapter_index, selection=None, include_fact_details=True
+):
     project = project if isinstance(project, dict) else {}
-    try:
-        index_limit = int(limit) if limit is not None else LONG_FORM_SELECTION_INDEX_LIMIT
-    except Exception:
-        index_limit = LONG_FORM_SELECTION_INDEX_LIMIT
-    index_limit = max(4000, min(LONG_FORM_SELECTION_INDEX_LIMIT, index_limit))
     chapters = project.get("chapters", []) if isinstance(project.get("chapters"), list) else []
     chapter = chapters[chapter_index] if 0 <= chapter_index < len(chapters) and isinstance(chapters[chapter_index], dict) else {}
     next_index = chapter_index + 1
@@ -12698,9 +11688,8 @@ def _build_long_form_selection_index(project, chapter_index, selection=None, lim
         header_lines.extend([
             f"下一章序号：{next_index + 1 if next_chapter else '无'}",
             f"下一章标题：{str(next_chapter.get('title', '') or '')}",
-            "下一章提纲：" + _clip_complete_text(
-                _strip_static_foreshadow_outline_fields(next_chapter.get("outline", "")),
-                1800,
+            "下一章提纲：" + _strip_static_foreshadow_outline_fields(
+                next_chapter.get("outline", "")
             ),
             "下一章初始规划关联人物（仅弱参考，可能因初始人物库不完整而不准确）："
             + "、".join(_normalize_name_list(next_chapter.get("linked_characters", []))),
@@ -12718,30 +11707,30 @@ def _build_long_form_selection_index(project, chapter_index, selection=None, lim
             if kind == "characters":
                 stable = "｜".join(part for part in (
                     str(item.get("name", "") or "").strip(),
-                    _clip_complete_text(item.get("role", ""), 180),
-                    _record_runtime_context(project, kind, item_id, 360),
+                    str(item.get("role", "") or "").strip(),
+                    _record_runtime_context(project, kind, item_id),
                 ) if part)
             elif kind == "lore":
                 story_layer = _record_story_layer_context(project, kind, item_id)
                 stable = "｜".join(part for part in (
                     str(item.get("name", "") or "").strip(),
                     str(item.get("type", "") or "").strip(),
-                    "已公开：" + _clip_complete_text(
-                        item.get("story_known", "") or story_layer.get("story_known", ""), 320
-                    ) if str(item.get("story_known", "") or story_layer.get("story_known", "")).strip() else "",
-                    _record_runtime_context(project, kind, item_id, 300),
+                    "已公开：" + str(
+                        item.get("story_known", "") or story_layer.get("story_known", "") or ""
+                    ).strip()
+                    if str(item.get("story_known", "") or story_layer.get("story_known", "")).strip() else "",
+                    _record_runtime_context(project, kind, item_id),
                 ) if part)
             else:
                 story_layer = _record_story_layer_context(project, kind, item_id)
                 revealed = str(item.get("revealed", "") or story_layer.get("revealed", "") or "").strip()
                 remaining = str(item.get("remaining_secret", "") or story_layer.get("remaining_secret", "") or "").strip()
-                description = _clip_complete_text(
-                    _stable_foreshadow_description_context(item.get("description", "")),
-                    360,
+                description = _stable_foreshadow_description_context(
+                    item.get("description", "")
                 )
                 setup_chapter = str(item.get("setup_chapter", "") or "").strip()
                 payoff_chapter = str(item.get("payoff_chapter", "") or "").strip()
-                runtime_context = _record_runtime_context(project, kind, item_id, 260)
+                runtime_context = _record_runtime_context(project, kind, item_id)
                 stable = "｜".join(part for part in (
                     _normalize_foreshadow_code(item.get("code", "")),
                     str(item.get("name", "") or "").strip(),
@@ -12749,8 +11738,8 @@ def _build_long_form_selection_index(project, chapter_index, selection=None, lim
                     "伏笔原始说明：" + description if description else "",
                     "计划埋设：" + setup_chapter if setup_chapter else "",
                     "计划回收：" + payoff_chapter if payoff_chapter else "",
-                    "已揭示：" + _clip_complete_text(revealed, 280) if revealed else "",
-                    "未揭示：" + _clip_complete_text(remaining, 280) if remaining else "",
+                    "已揭示：" + revealed if revealed else "",
+                    "未揭示：" + remaining if remaining else "",
                     "历史运行观察（仅供参考，不能替代本章正文证据）：" + runtime_context
                     if runtime_context else "",
                 ) if part)
@@ -12761,17 +11750,24 @@ def _build_long_form_selection_index(project, chapter_index, selection=None, lim
         for item in memory.get("active_facts", [])
         if isinstance(item, dict) and str(item.get("id", "") or "").strip()
     }
-    for item_id in selected_fact_id_list:
-        item = fact_by_id.get(item_id)
-        if not isinstance(item, dict):
-            continue
-        selected_records_found = True
-        if selection.get("_compact_index_facts"):
-            detail_lines.append(f"- 事实 {item_id}")
-        else:
+    if include_fact_details:
+        for item_id in selected_fact_id_list:
+            item = fact_by_id.get(item_id)
+            if not isinstance(item, dict):
+                continue
+            selected_records_found = True
+            fact_history = [
+                deepcopy(history)
+                for history in memory.get("fact_history", [])
+                if isinstance(history, dict)
+                and str(history.get("id", "") or "").strip() == item_id
+            ]
+            fact_payload = deepcopy(item)
+            if fact_history:
+                fact_payload["fact_history"] = fact_history
             detail_lines.append(
-                f"- 事实 {item_id}｜{_clip_complete_text(item.get('scope', ''), 120)}｜"
-                f"{_clip_complete_text(item.get('fact', ''), 320)}"
+                f"- 事实 {item_id}｜"
+                f"{json.dumps(fact_payload, ensure_ascii=False, separators=(',', ':'))}"
             )
     archive_by_id = {
         str(item.get("id", "") or "").strip(): item
@@ -12784,8 +11780,8 @@ def _build_long_form_selection_index(project, chapter_index, selection=None, lim
             continue
         selected_records_found = True
         detail_lines.append(
-            f"- 阶段 {item_id}｜第{item.get('start_chapter_index', '')}-"
-            f"{item.get('end_chapter_index', '')}章｜{_clip_complete_text(item.get('summary', ''), 420)}"
+            f"- 阶段 {item_id}｜"
+            f"{json.dumps(deepcopy(item), ensure_ascii=False, separators=(',', ':'))}"
         )
     if not selected_records_found:
         detail_lines.append("- 暂无；请依据本章正文和下方目录建立增量。")
@@ -12830,7 +11826,8 @@ def _build_long_form_selection_index(project, chapter_index, selection=None, lim
                 str(item.get("id", "") or "").strip(),
                 "｜".join(part for part in (
                     str(item.get("scope", "") or "").strip(),
-                    str(item.get("fact", "") or "").strip(),
+                    str(item.get("fact", "") or "").strip()
+                    if include_fact_details else "",
                 ) if part),
             ))
     archive_directory_rows = []
@@ -12843,8 +11840,8 @@ def _build_long_form_selection_index(project, chapter_index, selection=None, lim
                 f"第{item.get('start_chapter_index', '')}-{item.get('end_chapter_index', '')}章",
             ))
 
-    header_text = _clip_lines_balanced(header_lines, 2800, head=5, tail=0)
-    detail_text = _clip_lines_balanced(detail_lines, 9000, head=12, tail=12)
+    header_text = "\n".join(header_lines)
+    detail_text = "\n".join(detail_lines)
     fixed = "\n\n".join(part for part in (header_text, detail_text) if part)
     directory_sections = [
         ("人物", character_directory_rows),
@@ -12877,11 +11874,16 @@ def _build_long_form_selection_index(project, chapter_index, selection=None, lim
     )
     if finalize_compact_index:
         state_directory_text = _render_complete_compact_directory(
-            state_directory_heading,
-            state_directory_sections,
-            min(LONG_FORM_STATE_DIRECTORY_LIMIT, max(4000, index_limit - len(fixed) - 2)),
+            state_directory_heading, state_directory_sections
         )
-        return "\n\n".join(part for part in (fixed, state_directory_text) if part)
+        selected_state_text = json.dumps(
+            directory_memory.get("state_snapshot", {}),
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )
+        return "\n\n".join(
+            part for part in (fixed, state_directory_text, selected_state_text) if part
+        )
     directory_heading = (
         "全量紧凑引用目录："
         f"人物{len(character_directory_rows)}项，"
@@ -12892,42 +11894,13 @@ def _build_long_form_selection_index(project, chapter_index, selection=None, lim
         f"人物状态{state_counts[0]}项，关系状态{state_counts[1]}项，"
         f"物件状态{state_counts[2]}项，活跃冲突{state_counts[3]}项，未决任务{state_counts[4]}项。"
     )
-    directory_budget = max(
-        0,
-        index_limit - len(fixed) - 2,
+    record_directory_text = _render_complete_compact_directory(
+        directory_heading, directory_sections
     )
-    minimum_record_directory = _render_complete_compact_directory(
-        directory_heading, directory_sections, 1
+    state_directory_text = _render_complete_compact_directory(
+        state_directory_heading, state_directory_sections
     )
-    minimum_state_directory = _render_complete_compact_directory(
-        state_directory_heading, state_directory_sections, 1
-    )
-    if len(minimum_record_directory) + len(minimum_state_directory) + 2 > directory_budget:
-        directory_text = _render_complete_compact_directory(
-            directory_heading,
-            directory_sections + state_directory_sections,
-            directory_budget,
-        )
-    else:
-        available_state_budget = max(
-            len(minimum_state_directory),
-            directory_budget - len(minimum_record_directory) - 2,
-        )
-        state_directory_text = _render_complete_compact_directory(
-            state_directory_heading,
-            state_directory_sections,
-            min(LONG_FORM_STATE_DIRECTORY_LIMIT, available_state_budget),
-        )
-        record_directory_budget = max(
-            len(minimum_record_directory),
-            directory_budget - len(state_directory_text) - 2,
-        )
-        record_directory_text = _render_complete_compact_directory(
-            directory_heading,
-            directory_sections,
-            record_directory_budget,
-        )
-        directory_text = record_directory_text + "\n\n" + state_directory_text
+    directory_text = record_directory_text + "\n\n" + state_directory_text
     return "\n\n".join(part for part in (fixed, directory_text) if part)
 
 
@@ -18712,9 +17685,7 @@ def _build_memory_repair_selection(
             )
             if latest_index >= recent_floor:
                 append_unique("fact_ids", item.get("id", ""))
-        for item in active_facts[-24:]:
-            append_unique("fact_ids", item.get("id", ""))
-    for item in memory.get("stage_archives", [])[-2:]:
+    for item in memory.get("stage_archives", []):
         if isinstance(item, dict):
             append_unique("stage_archive_ids", item.get("id", ""))
     payload_foreshadow_ids = _foreshadow_ids_from_update(project, payload)
@@ -19080,95 +18051,40 @@ def _compact_memory_repair_update_for_context(
 def _assemble_bounded_long_form_context(
     source_sections,
     output_requirements,
-    limit=LONG_FORM_CONTEXT_SOFT_LIMIT,
     stable_titles=None,
     stable_requirements=False,
 ):
-    hard_limit = max(1000, min(int(limit or 0), NOVEL_AI_CONTEXT_LIMIT))
+    """Assemble the full ordered context; sizing belongs to the provider gate."""
     requirements = str(output_requirements or "").strip()
-    if len(requirements) > hard_limit // 2:
-        requirements = _clip_context_text(
-            requirements,
-            hard_limit // 2,
-            preserve_lines=True,
-        )
     stable_titles = {
         str(title or "").strip()
         for title in (stable_titles or ())
         if str(title or "").strip()
     }
     source_items = []
-    for raw_title, raw_content, raw_limit, raw_keep_tail in source_sections:
+    for raw_title, raw_content, _raw_limit, _raw_keep_tail in source_sections:
         title = str(raw_title or "").strip()
         if not title:
             continue
-        source_items.append((
-            title,
-            raw_content,
-            raw_limit,
-            bool(raw_keep_tail),
-            title in stable_titles,
-        ))
+        source_items.append((title, raw_content, title in stable_titles))
 
-    stable_count = sum(1 for item in source_items if item[4])
-    dynamic_count = len(source_items) - stable_count
     # Keep the original source order.  A fixed block that appears after the
     # first dynamic block remains in the dynamic tail so caching cannot move
     # instructions or facts ahead of the material that introduced them.
-    stable_requirement_count = 0
-    dynamic_part_count = dynamic_count + (1 if requirements else 0)
-    part_count = stable_count + stable_requirement_count + dynamic_part_count
-    has_stable = stable_count > 0
-    has_dynamic = dynamic_part_count > 0
-    wrapper_budget = 0
-    if has_stable:
-        wrapper_budget = (
-            len(CACHE_STABLE_START_MARKER)
-            + len(CACHE_STABLE_END_MARKER)
-            + 2
-        )
-        if has_dynamic:
-            wrapper_budget += 2 + len("【本轮动态资料】") + 1
-    separator_budget = 2 * max(0, part_count - 1)
-    source_budget = max(
-        0,
-        hard_limit - len(requirements) - wrapper_budget - separator_budget,
-    )
     stable_blocks = []
     dynamic_blocks = []
-    used = 0
-    ordered_items = source_items
     stable_prefix_open = True
     visible_blocks = []
-    for title, content, section_limit, keep_tail, is_stable in ordered_items:
-        remaining = source_budget - used
+    for title, content, is_stable in source_items:
         prefix = f"【{title}】\n"
-        if remaining <= len(prefix):
-            break
-        content_budget = min(max(0, int(section_limit or 0)), remaining - len(prefix))
-        clipped = _clip_context_text(
-            content,
-            content_budget,
-            keep_tail=bool(keep_tail),
-            preserve_lines=True,
-        ) or "暂无"
-        block = prefix + clipped
-        if len(block) > remaining:
-            block = prefix + _clip_context_text(
-                clipped,
-                max(0, remaining - len(prefix)),
-                keep_tail=bool(keep_tail),
-                preserve_lines=True,
-            )
-        if len(block) > remaining:
-            break
+        full_content = str(content or "").strip() or "暂无"
+        block = prefix + full_content
         visible_blocks.append(block)
         if is_stable and stable_prefix_open:
             stable_blocks.append(block)
         else:
             stable_prefix_open = False
             dynamic_blocks.append(block)
-        used += len(block)
     stable_context = "\n\n".join(stable_blocks)
     dynamic_context = "\n\n".join(
         part for part in (*dynamic_blocks, requirements) if part
@@ -19181,8 +18097,6 @@ def _assemble_bounded_long_form_context(
         dynamic_context,
         visible_value=visible_context,
     )
-    if len(context) > hard_limit:
-        raise ValueError("长篇上下文组装超过软上限")
     return context
 
 
@@ -19310,7 +18224,7 @@ def _build_long_form_memory_patch_context(
         sections.extend([
             (
                 "当前章节伏笔路由",
-                _build_long_form_selection_index(project, chapter_index, patch_selection, limit=12000),
+                _build_long_form_selection_index(project, chapter_index, patch_selection),
                 12000,
                 False,
             ),
@@ -19424,7 +18338,9 @@ def _build_long_form_memory_repair_context(
         ("当前状态快照", memory_sections["当前状态快照"], 24000, False),
         (
             "AI资料更新与下一章选择索引",
-            _build_long_form_selection_index(project, chapter_index, repair_selection),
+            _build_long_form_selection_index(
+                project, chapter_index, repair_selection, include_fact_details=False
+            ),
             40000,
             False,
         ),
@@ -19556,7 +18472,7 @@ def _build_long_form_memory_finalize_context(project, chapter_index, final_text)
             project,
             chapter_index,
             selection=finalize_selection,
-            limit=LONG_FORM_MEMORY_FINALIZE_INDEX_LIMIT,
+            include_fact_details=False,
         ),
     ) if part)
     source_sections = [
@@ -19574,7 +18490,7 @@ def _build_long_form_memory_finalize_context(project, chapter_index, final_text)
         (
             "AI资料更新与下一章选择索引",
             selection_index,
-            LONG_FORM_MEMORY_FINALIZE_INDEX_LIMIT + LONG_FORM_MEMORY_IDENTITY_INDEX_LIMIT,
+            None,
             False,
         ),
         ("本章已选活跃事实详情", selected_memory["活跃连续性事实"], 30000, False),
@@ -20233,25 +19149,17 @@ def _build_long_form_memory_reconcile_context(
     for index in range(max(0, chapter_index - 9), chapter_index + 1):
         item = chapters[index] if 0 <= index < len(chapters) and isinstance(chapters[index], dict) else {}
         body = "见【最终正文】" if index == chapter_index else str(item.get("text", "") or "").strip()
-        if len(body) > 5000:
-            body = (
-                _clip_context_text(body, 2450, preserve_lines=True)
-                + "\n……（本章正文中段省略）……\n"
-                + _clip_context_text(body, 2450, keep_tail=True, preserve_lines=True)
-            )
         recent_blocks.append(
             "第{}章《{}》\n摘要：{}\n关键事实：{}\n正文：{}".format(
                 index + 1,
                 str(item.get("title", "") or "").strip(),
-                _clip_context_text(
-                    summary if index == chapter_index and str(summary or "").strip() else item.get("summary", ""),
-                    700,
-                    preserve_lines=True,
+                _dedupe_text_lines(
+                    summary if index == chapter_index and str(summary or "").strip()
+                    else item.get("summary", "") or ""
                 ) or "暂无",
-                _clip_context_text(
-                    key_facts if index == chapter_index and str(key_facts or "").strip() else item.get("key_facts", ""),
-                    1100,
-                    preserve_lines=True,
+                _dedupe_text_lines(
+                    key_facts if index == chapter_index and str(key_facts or "").strip()
+                    else item.get("key_facts", "") or ""
                 ) or "暂无",
                 body or "暂无",
             )
@@ -20292,8 +19200,10 @@ def _build_long_form_memory_reconcile_context(
         (
             "状态引用索引",
             "\n\n".join(part for part in (
-                _build_long_form_record_identity_index(project, limit=5000),
-                _build_long_form_selection_index(project, chapter_index, limit=26000),
+                _build_long_form_record_identity_index(project),
+                _build_long_form_selection_index(
+                    project, chapter_index, include_fact_details=False
+                ),
             ) if part),
             34000,
             False,
@@ -20310,7 +19220,6 @@ def _build_long_form_memory_reconcile_context(
     return _assemble_bounded_long_form_context(
         source_sections,
         output_requirements,
-        limit=LONG_FORM_RECONCILIATION_CONTEXT_LIMIT,
         stable_titles={
             "任务",
         },
@@ -20802,9 +19711,17 @@ def _append_record_runtime(memory, kind, item_id, chapter, chapter_index, state=
             "updated_at": now_str(),
         }
         developments = entry.setdefault("developments", [])
-        if not developments or developments[-1] != development:
+        duplicate_for_chapter = any(
+            isinstance(existing, dict)
+            and str(existing.get("chapter_id", "") or "") == development["chapter_id"]
+            and int(existing.get("chapter_index", 0) or 0) == development["chapter_index"]
+            and existing.get("changes", []) == development["changes"]
+            and str(existing.get("evidence", "") or "") == development["evidence"]
+            for existing in developments
+        )
+        if not duplicate_for_chapter:
             developments.append(development)
-        entry["developments"] = developments[-50:]
+        entry["developments"] = developments
     entry["updated_at"] = now_str()
 
 
@@ -21257,16 +20174,28 @@ def _retained_fact_continuity_details(record, incoming_fact):
         remaining = LONG_FORM_FACT_CONTINUITY_DETAIL_LIMIT - used
         if remaining <= 0:
             break
-        fact = _clip_context_text(fact, min(500, remaining), preserve_lines=True)
+        fact_limit = min(500, remaining)
+        fact = _clip_context_text(
+            fact,
+            fact_limit,
+            preserve_lines=True,
+        )
+        if len(fact) > fact_limit:
+            fact = fact[:fact_limit]
         if not fact:
             continue
         normalized = {"fact": fact}
         if source_index:
             normalized["source_chapter_index"] = source_index
         if evidence:
-            normalized["evidence"] = _clip_context_text(
-                evidence, min(160, max(0, remaining - len(fact))), preserve_lines=True
-            )
+            evidence_limit = min(160, max(0, remaining - len(fact)))
+            if evidence_limit:
+                normalized_evidence = _clip_context_text(
+                    evidence,
+                    evidence_limit,
+                    preserve_lines=True,
+                )
+                normalized["evidence"] = normalized_evidence[:evidence_limit]
         result.append(normalized)
         seen.add(compact)
         used += len(fact) + len(str(normalized.get("evidence", "") or ""))
@@ -22065,7 +20994,6 @@ def _apply_long_form_memory_update_unchecked(project, chapter_index, payload, up
         "update_hash": update_hash,
         "applied_at": now_str(),
     })
-    memory["update_journal"] = memory["update_journal"][-500:]
     project["long_form_memory"] = memory
     chapter["memory_sync_status"] = "complete"
     chapter["memory_revision"] = revision_after
@@ -22150,7 +21078,7 @@ def _apply_long_form_memory_update(project, chapter_index, update, final_text=""
 
 def _build_chapter_ai_context(project, chapter_index, action):
     terminal_contract = _project_terminal_contract(project)
-    core_motive = _project_core_motive_text(project, limit=2200)
+    core_motive = _project_core_motive_text(project)
     project = _project_without_private_notes(project)
     _ensure_foreshadow_codes(project)
     chapters = project.get("chapters", [])
@@ -22199,15 +21127,10 @@ def _build_chapter_ai_context(project, chapter_index, action):
             is_batch_boundary = True
             batch_boundary_reason = "memory_selection为空"
 
-        # 条件3：fact_ids 数量过少（少于5个，严重风险）
-        elif isinstance(current_memory_selection, dict):
-            fact_ids_count = len(current_memory_selection.get("fact_ids", []))
-            if fact_ids_count > 0 and fact_ids_count < 5:
-                is_batch_boundary = True
-                batch_boundary_reason = f"fact_ids数量过少（{fact_ids_count}个）"
-
-    # 在批次边界，从前一章继承 character_ids 等，但 fact_ids 保持空
-    # 这样会触发"显示所有 active_facts"的安全机制
+    # At a real batch boundary, inherit the previous selection so the next
+    # request keeps the same continuity route.  The number of selected facts
+    # is not a boundary signal: a chapter may legitimately depend on one fact.
+    # Selection validity is checked by _long_form_memory_sections instead.
     if is_batch_boundary and chapter_index > 0:
         prev_chap = chapters[chapter_index - 1]
         if isinstance(prev_chap, dict):
@@ -22217,20 +21140,17 @@ def _build_chapter_ai_context(project, chapter_index, action):
                 logger = logging.getLogger(__name__)
                 logger.info(
                     f"[Batch Boundary Safety] Chapter {chapter_index + 1}: {batch_boundary_reason}, "
-                    f"inheriting memory_selection but clearing fact_ids for full active_facts access"
+                    f"inheriting the prior continuity route without a fact-count threshold"
                 )
-                # 继承人物/设定/伏笔选择，但不继承 fact_ids
-                # fact_ids 为空时会显示所有活跃事实，避免遗漏新增或更新的 fact
                 current_memory_selection = {
                     "character_ids": list(prev_selection.get("character_ids", [])),
                     "lore_ids": list(prev_selection.get("lore_ids", [])),
                     "setting_ids": list(prev_selection.get("setting_ids", [])),
                     "foreshadow_ids": list(prev_selection.get("foreshadow_ids", [])),
-                    "_compact_facts": True,  # 使用紧凑格式避免JSON被截断
+                    "fact_ids": list(prev_selection.get("fact_ids", [])),
                     "_batch_boundary_inherited": True,
                     "_inherited_from_chapter": chapter_index,
                     "_boundary_reason": batch_boundary_reason,
-                    "_fact_ids_not_inherited": "批次边界安全继承，fact_ids留空以显示所有活跃事实",
                 }
                 # 注意：这里只是用于上下文构建，不会写回 chapter 数据
 
@@ -22276,8 +21196,10 @@ def _build_chapter_ai_context(project, chapter_index, action):
         str(value or "").strip() for value in memory_selection.get("foreshadow_ids", []) if str(value or "").strip()
     }
 
-    def clean_context_text(value, limit, keep_tail=False, dedupe=True):
+    def clean_context_text(value, limit=None, keep_tail=False, dedupe=True):
         text = _dedupe_text_lines(value) if dedupe else str(value or "").strip()
+        if limit is None:
+            return text
         return _clip_complete_text(text, limit, keep_tail=keep_tail)
 
     story_layer_actions = {
@@ -22303,7 +21225,7 @@ def _build_chapter_ai_context(project, chapter_index, action):
             project.get("characters", []),
             chapter_match_text,
             linked_names=inherited_linked_characters,
-            limit=36,
+            limit=None,
         )
     # Older chapter links may contain a title/alias (for example “当年杂役”)
     # instead of the canonical record ID.  Add only records that match the
@@ -22329,7 +21251,6 @@ def _build_chapter_ai_context(project, chapter_index, action):
         if matched and item_id and item_id not in selected_character_ids_found:
             selected_characters.append(item)
             selected_character_ids_found.add(item_id)
-    selected_characters = selected_characters[:36]
     character_recent_map = _record_recent_context_map(project, selected_characters, chapter_index)
     character_lines = []
     for char in selected_characters:
@@ -22356,9 +21277,9 @@ def _build_chapter_ai_context(project, chapter_index, action):
         detail = "｜".join(detail_parts)
         recent_state = character_recent_map.get(_compact_text(name), "")
         if recent_state:
-            recent_state = "最近状态：" + clean_context_text(recent_state, 520)
+            recent_state = "最近状态：" + clean_context_text(recent_state)
             detail = f"{detail}｜{recent_state}" if detail else recent_state
-        runtime_state = _record_runtime_context(runtime_project, "characters", char.get("id", ""), 700)
+        runtime_state = _record_runtime_context(runtime_project, "characters", char.get("id", ""))
         if runtime_state:
             detail = f"{detail}｜{runtime_state}" if detail else runtime_state
         character_lines.append(f"- {name}｜{detail}" if detail else f"- {name}")
@@ -22373,7 +21294,7 @@ def _build_chapter_ai_context(project, chapter_index, action):
             project.get("lore", []),
             chapter_match_text,
             name_key="name",
-            limit=45,
+            limit=None,
         )
     # Imported settings often keep their evidence in story_known.  Pull in a
     # matching setting by name or concrete scene keyword without loading the
@@ -22398,14 +21319,13 @@ def _build_chapter_ai_context(project, chapter_index, action):
         if matched and item_id and item_id not in selected_lore_ids_found:
             selected_lore.insert(0, item)
             selected_lore_ids_found.add(item_id)
-    selected_lore = selected_lore[:45]
     lore_recent_map = _record_recent_context_map(project, selected_lore, chapter_index, name_key="name")
     lore_lines = []
     for item in selected_lore:
         name = str(item.get("name", "") or "").strip()
         if name:
             recent_state = lore_recent_map.get(_compact_text(name), "")
-            recent_tail = f"｜最近状态：{clean_context_text(recent_state, 420)}" if recent_state else ""
+            recent_tail = f"｜最近状态：{clean_context_text(recent_state)}" if recent_state else ""
             story_layer = _record_story_layer_context(project, "lore", item.get("id", ""))
             story_known = str(
                 item.get("story_known", "") or story_layer.get("story_known", "") or ""
@@ -22413,7 +21333,7 @@ def _build_chapter_ai_context(project, chapter_index, action):
             desc_source = item.get("description", "") if expose_author_secrets else story_known
             desc = clean_context_text(_stable_lore_description_context(desc_source), 300)
             desc_tail = f"｜{desc}" if desc else ""
-            runtime_state = _record_runtime_context(runtime_project, "lore", item.get("id", ""), 520)
+            runtime_state = _record_runtime_context(runtime_project, "lore", item.get("id", ""))
             runtime_tail = f"｜{runtime_state}" if runtime_state else ""
             lore_lines.append(f"- {name}｜{item.get('type','其他')}{desc_tail}{recent_tail}{runtime_tail}")
 
@@ -22461,7 +21381,7 @@ def _build_chapter_ai_context(project, chapter_index, action):
             project.get("foreshadow_items", []),
             chapter_match_text,
             name_key="name",
-            limit=30,
+            limit=None,
             score_func=foreshadow_score,
             min_score=100,
         )
@@ -22518,7 +21438,7 @@ def _build_chapter_ai_context(project, chapter_index, action):
             f"｜仍未揭示边界：{clean_context_text(remaining_secret, 180)}"
             if expose_author_secrets and remaining_secret else ""
         )
-        runtime_state = _record_runtime_context(runtime_project, "foreshadows", item.get("id", ""), 520)
+        runtime_state = _record_runtime_context(runtime_project, "foreshadows", item.get("id", ""))
         runtime_tail = f"｜{runtime_state}" if runtime_state else ""
         foreshadow_lines.append(
             f"- {head}｜{item.get('status','')}｜埋设：{item.get('setup_chapter','')}｜回收：{item.get('payoff_chapter','')}"
@@ -22547,12 +21467,9 @@ def _build_chapter_ai_context(project, chapter_index, action):
             event = event_catalog.get(event_id)
             if not event:
                 continue
-            current_events.append({
-                "id": event_id,
-                "event": str(event.get("event", "") or "")[:700],
-                "result": str(event.get("result", "") or "")[:500],
-                "state_delta": deepcopy(event.get("state_delta", {})),
-            })
+            current_event = deepcopy(event)
+            current_event["id"] = event_id
+            current_events.append(current_event)
         previous_events = []
         for previous in chapters[max(0, chapter_index - 6):chapter_index]:
             if not isinstance(previous, dict):
@@ -22561,15 +21478,13 @@ def _build_chapter_ai_context(project, chapter_index, action):
                 event_id = _canonical_chapter_plan_event_id(raw_id)
                 event = event_catalog.get(event_id)
                 if event and event_id not in {item.get("id") for item in previous_events}:
-                    previous_events.append({
-                        "id": event_id,
-                        "event": str(event.get("event", "") or "")[:500],
-                        "result": str(event.get("result", "") or "")[:500],
-                    })
+                    previous_event = deepcopy(event)
+                    previous_event["id"] = event_id
+                    previous_events.append(previous_event)
         if current_events or previous_events:
             event_context = {
                 "current_events": current_events,
-                "previous_events": previous_events[-6:],
+                "previous_events": previous_events,
                 "rule": CHAPTER_EVENT_HANDOFF_GUIDANCE,
             }
     continuation_text = _build_chapter_continuation_text(chapters, chapter_index)
@@ -22810,7 +21725,6 @@ def _build_chapter_ai_context(project, chapter_index, action):
         )
     inheritance_rules = "\n".join(inheritance_rule_lines)
 
-    current_text_limit = 30000 if action in {"outline", "summary"} else 24000
     draft_words_line = draft_words_label if draft_words_label else "未填写"
     current_lines = [
         f"章节标题：{chap.get('title', '')}",
@@ -22903,13 +21817,15 @@ def _build_chapter_ai_context(project, chapter_index, action):
     if reverse_from_body:
         current_lines.append("章节提纲：已省略；本次必须仅根据正文草稿反向整理，避免旧提纲或后续规划影响结果。")
     else:
-        current_lines.append(f"章节提纲：{clean_context_text(chapter_outline_for_context, 6000)}")
+        current_lines.append(f"章节提纲：{clean_context_text(chapter_outline_for_context)}")
         current_lines.append(
             "明确事实锁定：章节提纲、已有正文、状态快照与连续性资料中已明确写出的专名、日期、时刻、地点、"
             "房间号、物件编号、金额、关系称谓和条件，正文涉及到时必须逐字继承；未明确具体值的内容才可自然补足。"
             "简称只用于自然表达，不新增实体或关系；资料没有明确的家族、势力、联盟或联姻含义时，不要自行补全。"
         )
-    current_lines.append(f"正文草稿：{_clip_context_text(chap.get('text', ''), current_text_limit, keep_tail=True)}")
+    current_lines.append(
+        f"正文草稿：{str(chap.get('text', '') or '').strip()}"
+    )
     if reverse_from_body:
         current_lines.extend([
             "本章摘要：已省略；本次必须仅根据正文草稿重新提炼。",
@@ -22917,8 +21833,8 @@ def _build_chapter_ai_context(project, chapter_index, action):
         ])
     else:
         current_lines.extend([
-            f"本章摘要：{clean_context_text(chap.get('summary', ''), 5000)}",
-            f"本章需继承的关键事实：{clean_context_text(chap.get('key_facts', ''), 7000)}",
+            f"本章摘要：{clean_context_text(chap.get('summary', ''))}",
+            f"本章需继承的关键事实：{clean_context_text(chap.get('key_facts', ''))}",
         ])
     current_section = "\n".join(current_lines)
     if draft_words_label:
@@ -22982,9 +21898,9 @@ def _build_chapter_ai_context(project, chapter_index, action):
         f"类型：{meta.get('genre', '')}",
         f"风格：{meta.get('style', '')}",
         f"叙事人称：{meta.get('pov', '')}",
-        f"故事核心：{clean_context_text(meta.get('premise', ''), 2200)}",
+        f"故事核心：{clean_context_text(meta.get('premise', ''))}",
     ])
-    chapter_mainline_focus = _chapter_mainline_focus(project, chapter_index, limit=1400)
+    chapter_mainline_focus = _chapter_mainline_focus(project, chapter_index)
     pressure_context = _mainline_pressure_context(project, chapter_index, limit=3200)
     mainline_focus = "\n".join([
         f"本书当前核心方向：{core_motive or '沿用当前项目已确认的故事核心，不另起总目标。'}",
@@ -23069,7 +21985,7 @@ def _build_chapter_ai_context(project, chapter_index, action):
             ("小说圣经", _dedupe_text_lines(project.get("bible", "")) or "暂无", 8000, True),
             ("世界观 / 规则", _dedupe_text_lines(project.get("world_rules", "")) or "暂无", 6000, True),
             ("当前状态快照", memory_sections["当前状态快照"], 18000, True),
-            ("全局紧凑状态目录", memory_sections["全局紧凑状态目录"], LONG_FORM_STATE_DIRECTORY_LIMIT, False),
+            ("全局紧凑状态目录", memory_sections["全局紧凑状态目录"], None, False),
             ("活跃连续性事实", memory_sections["活跃连续性事实"], 80000, True),
             ("近期阶段档案", memory_sections["近期阶段档案"], 18000, True),
             ("前文继承摘要", previous_summary, 15000, True),
@@ -23083,7 +21999,7 @@ def _build_chapter_ai_context(project, chapter_index, action):
             ("小说圣经", _dedupe_text_lines(project.get("bible", "")) or "暂无", 8000, True),
             ("世界观 / 规则", _dedupe_text_lines(project.get("world_rules", "")) or "暂无", 6000, True),
             ("当前状态快照", memory_sections["当前状态快照"], 18000, True),
-            ("全局紧凑状态目录", memory_sections["全局紧凑状态目录"], LONG_FORM_STATE_DIRECTORY_LIMIT, False),
+            ("全局紧凑状态目录", memory_sections["全局紧凑状态目录"], None, False),
             ("活跃连续性事实", memory_sections["活跃连续性事实"], 80000, True),
             ("近期阶段档案", memory_sections["近期阶段档案"], 18000, True),
             ("续写承接点", continuation_text or "暂无", 8000, True),
@@ -23099,7 +22015,9 @@ def _build_chapter_ai_context(project, chapter_index, action):
             3,
             (
                 "AI资料更新与下一章选择索引",
-                _build_long_form_selection_index(project, chapter_index),
+                _build_long_form_selection_index(
+                    project, chapter_index, include_fact_details=False
+                ),
                 52000,
                 False,
             ),
@@ -23152,27 +22070,14 @@ def _build_chapter_ai_context(project, chapter_index, action):
         "正文自然表达边界",
         "信息落地与对白边界",
     }
-    max_context_chars = NOVEL_AI_CONTEXT_LIMIT
     stable_out = []
     dynamic_out = []
     visible_out = []
     stable_prefix_open = True
-    used = 0
     seen_context_lines = set()
     raw_context_titles = {"当前章节", "正文风格参考", "正文自然表达边界"}
     emitted_prose_task = ""
-    style_titles = {title for title, _content, _limit, _keep_tail in style_sections}
-    style_reserve = sum(
-        min(len(content), limit) + len(title) + 8
-        for title, content, limit, _keep_tail in style_sections
-    )
-    for title, content, limit, keep_tail in sections:
-        is_style_section = title in style_titles
-        remaining = max_context_chars - used - (0 if is_style_section else style_reserve)
-        if remaining <= 1200:
-            if is_style_section:
-                break
-            continue
+    for title, content, _section_limit, _keep_tail in sections:
         if title == "正文自然表达边界":
             content = _without_repeated_prose_guidance(content, emitted_prose_task)
         section_content = content if title in raw_context_titles else _dedupe_text_lines(content)
@@ -23191,21 +22096,10 @@ def _build_chapter_ai_context(project, chapter_index, action):
                 if len(key) >= 30:
                     seen_context_lines.add(key)
             section_content = "\n".join(unique_lines).strip()
-        # The summary task places a long JSON contract after its short
-        # fact-grounding rules. Keep the task head when this section is clipped
-        # so the source-of-truth and chapter-ending requirements stay visible.
-        preserve_lines = title not in raw_context_titles and not (
-            title == "本次任务" and action == "summary"
-        )
-        clipped = _clip_context_text(
-            section_content,
-            min(limit, remaining - 64),
-            keep_tail=keep_tail,
-            preserve_lines=preserve_lines,
-        ) or "暂无"
+        full_content = section_content or "暂无"
         if title == "本次任务" and action == "draft":
-            emitted_prose_task = clipped
-        block = f"【{title}】\n{clipped}"
+            emitted_prose_task = full_content
+        block = f"【{title}】\n{full_content}"
         visible_out.append(block)
         if stable_prefix_open and title in stable_titles and action in {
             "draft", "summary", "outline", "script_to_novel", "novel_to_script",
@@ -23215,7 +22109,6 @@ def _build_chapter_ai_context(project, chapter_index, action):
         else:
             stable_prefix_open = False
             dynamic_out.append(block)
-        used += len(block) + 2
     stable_context = "\n\n".join(stable_out)
     dynamic_context = "\n\n".join(dynamic_out)
     return build_cache_context(

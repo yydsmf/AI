@@ -111,7 +111,11 @@ from .novel_storage import (
     unique_project_backup_path,
     unique_project_path,
 )
-from .novel_cache_context import append_cache_dynamic, build_cache_context
+from .novel_cache_context import (
+    NovelRequestContextLimitError,
+    append_cache_dynamic,
+    build_cache_context,
+)
 from .novel_utils import (
     CHAPTER_ANALYSIS_HASH_VERSION,
     IMPORT_TYPE_OPTIONS,
@@ -183,7 +187,7 @@ from .novel_utils import (
     _normalize_framework_analysis,
     _canonical_chapter_plan_event_id,
     _canonical_chapter_plan_stage_id,
-    CHAPTER_EVENT_HANDOFF_GUIDANCE,
+    CHAPTER_PLAN_EVENT_HANDOFF_GUIDANCE,
     _creation_event_catalog,
     _creation_event_fingerprint,
     _normalize_foreshadow_review_observations,
@@ -350,14 +354,6 @@ class QInputDialog(_QtInputDialog):
 
 _SORT_MISSING_ORDER = 10 ** 9
 _CHAPTER_PLAN_BATCH_SIZE = 50
-# Leave room for the chapter-planning system prompt and request envelope.
-# The returned context itself remains below the application's 160,000-char
-# limit even for large existing projects and imported frameworks.
-_CHAPTER_PLAN_CONTEXT_CHAR_BUDGET = NOVEL_AI_CONTEXT_LIMIT - 10000
-_CHAPTER_PLAN_FACT_LIMITS = {
-    "event": 4000, "result": 2000, "preconditions": 1500,
-    "state_delta": 2000, "entry_state": 4000, "exit_state": 4000,
-}
 _CHAPTER_PLAN_BATCH_STATE_VERSION = 3
 
 _CREATIVE_INTENT_FIELDS = (
@@ -2992,8 +2988,7 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
             "context_sections": self._novel_context_section_metrics(context),
             "system_prompt": system_prompt,
             "user_context": context,
-            "sent_user_context": context[:NOVEL_AI_CONTEXT_LIMIT]
-            if len(context) > NOVEL_AI_CONTEXT_LIMIT else "",
+            "sent_user_context": context,
             "partial_output": partial_output,
             "validation_payload": str(validation_payload or ""),
         })
@@ -3037,8 +3032,7 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
             "context_sections": self._novel_context_section_metrics(context),
             "system_prompt": system_prompt,
             "user_context": context,
-            "sent_user_context": context[:NOVEL_AI_CONTEXT_LIMIT]
-            if len(context) > NOVEL_AI_CONTEXT_LIMIT else "",
+            "sent_user_context": context,
             "partial_output": str(output or ""),
         })
 
@@ -4374,7 +4368,6 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
     def _ai_project_snapshot(self):
         volume_opening_handoff = _build_volume_opening_handoff_context(
             self.current_project,
-            total_limit=12000,
         )
         project = _project_without_private_notes(self.current_project)
         if volume_opening_handoff:
@@ -8806,6 +8799,7 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
         return total_count, remaining_count
 
     def _chapter_plan_clip_text(self, value, limit, keep_tail=False):
+        """Normalize planning text while preserving the established field cap."""
         text = str(value or "").replace("\r\n", "\n").replace("\r", "\n").strip()
         if not text or len(text) <= limit:
             return text
@@ -8820,51 +8814,41 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
             return text[:head].rstrip() + marker + text[-tail:].lstrip()
         return text[:available].rstrip() + marker
 
+    @staticmethod
+    def _chapter_plan_full_text(value):
+        """Normalize selected request text without an intermediate length cap."""
+        return str(value or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+
     def _chapter_plan_fact_value(self, value, field):
-        """Preserve structured facts while applying the same cap at every hop."""
-        limit = _CHAPTER_PLAN_FACT_LIMITS[field]
-        if isinstance(value, (dict, list)):
-            text = json.dumps(value, ensure_ascii=False, separators=(",", ":"))
-            if len(text) <= limit:
-                return deepcopy(value)
-            return self._chapter_plan_clip_text(text, limit)
-        return self._chapter_plan_clip_text(value, limit)
+        """Keep structured planning facts intact in request context."""
+        return deepcopy(value)
 
     def _chapter_plan_records(
         self,
         items,
         fields,
-        max_items,
         field_limit=500,
         keep_tail_fields=None,
-        total_limit=None,
-        minimal_fields=None,
     ):
+        """Project selected entity records with their established field caps."""
         keep_tail_fields = set(keep_tail_fields or [])
         records = []
-        for item in (items if isinstance(items, list) else [])[:max_items]:
+        for item in items if isinstance(items, list) else []:
             if not isinstance(item, dict):
                 continue
             record = {}
             for field in fields:
-                value = item.get(field, "")
-                if isinstance(value, list):
-                    record[field] = _normalize_name_list(value)
-                else:
-                    record[field] = self._chapter_plan_clip_text(value, field_limit, field in keep_tail_fields)
+                if field in item:
+                    value = item[field]
+                    if isinstance(value, list):
+                        record[field] = _normalize_name_list(value)
+                    elif isinstance(value, dict):
+                        record[field] = deepcopy(value)
+                    else:
+                        record[field] = self._chapter_plan_clip_text(
+                            value, field_limit, field in keep_tail_fields
+                        )
             records.append(record)
-        if total_limit is not None:
-            limits = {field: field_limit for field in fields}
-            for field in keep_tail_fields:
-                if field in limits:
-                    limits[field] = field_limit
-            records = _compact_volume_handoff_records(
-                records,
-                tuple(fields),
-                limits,
-                max(1000, int(total_limit or 0)),
-                minimal_fields=tuple(minimal_fields or ("name",)),
-            )
         return records
 
     @staticmethod
@@ -8913,697 +8897,81 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
             scoped.append(row)
         return scoped
 
-    def _chapter_plan_compact_reference_context(self, reference, total_limit, master=False):
-        """Keep source-framework constraints structured when a plan is large."""
-        reference = deepcopy(reference if isinstance(reference, dict) else {})
-        total_limit = max(6000, int(total_limit or 0))
+    def _chapter_plan_compact_reference_context(self, reference, master=False):
+        """Keep imported constraints intact; only the outer budget may reject them."""
+        return deepcopy(reference if isinstance(reference, dict) else {})
 
-        def size():
-            return len(json.dumps(reference, ensure_ascii=False, separators=(",", ":")))
+    def _chapter_plan_compact_batch_continuity(self, value):
+        """Preserve the business-selected continuity payload without size tiers."""
+        return deepcopy(value if isinstance(value, dict) else {})
 
-        if size() <= total_limit:
-            return reference
-        reference["usage"] = self._chapter_plan_clip_text(reference.get("usage", ""), 1000)
-        reference["summary"] = self._chapter_plan_clip_text(reference.get("summary", ""), 2600, keep_tail=True)
-        stage_index = reference.get("stage_index", [])
-        reference["stage_index"] = _compact_volume_handoff_records(
-            stage_index,
-            ("id", "name", "start_chapter", "end_chapter"),
-            {"id": 40, "name": 90, "start_chapter": 20, "end_chapter": 20},
-            5000,
-            minimal_fields=("id", "name", "start_chapter", "end_chapter"),
-        )
-        chapters = reference.get("chapters", [])
-        if isinstance(chapters, list) and chapters:
-            if master and reference.get("stages"):
-                reference["chapter_index"] = _compact_volume_handoff_records(
-                    chapters,
-                    ("index", "title", "narrative_stage"),
-                    {"index": 20, "title": 80, "narrative_stage": 80},
-                    9000,
-                    minimal_fields=("index", "title"),
-                )
-                reference.pop("chapters", None)
-            else:
-                reference["chapters"] = _compact_volume_handoff_records(
-                    chapters,
-                    (
-                        "index", "title", "target_words", "narrative_stage",
-                        "outline", "characters", "ending_hook", "source_event_ids",
-                    ),
-                    {
-                        "index": 20, "title": 80, "target_words": 40, "narrative_stage": 80,
-                        "outline": 420, "ending_hook": 100,
-                    },
-                    max(8000, total_limit // 3),
-                    minimal_fields=("index", "title", "outline"),
-                )
+    def _chapter_plan_unbounded_context(self, instruction_prefix, payload, context_mode="master"):
+        """Serialize the already-selected planning payload without a category cap.
 
-        stages = reference.get("stages", [])
-        stages = stages if isinstance(stages, list) else []
-        event_count = sum(
-            len(item.get("events", []))
-            for item in stages if isinstance(item, dict) and isinstance(item.get("events", []), list)
-        )
-
-        def compact_stages(event_limit):
-            compacted = []
-            for item in stages:
-                if not isinstance(item, dict):
-                    continue
-                row = {
-                    "id": self._chapter_plan_clip_text(item.get("id", ""), 40),
-                    "name": self._chapter_plan_clip_text(item.get("name", ""), 100),
-                    "summary": self._chapter_plan_clip_text(item.get("summary", ""), 1500),
-                    "start_chapter": item.get("start_chapter", 0),
-                    "end_chapter": item.get("end_chapter", 0),
-                }
-                events = []
-                for event in item.get("events", []) if isinstance(item.get("events", []), list) else []:
-                    if not isinstance(event, dict):
-                        continue
-                    event_id = self._chapter_plan_clip_text(
-                        _canonical_chapter_plan_event_id(event.get("id", "")),
-                        40,
-                    )
-                    event_text = self._chapter_plan_clip_text(event.get("text", ""), event_limit)
-                    if event_id and event_text:
-                        events.append({
-                            "id": event_id,
-                            "order": event.get("order", 0),
-                            "text": event_text,
-                        })
-                if events:
-                    row["events"] = events
-                compacted.append(row)
-            return compacted
-
-        if stages:
-            base_event_limit = max(80, min(280, (max(6000, total_limit // 2) // max(1, event_count)) - 40))
-            for scale in (1.0, 0.7, 0.45, 0.25):
-                reference["stages"] = compact_stages(max(60, int(base_event_limit * scale)))
-                if size() <= total_limit:
-                    return reference
-            if master:
-                # The planning-foundation context only needs stage borders and
-                # broad constraints here. Each batch later receives its own
-                # fully scoped event range.
-                reference.pop("stages", None)
-            else:
-                reference["stages"] = compact_stages(60)
-
-        if size() > total_limit and isinstance(reference.get("chapters"), list):
-            reference["chapters"] = _compact_volume_handoff_records(
-                reference.get("chapters", []),
-                ("index", "title", "outline", "source_event_ids"),
-                {"index": 20, "title": 70, "outline": 100},
-                max(4000, total_limit // 4),
-                minimal_fields=("index", "title"),
-            )
-        return reference
-
-    def _chapter_plan_compact_batch_continuity(self, value, total_limit=26000):
-        """Keep batch-to-batch continuity useful without letting its ledger bypass the request cap."""
-        source = deepcopy(value if isinstance(value, dict) else {})
-        total_limit = max(3000, int(total_limit or 0))
-
-        def clipped_list(items, item_limit, list_limit):
-            rows = []
-            for item in items if isinstance(items, list) else []:
-                text = self._chapter_plan_clip_text(item, item_limit)
-                if text:
-                    rows.append(text)
-            if not rows:
-                return []
-            return _compact_volume_handoff_records(
-                [{"text": text} for text in rows],
-                ("text",),
-                {"text": item_limit},
-                max(1000, int(list_limit or 0)),
-                minimal_fields=("text",),
-            )
-
-        def build(scale):
-            result = {}
-            absolute_range = source.get("required_absolute_range", [])
-            if isinstance(absolute_range, list) and len(absolute_range) >= 2:
-                result["required_absolute_range"] = deepcopy(absolute_range[:2])
-
-            locked_schedule = source.get("locked_node_schedule", {})
-            if isinstance(locked_schedule, dict):
-                nodes = []
-                for item in locked_schedule.get("nodes", []):
-                    if not isinstance(item, dict):
-                        continue
-                    try:
-                        node_index = int(item.get("n", 0) or 0)
-                        node_range = item.get("range", [])
-                        start = int(node_range[0])
-                        end = int(node_range[1])
-                    except (TypeError, ValueError, IndexError):
-                        continue
-                    if node_index > 0 and start > 0 and end >= start:
-                        nodes.append({
-                            "n": node_index,
-                            "id": _canonical_chapter_plan_event_id(item.get("id", "")),
-                            "range": [start, end],
-                        })
-                if nodes:
-                    result["locked_node_schedule"] = {
-                        "stage_id": str(locked_schedule.get("stage_id", "") or "").strip(),
-                        "range": deepcopy(locked_schedule.get("range", [])[:2]),
-                        "stage_is_final": bool(locked_schedule.get("stage_is_final", False)),
-                        "nodes": nodes,
-                    }
-
-            handoff = source.get("event_handoff", {})
-            if isinstance(handoff, dict):
-                compact_handoff = {
-                    "last_consumed_event_order": deepcopy(
-                        handoff.get("last_consumed_event_order", {})
-                    ),
-                    "usage": handoff.get("usage", ""),
-                }
-                for key, fields, limit in (
-                    (
-                        "completed_events",
-                        ("id", "chapters"),
-                        max(1400, int(total_limit * 0.10)),
-                    ),
-                    (
-                        "active_events",
-                        ("id", "order", "chapters", "status"),
-                        max(1800, int(total_limit * 0.14)),
-                    ),
-                ):
-                    rows = []
-                    for item in handoff.get(key, []) if isinstance(handoff.get(key), list) else []:
-                        if not isinstance(item, dict):
-                            continue
-                        row = {}
-                        for field in fields:
-                            value = item.get(field, "")
-                            if isinstance(value, (dict, list)):
-                                row[field] = deepcopy(value)
-                            else:
-                                row[field] = self._chapter_plan_clip_text(
-                                    value, max(80, int(650 * scale))
-                                )
-                        rows.append(row)
-                    if rows:
-                        compact_handoff[key] = rows
-                if compact_handoff.get("completed_events") or compact_handoff.get("active_events"):
-                    result["event_handoff"] = compact_handoff
-
-            master = source.get("master_plan", {})
-            if isinstance(master, dict):
-                compact_master = {}
-                for key, limit in (
-                    ("summary", 2600),
-                    ("core_motive", 1400),
-                    ("ending_promise", 1200),
-                    ("global_hard_boundaries", 1200),
-                ):
-                    text = self._chapter_plan_clip_text(master.get(key, ""), max(120, int(limit * scale)))
-                    if text:
-                        compact_master[key] = text
-                master_fields = (
-                    ("name", "start_chapter", "end_chapter", "source_stage",
-                     "dominant_line")
-                    if str(master.get("source", "") or "").strip() == "creation_wizard"
-                    else (
-                        "name", "start_chapter", "end_chapter", "macro_phase", "source_stage",
-                        "dominant_line", "relationship_goal", "end_state", "supporting_lines",
-                        "goal", "main_conflict", "turning_points", "reader_payoff",
-                        "emotional_arc", "pacing_pattern", "exposition_compression",
-                        "variation_plan", "investigation_scope", "forbidden",
-                    )
-                )
-                master_limits = (
-                    {
-                        "name": 80, "start_chapter": 20, "end_chapter": 20,
-                        "source_stage": 80, "dominant_line": max(50, int(180 * scale)),
-                    }
-                    if str(master.get("source", "") or "").strip() == "creation_wizard"
-                    else {
-                        "name": 80, "start_chapter": 20, "end_chapter": 20, "macro_phase": 60,
-                        "source_stage": 80, "dominant_line": max(50, int(180 * scale)),
-                        "relationship_goal": max(40, int(140 * scale)), "end_state": max(40, int(140 * scale)),
-                        "supporting_lines": max(40, int(120 * scale)),
-                        "goal": max(40, int(120 * scale)), "main_conflict": max(40, int(120 * scale)),
-                        "turning_points": max(40, int(120 * scale)), "reader_payoff": max(40, int(100 * scale)),
-                        "emotional_arc": max(40, int(100 * scale)), "pacing_pattern": max(40, int(100 * scale)),
-                        "exposition_compression": max(40, int(100 * scale)), "variation_plan": max(40, int(100 * scale)),
-                        "investigation_scope": max(40, int(100 * scale)), "forbidden": max(40, int(100 * scale)),
-                    }
-                )
-                arcs = _compact_volume_handoff_records(
-                    master.get("arcs", []),
-                    master_fields,
-                    master_limits,
-                    max(1200, int(total_limit * 0.34)),
-                    minimal_fields=("name", "start_chapter", "end_chapter"),
-                )
-                if arcs:
-                    compact_master["arcs"] = arcs
-                if compact_master:
-                    result["master_plan"] = compact_master
-
-            ledger = _compact_volume_handoff_records(
-                source.get("planned_chapter_ledger", []),
-                (
-                    "index", "title", "characters", "stage_id", "source_event_ids",
-                ),
-                {
-                    "index": 20, "title": 70,
-                },
-                # Chapter number + title are the cross-batch identity index.
-                # Keep a floor for that pair so a later compression tier does
-                # not silently turn a 250-chapter ledger into title-only rows.
-                max(12000, int(total_limit * 0.31)),
-                minimal_fields=("index", "title"),
-            )
-            if ledger:
-                result["planned_chapter_ledger"] = ledger
-
-            tail = _compact_volume_handoff_records(
-                source.get("previous_batch_tail", []),
-                (
-                    "index", "title", "outline", "characters", "stage_id", "source_event_ids",
-                ),
-                {
-                    "index": 20, "title": 80, "outline": max(120, int(2000 * scale)),
-                },
-                max(1200, int(total_limit * 0.24)),
-                minimal_fields=("index", "title", "outline"),
-            )
-            if tail:
-                result["previous_batch_tail"] = tail
-
-            rules = clipped_list(source.get("rules", []), max(80, int(360 * scale)), max(1000, int(total_limit * 0.08)))
-            if rules:
-                result["rules"] = [item.get("text", "") for item in rules if isinstance(item, dict) and item.get("text")]
-            return result
-
-        for scale in (1.0, 0.7, 0.45, 0.25):
-            result = build(scale)
-            if len(json.dumps(result, ensure_ascii=False, separators=(",", ":"))) <= total_limit:
-                return result
-
-        # This final tier is only for damaged or unusually verbose saved state.
-        # It keeps the current batch range, stage map, compact historical ledger,
-        # and immediate handoff rather than slicing a JSON string mid-record.
-        result = build(0.16)
-        result["planned_chapter_ledger"] = _compact_volume_handoff_records(
-            result.get("planned_chapter_ledger", []),
-            ("index", "title", "characters", "stage_id", "source_event_ids"),
-            {"index": 20, "title": 48},
-            max(1000, int(total_limit * 0.30)),
-            minimal_fields=("index", "title"),
-        )
-        result["previous_batch_tail"] = _compact_volume_handoff_records(
-            result.get("previous_batch_tail", []),
-            ("index", "title", "outline", "characters", "stage_id", "source_event_ids"),
-            {"index": 20, "title": 55, "outline": 180},
-            max(1000, int(total_limit * 0.25)),
-            minimal_fields=("index", "title", "outline"),
-        )
-        return result
-
-    def _chapter_plan_bounded_context(self, instruction_prefix, payload, context_mode="master"):
-        """Return a valid, priority-ordered plan request under the shared cap."""
+        The payload builder above remains responsible for business projection
+        (batch range, stage/event identity, related records and field order).
+        Character budgets belong only to the final provider payload gate.
+        """
         self._chapter_plan_cache_context = ""
         payload = deepcopy(payload if isinstance(payload, dict) else {})
-        budget = _CHAPTER_PLAN_CONTEXT_CHAR_BUDGET
-        if context_mode == "batch":
-            from .workers import NovelChapterPlanWorker as PromptWorker, _with_novel_language_guidance
-            target = payload.get("target", {})
-            continuity = payload.get("batch_continuity", {})
-            # Include the actual system prompt, slot table and language wrapper.
-            probe = PromptWorker(
-                "", "", "", "", target.get("target_words", 0),
-                target.get("average_chapter_words", 0),
-                target.get("requested_new_chapters", 1),
-                target.get("estimated_total_chapters", 1),
-                target.get("existing_chapter_count", 0),
-                creation_wizard_mode=bool(payload.get("wizard_framework")),
-                locked_node_schedule=continuity.get("locked_node_schedule", {}),
-                has_explicit_power_levels=project_has_explicit_power_levels(
-                    getattr(self, "current_project", {})
-                ),
-            )
-            system_size = len(_with_novel_language_guidance(probe._analysis_prompt()))
-            budget = min(budget, NOVEL_AI_CONTEXT_LIMIT - system_size - 2000)
-
-        def render():
-            stable_keys = (
-                "task",
-                "planning_contract",
-                "meta",
-                "narrative_strategy_profile",
-                "mainline_pressure_curve",
-                "project_materials",
-                "characters",
-                "settings",
-                "foreshadow_catalog",
-                "entity_naming_guidance",
-                "terminal_contract",
-            )
-            if context_mode != "batch":
-                stable_keys += (
-                    "creative_intent_contract",
-                    "wizard_framework",
-                    "cross_volume_continuity",
-                    "framework_analysis",
-                    "original_framework_text",
-                )
-            stable_payload = {
-                key: deepcopy(payload[key])
-                for key in stable_keys
-                if key in payload
-            }
-            dynamic_payload = {
-                key: deepcopy(value)
-                for key, value in payload.items()
-                if key not in stable_keys
-            }
-            stable_text = str(instruction_prefix or "") + "\n" + json.dumps(
-                stable_payload,
-                ensure_ascii=False,
-                separators=(",", ": "),
-            )
-            dynamic_text = json.dumps(
-                dynamic_payload,
-                ensure_ascii=False,
-                separators=(",", ": "),
-            ) if dynamic_payload else ""
-            # Keep the marked envelope for the API adapter, but return the
-            # original single JSON context to callers and tests.  Cache
-            # boundaries are transport metadata, not part of the business
-            # context consumed by the chapter-planning code.
-            self._chapter_plan_cache_context = build_cache_context(
-                stable_text,
-                dynamic_text,
-            )
-            return str(instruction_prefix or "") + "\n" + json.dumps(
-                payload,
-                ensure_ascii=False,
-                separators=(",", ": "),
-            )
-
-        batch_mode = context_mode == "batch"
-        if batch_mode and isinstance(payload.get("batch_continuity"), dict):
-            payload["batch_continuity"] = self._chapter_plan_compact_batch_continuity(
-                payload["batch_continuity"],
-                budget,
-            )
-
-        context = render()
-        if len(context) <= budget:
-            return context
-
-        materials = payload.get("project_materials", {})
-        materials = materials if isinstance(materials, dict) else {}
-        material_limit = 2600 if batch_mode else 3200
-        for key in ("bible", "world_rules", "timeline", "summary"):
-            materials[key] = self._chapter_plan_clip_text(materials.get(key, ""), material_limit, keep_tail=key in {"timeline", "summary"})
-        payload["project_materials"] = materials
-        if not batch_mode and isinstance(payload.get("wizard_framework"), dict):
-            payload["wizard_framework"] = self._chapter_plan_compact_creation_framework_context(
-                payload["wizard_framework"],
-                12000 if batch_mode else 18000,
-            )
-        payload["characters"] = _compact_volume_handoff_records(
-            payload.get("characters", []),
-            ("name", "role", "goal", "secret", "personality", "voice", "notes"),
-            {"name": 80, "role": 90, "goal": 130, "secret": 130, "personality": 100, "voice": 100, "notes": 120},
-            10000 if batch_mode else 14000,
-            minimal_fields=("name", "role", "goal"),
+        stable_keys = (
+            "task",
+            "planning_contract",
+            "meta",
+            "narrative_strategy_profile",
+            "mainline_pressure_curve",
+            "project_materials",
+            "characters",
+            "settings",
+            "foreshadow_catalog",
+            "entity_naming_guidance",
+            "terminal_contract",
         )
-        payload["settings"] = _compact_volume_handoff_records(
-            payload.get("settings", []),
-            ("name", "type", "description"),
-            {"name": 90, "type": 40, "description": 160},
-            12000 if batch_mode else 16000,
-            minimal_fields=("name", "type"),
-        )
-        payload["foreshadows"] = _compact_volume_handoff_records(
-            payload.get("foreshadows", []),
-            (
-                "name", "type", "status", "setup_chapter", "payoff_chapter",
-                "description", "revealed", "remaining_secret",
-            ),
-            {
-                "name": 90, "type": 40, "status": 30,
-                "setup_chapter": 40, "payoff_chapter": 40,
-                "description": 220, "revealed": 160, "remaining_secret": 160,
-            },
-            9000 if batch_mode else 12000,
-            minimal_fields=("name", "type", "description"),
-        )
-        if isinstance(payload.get("imported_chapter_plan_reference"), dict):
-            payload["imported_chapter_plan_reference"] = self._chapter_plan_compact_reference_context(
-                payload["imported_chapter_plan_reference"],
-                18000 if batch_mode else 30000,
-                master=not batch_mode,
+        if context_mode != "batch":
+            stable_keys += (
+                "creative_intent_contract",
+                "wizard_framework",
+                "cross_volume_continuity",
+                "framework_analysis",
+                "original_framework_text",
             )
-        if batch_mode and isinstance(payload.get("batch_continuity"), dict):
-            payload["batch_continuity"] = self._chapter_plan_compact_batch_continuity(
-                payload["batch_continuity"],
-                32000,
-            )
-        context = render()
-        if len(context) <= budget:
-            return context
-
-        existing = payload.get("existing_chapters", [])
-        if isinstance(existing, list):
-            # 批次模式：保持完整的 existing_chapters，只压缩字段长度
-            # 非批次模式：截断为最后6章
-            truncated_existing = existing if batch_mode else existing[-6:]
-            # 批次模式使用更大的 total_limit 防止采样截断
-            second_tier_limit = 50000 if batch_mode else 9000
-            payload["existing_chapters"] = _compact_volume_handoff_records(
-                truncated_existing,
-                ("index", "title", "status", "target_words", "outline", "summary", "key_facts", "linked_characters", "body_tail"),
-                {"index": 20, "title": 80, "status": 40, "target_words": 30, "outline": 360, "summary": 240, "key_facts": 260, "body_tail": 240},
-                second_tier_limit,
-                minimal_fields=("index", "title", "summary"),
-            )
-        profile = payload.get("narrative_strategy_profile", {})
-        profile_text = json.dumps(profile, ensure_ascii=False, indent=2)
-        if len(profile_text) > 5000:
-            payload["narrative_strategy_profile"] = {
-                "compressed_profile": self._chapter_plan_clip_text(profile_text, 5000, keep_tail=True)
-            }
-        if batch_mode and isinstance(payload.get("batch_continuity"), dict):
-            payload["batch_continuity"] = self._chapter_plan_compact_batch_continuity(
-                payload["batch_continuity"],
-                22000,
-            )
-        context = render()
-        if len(context) <= budget:
-            return context
-
-        # The final tier preserves the global planning contract and stage map,
-        # then sacrifices old supporting detail before a request can overrun.
-        for key in ("bible", "world_rules", "timeline", "summary"):
-            payload["project_materials"][key] = self._chapter_plan_clip_text(
-                payload["project_materials"].get(key, ""),
-                1600,
-                keep_tail=key in {"timeline", "summary"},
-            )
-        if not batch_mode and isinstance(payload.get("wizard_framework"), dict):
-            payload["wizard_framework"] = self._chapter_plan_compact_creation_framework_context(
-                payload["wizard_framework"],
-                7000 if batch_mode else 11000,
-            )
-        payload["characters"] = _compact_volume_handoff_records(
-            payload.get("characters", []),
-            ("name", "role", "goal"),
-            {"name": 70, "role": 70, "goal": 80},
-            6000,
-            minimal_fields=("name", "role"),
-        )
-        payload["settings"] = _compact_volume_handoff_records(
-            payload.get("settings", []),
-            ("name", "type", "description"),
-            {"name": 70, "type": 30, "description": 80},
-            8000,
-            minimal_fields=("name", "type"),
-        )
-        payload["foreshadows"] = _compact_volume_handoff_records(
-            payload.get("foreshadows", []),
-            ("name", "type", "status", "description", "revealed", "remaining_secret"),
-            {"name": 70, "type": 30, "status": 24, "description": 110, "revealed": 80, "remaining_secret": 80},
-            5000 if batch_mode else 7000,
-            minimal_fields=("name", "description"),
-        )
-        if isinstance(payload.get("imported_chapter_plan_reference"), dict):
-            payload["imported_chapter_plan_reference"] = self._chapter_plan_compact_reference_context(
-                payload["imported_chapter_plan_reference"],
-                12000,
-                master=not batch_mode,
-            )
-        if batch_mode and isinstance(payload.get("batch_continuity"), dict):
-            payload["batch_continuity"] = self._chapter_plan_compact_batch_continuity(
-                payload["batch_continuity"],
-                12000,
-            )
-        context = render()
-        if len(context) <= budget:
-            return context
-
-        # The request must have a hard upper bound. This emergency envelope is
-        # deliberately structured: it retains planning rules and current-batch
-        # continuity while reducing supporting archives, instead of truncating
-        # serialized JSON in the middle of a record.
-        payload["project_materials"] = {
-            key: self._chapter_plan_clip_text(
-                payload.get("project_materials", {}).get(key, ""),
-                800,
-                keep_tail=key in {"timeline", "summary"},
-            )
-            for key in ("bible", "world_rules", "timeline", "summary")
+        stable_payload = {
+            key: deepcopy(payload[key])
+            for key in stable_keys
+            if key in payload
         }
-        if not batch_mode and isinstance(payload.get("wizard_framework"), dict):
-            payload["wizard_framework"] = self._chapter_plan_compact_creation_framework_context(
-                payload["wizard_framework"],
-                4000,
-            )
-        payload["characters"] = _compact_volume_handoff_records(
-            payload.get("characters", []),
-            ("name", "role", "goal"),
-            {"name": 60, "role": 60, "goal": 70},
-            3000,
-            minimal_fields=("name", "role"),
-        )
-        payload["settings"] = _compact_volume_handoff_records(
-            payload.get("settings", []),
-            ("name", "type", "description"),
-            {"name": 60, "type": 30, "description": 60},
-            4000,
-            minimal_fields=("name", "type"),
-        )
-        payload["foreshadows"] = _compact_volume_handoff_records(
-            payload.get("foreshadows", []),
-            ("name", "type", "description"),
-            {"name": 60, "type": 24, "description": 80},
-            2600,
-            minimal_fields=("name",),
-        )
-        payload.pop("existing_chapter_index", None)
-        if isinstance(payload.get("existing_chapters"), list):
-            # 批次模式：保持完整章节，进一步压缩字段
-            # 非批次模式：只保留最后3章
-            existing_for_final_tier = payload["existing_chapters"] if batch_mode else payload["existing_chapters"][-3:]
-            # 批次模式使用更大的 total_limit 防止采样截断
-            final_tier_limit = 30000 if batch_mode else 2500
-            payload["existing_chapters"] = _compact_volume_handoff_records(
-                existing_for_final_tier,
-                ("index", "title", "summary", "key_facts", "body_tail"),
-                {"index": 20, "title": 70, "summary": 180, "key_facts": 180, "body_tail": 160},
-                final_tier_limit,
-                minimal_fields=("index", "title", "summary"),
-            )
-        if isinstance(payload.get("imported_chapter_plan_reference"), dict):
-            payload["imported_chapter_plan_reference"] = self._chapter_plan_compact_reference_context(
-                payload["imported_chapter_plan_reference"],
-                7000,
-                master=not batch_mode,
-            )
-        profile = payload.get("narrative_strategy_profile", {})
-        if isinstance(profile, dict):
-            profile_text = json.dumps(profile, ensure_ascii=False, indent=2)
-            payload["narrative_strategy_profile"] = {
-                "compressed_profile": self._chapter_plan_clip_text(profile_text, 2400, keep_tail=True)
-            }
-        if batch_mode and isinstance(payload.get("batch_continuity"), dict):
-            payload["batch_continuity"] = self._chapter_plan_compact_batch_continuity(
-                payload["batch_continuity"],
-                7000,
-            )
-        context = render()
-        if len(context) <= budget:
-            return context
-
-        # Pathological saved projects may still exceed the global envelope.
-        # Keep the current range, stage map and immediate handoff, then remove
-        # older supporting detail in a deterministic final tier.
-        payload["project_materials"] = {
-            key: self._chapter_plan_clip_text(
-                payload.get("project_materials", {}).get(key, ""),
-                400,
-                keep_tail=key in {"timeline", "summary"},
-            )
-            for key in ("bible", "world_rules", "timeline", "summary")
+        dynamic_payload = {
+            key: deepcopy(value)
+            for key, value in payload.items()
+            if key not in stable_keys
         }
-        if not batch_mode and isinstance(payload.get("wizard_framework"), dict):
-            payload["wizard_framework"] = self._chapter_plan_compact_creation_framework_context(
-                payload["wizard_framework"],
-                2400,
-            )
-        payload["characters"] = _compact_volume_handoff_records(
-            payload.get("characters", []),
-            ("name", "role"),
-            {"name": 50, "role": 50},
-            1500,
-            minimal_fields=("name",),
+        stable_text = str(instruction_prefix or "") + "\n" + json.dumps(
+            stable_payload,
+            ensure_ascii=False,
+            separators=(",", ": "),
         )
-        payload["settings"] = _compact_volume_handoff_records(
-            payload.get("settings", []),
-            ("name", "type"),
-            {"name": 50, "type": 24},
-            2000,
-            minimal_fields=("name",),
+        dynamic_text = json.dumps(
+            dynamic_payload,
+            ensure_ascii=False,
+            separators=(",", ": "),
+        ) if dynamic_payload else ""
+        self._chapter_plan_cache_context = build_cache_context(
+            stable_text,
+            dynamic_text,
         )
-        payload["foreshadows"] = _compact_volume_handoff_records(
-            payload.get("foreshadows", []),
-            ("name", "type"),
-            {"name": 50, "type": 24},
-            1200,
-            minimal_fields=("name",),
+        return str(instruction_prefix or "") + "\n" + json.dumps(
+            payload,
+            ensure_ascii=False,
+            separators=(",", ": "),
         )
-        payload.pop("existing_chapter_index", None)
-        payload.pop("existing_chapters", None)
-        if isinstance(payload.get("imported_chapter_plan_reference"), dict):
-            payload["imported_chapter_plan_reference"] = self._chapter_plan_compact_reference_context(
-                payload["imported_chapter_plan_reference"],
-                4000,
-                master=not batch_mode,
-            )
-        if batch_mode and isinstance(payload.get("batch_continuity"), dict):
-            payload["batch_continuity"] = self._chapter_plan_compact_batch_continuity(
-                payload["batch_continuity"],
-                3500,
-            )
-        context = render()
-        if len(context) <= budget:
-            return context
-        # Only after supporting archives have yielded their budget, shorten
-        # current facts without dropping event identity or causal fields.
-        original_framework = deepcopy(payload.get("wizard_framework", {}))
-        for scale in (0.7, 0.4, 0.2, 0.1):
-            framework = deepcopy(original_framework)
-            for stage in framework.get("stage_plan", []):
-                for field in ("entry_state", "exit_state"):
-                    value = stage.get(field, "")
-                    if isinstance(value, (dict, list)):
-                        value = json.dumps(value, ensure_ascii=False, separators=(",", ":"))
-                    stage[field] = self._chapter_plan_clip_text(value, int(4000 * scale))
-                for event in stage.get("ordered_events", []):
-                    for field in ("event", "result", "preconditions", "state_delta"):
-                        value = event.get(field, "")
-                        if isinstance(value, (dict, list)):
-                            value = json.dumps(value, ensure_ascii=False, separators=(",", ":"))
-                        event[field] = self._chapter_plan_clip_text(
-                            value, max(80, int(_CHAPTER_PLAN_FACT_LIMITS[field] * scale))
-                        )
-            payload["wizard_framework"] = framework
-            context = render()
-            if len(context) <= budget:
-                return context
-        raise ValueError("章节规划的必要事实超过上下文预算，请缩小当前批次或精简异常资料后重试。")
+
+    def _chapter_plan_bounded_context(self, instruction_prefix, payload, context_mode="master"):
+        """Compatibility wrapper; the final request owns the sole context cap."""
+        return self._chapter_plan_unbounded_context(
+            instruction_prefix,
+            payload,
+            context_mode=context_mode,
+        )
 
     def _chapter_plan_reference_context(
         self,
@@ -9637,7 +9005,11 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
         chapters = []
         items = reference.get("chapters", [])
         items = items if isinstance(items, list) else []
-        for fallback_index, item in enumerate(items[:1000], 1):
+        # Do not apply a chapter-count or field-length cap here.  This helper
+        # runs before the global request budget is known; any cap at this hop
+        # permanently removes source-framework facts even when the request
+        # would fit.  The bounded-context builder is the only budget owner.
+        for fallback_index, item in enumerate(items, 1):
             if not isinstance(item, dict):
                 continue
             try:
@@ -9649,15 +9021,15 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
             if end_index is not None and item_index > int(end_index):
                 continue
             record = {
-                "index": self._chapter_plan_clip_text(item_index, 20),
-                "title": self._chapter_plan_clip_text(item.get("title", ""), 80),
-                "target_words": self._chapter_plan_clip_text(item.get("target_words", ""), 40),
-                "narrative_stage": self._chapter_plan_clip_text(item.get("narrative_stage", ""), 80),
+                "index": item_index,
+                "title": self._chapter_plan_full_text(item.get("title", "")),
+                "target_words": self._chapter_plan_full_text(item.get("target_words", "")),
+                "narrative_stage": self._chapter_plan_full_text(item.get("narrative_stage", "")),
                 # Do not send imported prose back to AI during semantic reuse.
                 # The local source remains available to the application.
-                "outline": "" if semantic_outline_mode == "reuse" else self._chapter_plan_clip_text(item.get("outline", ""), 1000),
+                "outline": "" if semantic_outline_mode == "reuse" else self._chapter_plan_full_text(item.get("outline", "")),
                 "characters": _normalize_name_list(item.get("characters", [])),
-                "ending_hook": self._chapter_plan_clip_text(item.get("ending_hook", ""), 240),
+                "ending_hook": self._chapter_plan_full_text(item.get("ending_hook", "")),
                 "source_event_ids": [
                     _canonical_chapter_plan_event_id(value)
                     for value in _normalize_name_list(item.get("source_event_ids", []))
@@ -9680,7 +9052,7 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
                 continue
             stage_index.append({
                 "id": str(item.get("id", "") or "").strip().upper(),
-                "name": self._chapter_plan_clip_text(item.get("name", ""), 120),
+                "name": self._chapter_plan_full_text(item.get("name", "")),
                 "start_chapter": stage_start,
                 "end_chapter": stage_end,
             })
@@ -9693,8 +9065,8 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
                 if not isinstance(event, dict):
                     continue
                 event_id = _canonical_chapter_plan_event_id(event.get("id", ""))
-                event_text = self._chapter_plan_clip_text(event.get("text", ""), 600)
-                if not event_id or not event_text:
+                event_text = self._chapter_plan_full_text(event.get("text", ""))
+                if not event_id:
                     continue
                 try:
                     event_order = int(event.get("order", len(events) + 1) or len(events) + 1)
@@ -9707,8 +9079,8 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
             if events and str(reference.get("source", "") or "") != "local_framework_parser":
                 stages.append({
                     "id": _canonical_chapter_plan_stage_id(item.get("id", "")),
-                    "name": self._chapter_plan_clip_text(item.get("name", ""), 120),
-                    "summary": self._chapter_plan_clip_text(item.get("summary", ""), 1500),
+                    "name": self._chapter_plan_full_text(item.get("name", "")),
+                    "summary": self._chapter_plan_full_text(item.get("summary", "")),
                     "start_chapter": stage_start,
                     "end_chapter": stage_end,
                     "events": events,
@@ -9722,7 +9094,7 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
                     "end_chapter": stage_end,
                     "events": [],
                 })
-        summary = self._chapter_plan_clip_text(reference.get("summary", ""), 5000)
+        summary = self._chapter_plan_full_text(reference.get("summary", ""))
         result = {
             "usage": (
                 "chapters是用户明确给出的章节级约束，必须按绝对章号继承。"
@@ -9949,116 +9321,90 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
         premise = premise if isinstance(premise, dict) else {}
         premise_context = {}
         for key, value in premise.items():
-            # The first step supplies a title/synopsis seed and one compact
-            # core-motive anchor. Historical premise planning fields remain
-            # excluded from chapter planning.
             if str(key) not in {"title", "synopsis", "core_motive"}:
                 continue
             if isinstance(value, (str, int, float, bool)):
-                text = self._chapter_plan_clip_text(value, 1800)
+                text = self._chapter_plan_full_text(value)
                 if text:
                     premise_context[str(key)] = text
             elif isinstance(value, list):
                 values = [
-                    self._chapter_plan_clip_text(item, 800)
+                    self._chapter_plan_full_text(item)
                     for item in value
                     if str(item or "").strip()
                 ]
                 if values:
-                    premise_context[str(key)] = values[:40]
+                    premise_context[str(key)] = values
 
-        def compact_records(items, fields, item_limit=900, total_limit=10000):
+        def copy_records(items):
+            """Keep all confirmed records without an input-context cap."""
             rows = []
-            used = 0
             for item in items if isinstance(items, list) else []:
                 if not isinstance(item, dict):
                     continue
                 row = {}
-                for key in fields:
-                    value = item.get(key, "")
+                for key, value in item.items():
+                    if value in (None, "", [], {}):
+                        continue
                     if isinstance(value, list):
                         value = [
-                            self._chapter_plan_clip_text(entry, 320)
-                            for entry in value if str(entry or "").strip()
-                        ][:24]
+                            deepcopy(entry)
+                            for entry in value
+                            if str(entry or "").strip()
+                        ]
                     elif isinstance(value, dict):
-                        value = self._chapter_plan_clip_text(
-                            json.dumps(value, ensure_ascii=False, separators=(",", ":")),
-                            item_limit,
-                        )
+                        value = deepcopy(value)
                     else:
-                        value = self._chapter_plan_clip_text(value, item_limit)
+                        value = self._chapter_plan_full_text(value)
                     if value not in (None, "", [], {}):
                         row[key] = value
-                if not row:
-                    continue
-                row_cost = len(json.dumps(row, ensure_ascii=False))
-                if rows and used + row_cost > total_limit:
-                    break
-                rows.append(row)
-                used += row_cost
+                if row:
+                    rows.append(row)
             return rows
 
-        stage_fields = (
-            "id", "name", "start_chapter", "end_chapter", "summary", "main_conflict",
-            "relationship_changes", "world_reveals", "turning_points",
-            "end_state", "entry_state", "exit_state", "carry_over", "closure_plan", "ordered_events",
-            "mainline_pressure",
-        )
         stage_plan = []
         for item in framework.get("stage_plan", []) if isinstance(framework.get("stage_plan"), list) else []:
             if not isinstance(item, dict):
                 continue
             row = {}
-            stage_id = _canonical_chapter_plan_stage_id(item.get("id", ""))
-            for key in stage_fields:
-                value = item.get(key, "")
-                if key == "ordered_events":
-                    events = []
-                    for event_index, event in enumerate(
-                        value if isinstance(value, list) else [], 1
-                    ):
-                        if not isinstance(event, dict):
-                            continue
-                        event_row = {
-                            "n": event_index,
-                            "id": _canonical_chapter_plan_event_id(
-                                event.get("id", event.get("i", ""))
-                            ) or f"{stage_id}-E{event_index:02d}",
-                            "allowed_chapters": event.get("allowed_chapters", []),
-                            "references": event.get("references", []),
-                            "preconditions": self._chapter_plan_fact_value(event.get("preconditions", []), "preconditions"),
-                            "event": self._chapter_plan_fact_value(event.get("event", ""), "event"),
-                            "result": self._chapter_plan_fact_value(event.get("result", ""), "result"),
-                            "state_delta": self._chapter_plan_fact_value(event.get("state_delta", {}), "state_delta"),
-                        }
-                        events.append(event_row)
-                    if events:
-                        row[key] = events
+            for key, value in item.items():
+                if key == "ordered_events" or value in (None, "", [], {}):
                     continue
                 if key in ("entry_state", "exit_state"):
-                    row[key] = self._chapter_plan_fact_value(value, key)
-                    continue
+                    value = self._chapter_plan_fact_value(value, key)
                 elif isinstance(value, dict):
-                    text = self._chapter_plan_clip_text(
-                        json.dumps(value, ensure_ascii=False, separators=(",", ":")),
-                        1600,
-                    )
-                    if text:
-                        row[key] = value if key == "mainline_pressure" else text
-                    continue
-                if isinstance(value, list):
-                    values = [
-                        self._chapter_plan_clip_text(entry, 700)
-                        for entry in value
-                        if str(entry or "").strip()
-                    ]
-                    if values:
-                        row[key] = values
+                    value = deepcopy(value)
+                elif isinstance(value, list):
+                    value = deepcopy(value)
                 else:
-                    text = self._chapter_plan_clip_text(value, 1600)
-                    if text:
-                        row[key] = text
+                    value = self._chapter_plan_full_text(value)
+                if value not in (None, "", [], {}):
+                    row[key] = value
+            stage_id = _canonical_chapter_plan_stage_id(item.get("id", ""))
+            events = []
+            for event_index, event in enumerate(
+                item.get("ordered_events", [])
+                if isinstance(item.get("ordered_events"), list) else [],
+                1,
+            ):
+                if not isinstance(event, dict):
+                    continue
+                event_row = {
+                    key: deepcopy(value)
+                    for key, value in event.items()
+                    if value not in (None, "", [], {})
+                }
+                event_row.setdefault("n", event_index)
+                event_row.setdefault(
+                    "id",
+                    _canonical_chapter_plan_event_id(
+                        event.get("id", event.get("i", ""))
+                    ) or f"{stage_id}-E{event_index:02d}",
+                )
+                if event_row:
+                    events.append(event_row)
+            if events:
+                row["ordered_events"] = events
             if row:
                 stage_plan.append(row)
 
@@ -10070,12 +9416,11 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
         )
         bible = framework.get("bible", {})
         bible = bible if isinstance(bible, dict) else {}
-        core_motive = self._chapter_plan_clip_text(
+        core_motive = self._chapter_plan_full_text(
             foundation.get("core_motive", "")
             or framework.get("core_motive", "")
             or premise_context.get("core_motive", "")
             or bible.get("main_conflict", ""),
-            2200,
         )
         mainline_pressure_curve = _normalize_mainline_pressure_curve(
             foundation.get("mainline_pressure_curve")
@@ -10085,14 +9430,17 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
             mainline_pressure_curve = _derive_mainline_pressure_curve(
                 stage_plan,
                 core_result=core_motive,
-                terminal_result=self._chapter_plan_clip_text(
+                terminal_result=self._chapter_plan_full_text(
                     foundation.get("ending_promise", "")
                     or framework.get("ending_promise", ""),
-                    1600,
                 ),
+                preserve_full_fields=True,
             )
 
-        stage_directions = framework.get("stage_directions", [])
+        stage_directions = (
+            framework.get("stage_directions")
+            or framework.get("stage_skeleton", [])
+        )
         stage_directions = (
             deepcopy(stage_directions)
             if isinstance(stage_directions, list) else []
@@ -10100,44 +9448,21 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
 
         result = {
             "source": "creation_wizard",
-            "novel_name": self._chapter_plan_clip_text(framework.get("novel_name", ""), 300),
+            "novel_name": self._chapter_plan_full_text(framework.get("novel_name", "")),
             "premise": premise_context,
             "core_motive": core_motive,
             "mainline_pressure_curve": mainline_pressure_curve,
             "stage_directions": stage_directions,
-            "bible": self._chapter_plan_clip_text(
-                json.dumps(framework.get("bible", {}), ensure_ascii=False, separators=(",", ":")), 10000
-            ),
-            "world_rules": self._chapter_plan_clip_text(
-                json.dumps(framework.get("world_rules", {}), ensure_ascii=False, separators=(",", ":")), 10000
-            ),
-            "characters": compact_records(
-                framework.get("characters", []),
-                ("name", "role", "goal", "secret", "personality", "voice", "notes"),
-                item_limit=2000,
-                total_limit=20000,
-            ),
-            "lore": compact_records(
-                framework.get("lore", []),
-                ("name", "type", "description", "story_known"),
-                item_limit=3000,
-                total_limit=24000,
-            ),
-            "foreshadows": compact_records(
-                framework.get("foreshadows", []),
-                ("code", "name", "status", "setup_chapter", "payoff_chapter", "description", "revealed", "remaining_secret"),
-                item_limit=2000,
-                total_limit=16000,
-            ),
+            "bible": deepcopy(framework.get("bible", {})),
+            "world_rules": deepcopy(framework.get("world_rules", {})),
+            "characters": copy_records(framework.get("characters", [])),
+            "lore": copy_records(framework.get("lore", [])),
+            "foreshadows": copy_records(framework.get("foreshadows", [])),
             "book_contract": deepcopy(framework.get("book_contract", {})),
             "terminal_contract": terminal_contract,
-            "chapter_plan_note": self._chapter_plan_clip_text(
-                framework.get("chapter_plan_note", ""), 2400
-            ),
+            "chapter_plan_note": self._chapter_plan_full_text(framework.get("chapter_plan_note", "")),
             "stage_plan": stage_plan,
-            "author_inspiration": self._chapter_plan_clip_text(
-                framework.get("author_inspiration", ""), 12000
-            ),
+            "author_inspiration": self._chapter_plan_full_text(framework.get("author_inspiration", "")),
             "total_words": framework.get("total_words", 0),
             "average_chapter_words": framework.get("average_chapter_words", 0),
         }
@@ -10168,12 +9493,9 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
             if match:
                 direction_by_stage[int(match.group(1)) - 1] = deepcopy(item)
             direction_index.append({
-                key: deepcopy(item.get(key))
-                for key in (
-                    "id", "name", "start_word", "end_word", "summary", "result",
-                    "next_pressure", "main_scene_anchors",
-                )
-                if item.get(key) not in (None, "", [], {})
+                key: deepcopy(value)
+                for key, value in item.items()
+                if value not in (None, "", [], {})
             })
         source["stage_directions"] = direction_index
         stages = source.get("stage_plan", [])
@@ -10201,7 +9523,7 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
             stage_id = _canonical_chapter_plan_stage_id(item.get("id", ""))
             stage_index.append({
                 "id": stage_id,
-                "name": self._chapter_plan_clip_text(item.get("name", ""), 120),
+                "name": self._chapter_plan_full_text(item.get("name", "")),
                 "start_chapter": stage_start,
                 "end_chapter": stage_end,
             })
@@ -10245,37 +9567,24 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
             reference_end_index,
         )
         if str(source.get("source", "") or "").strip() == "creation_wizard":
-            # 最新的人物、设定和伏笔会在请求顶层发送。这里仅保留当前阶段
-            # 的故事事实；前置条件和状态差分只作为当前节点的边界资料，
-            # 不再额外发送引用或另一套节点协议。
-            for key in (
-                "bible", "world_rules", "characters", "lore", "foreshadows",
-                "book_contract",
-            ):
-                source.pop(key, None)
+            # Keep the confirmed framework intact here. The project-level
+            # records can be newer or carry fields absent from this snapshot;
+            # only the request budget may decide whether this context can fit.
             compact_stages = []
             for stage in source.get("stage_plan", []) if isinstance(source.get("stage_plan"), list) else []:
                 if not isinstance(stage, dict):
                     continue
                 stage_id = _canonical_chapter_plan_stage_id(stage.get("id", ""))
-                compact_stage = {}
-                for key in (
-                    "id", "name", "start_chapter", "end_chapter", "summary",
-                    "end_state", "entry_state", "exit_state", "carry_over", "closure_plan", "mainline_pressure",
-                ):
-                    value = stage.get(key, "")
-                    if value not in (None, "", [], {}):
-                        compact_stage[key] = value
+                compact_stage = {
+                    key: deepcopy(item)
+                    for key, item in stage.items()
+                    if item not in (None, "", [], {})
+                }
+                if stage.get("id") not in (None, ""):
+                    compact_stage["id"] = deepcopy(stage.get("id"))
                 direction = stage.get("stage_direction")
                 if isinstance(direction, dict):
-                    compact_stage["stage_direction"] = {
-                        key: deepcopy(direction[key])
-                        for key in (
-                            "id", "name", "summary", "main_scene_anchors",
-                            "scene_change", "character_change", "result", "next_pressure",
-                        )
-                        if direction.get(key) not in (None, "", [], {})
-                    }
+                    compact_stage["stage_direction"] = deepcopy(direction)
                 events = []
                 for event_index, event in enumerate(
                     stage.get("ordered_events", [])
@@ -10284,24 +9593,20 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
                 ):
                     if not isinstance(event, dict):
                         continue
-                    event_text = self._chapter_plan_fact_value(event.get("event", ""), "event")
-                    result_text = self._chapter_plan_fact_value(event.get("result", ""), "result")
-                    if not event_text and not result_text:
+                    if not any(
+                        value not in (None, "", [], {})
+                        for value in event.values()
+                    ):
                         continue
                     event_row = {
-                        "n": event_index,
-                        "id": _canonical_chapter_plan_event_id(
-                            event.get("id", event.get("i", ""))
-                        ) or f"{stage_id}-E{event_index:02d}",
-                        "event": event_text,
-                        "result": result_text,
+                        key: deepcopy(item)
+                        for key, item in event.items()
+                        if item not in (None, "", [], {})
                     }
-                    preconditions = event.get("preconditions", [])
-                    if preconditions not in (None, "", [], {}):
-                        event_row["preconditions"] = self._chapter_plan_fact_value(preconditions, "preconditions")
-                    state_delta = event.get("state_delta", {})
-                    if state_delta not in (None, "", [], {}):
-                        event_row["state_delta"] = self._chapter_plan_fact_value(state_delta, "state_delta")
+                    event_row["n"] = event_index
+                    event_row["id"] = _canonical_chapter_plan_event_id(
+                        event.get("id", event.get("i", ""))
+                    ) or f"{stage_id}-E{event_index:02d}"
                     # Keep the event's original chapter window beside its
                     # text. The batch schedule is authoritative, but carrying
                     # this small range here avoids making the model join two
@@ -10330,179 +9635,56 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
                 if events:
                     compact_stage["ordered_events"] = events
                 if compact_stage:
+                    for field in ("entry_state", "exit_state"):
+                        if field in compact_stage:
+                            compact_stage[field] = self._chapter_plan_fact_value(
+                                compact_stage[field], field
+                            )
                     compact_stages.append(compact_stage)
             source["stage_plan"] = compact_stages
-            # A batch request only needs the active stage. Future stage
-            # boundaries are already known by the application and tend to
-            # invite the model to continue past the requested endpoint.
             active_stage_ids = {
                 _canonical_chapter_plan_stage_id(stage.get("id", ""))
                 for stage in compact_stages
-                if isinstance(stage, dict)
             }
-            if active_stage_ids and isinstance(source.get("stage_index"), list):
-                source["stage_index"] = [
-                    item
-                    for item in source["stage_index"]
-                    if isinstance(item, dict)
-                    and _canonical_chapter_plan_stage_id(item.get("id", ""))
-                    in active_stage_ids
-                ]
+            active_stage_numbers = {
+                int(match.group(1))
+                for stage in compact_stages
+                for match in [re.search(r"(\d+)$", str(stage.get("id", "") or ""))]
+                if match
+            }
+            source["stage_directions"] = [
+                direction
+                for direction in source.get("stage_directions", [])
+                if not isinstance(direction, dict)
+                or (
+                    _canonical_chapter_plan_stage_id(direction.get("id", ""))
+                    not in active_stage_ids
+                    and not (
+                        (match := re.search(r"(\d+)$", str(direction.get("id", "") or "")))
+                        and int(match.group(1)) in active_stage_numbers
+                    )
+                )
+            ]
+            source["stage_index"] = [
+                stage
+                for stage in source.get("stage_index", [])
+                if not isinstance(stage, dict)
+                or _canonical_chapter_plan_stage_id(stage.get("id", ""))
+                not in active_stage_ids
+            ]
+            source.pop("previous_main_scene_anchors", None)
+            # A batch request only needs the active stage. Future stage
+            # boundaries are already known by the application and tend to
+            # invite the model to continue past the requested endpoint.
             source.pop("total_words", None)
             source.pop("average_chapter_words", None)
             if not str(source.get("chapter_plan_note", "") or "").strip():
                 source.pop("chapter_plan_note", None)
         return source
 
-    def _chapter_plan_compact_creation_framework_context(self, value, total_limit):
-        source = deepcopy(value if isinstance(value, dict) else {})
-        total_limit = max(1200, int(total_limit or 1200))
-
-        directions = source.get("stage_directions", [])
-        directions = directions if isinstance(directions, list) else []
-        source["stage_directions"] = [
-            {
-                key: deepcopy(item.get(key))
-                for key in (
-                    "id", "name", "start_word", "end_word", "summary",
-                    "main_scene_anchors", "scene_change", "character_change",
-                    "result", "next_pressure",
-                )
-                if item.get(key) not in (None, "", [], {})
-            }
-            for item in directions
-            if isinstance(item, dict)
-        ]
-
-        def compact_stage(item, field_limit):
-            if not isinstance(item, dict):
-                return {}
-            row = {}
-            for key in (
-                "name", "start_chapter", "end_chapter", "summary",
-                "main_conflict", "relationship_changes", "world_reveals",
-                "turning_points", "end_state", "entry_state", "exit_state",
-                "closure_plan",
-                "ordered_events",
-            ):
-                value = item.get(key, "")
-                if key == "ordered_events":
-                    events = []
-                    for event_index, event in enumerate(value if isinstance(value, list) else [], 1):
-                        if not isinstance(event, dict):
-                            continue
-                        events.append({
-                            "n": event_index,
-                            "id": _canonical_chapter_plan_event_id(
-                                event.get("id", event.get("i", ""))
-                            ) or f"{_canonical_chapter_plan_stage_id(item.get('id', ''))}-E{event_index:02d}",
-                            "allowed_chapters": event.get("allowed_chapters", []),
-                            "references": event.get("references", []),
-                            "preconditions": event.get("preconditions", []),
-                            "event": self._chapter_plan_clip_text(event.get("event", ""), field_limit),
-                            "result": self._chapter_plan_clip_text(event.get("result", ""), field_limit),
-                            "state_delta": event.get("state_delta", {}),
-                        })
-                    if events:
-                        row[key] = events
-                    continue
-                if isinstance(value, list):
-                    values = [
-                        self._chapter_plan_clip_text(entry, field_limit)
-                        for entry in value
-                        if str(entry or "").strip()
-                    ]
-                    if values:
-                        row[key] = values
-                else:
-                    text = self._chapter_plan_clip_text(value, field_limit)
-                    if text:
-                        row[key] = text
-            return row
-
-        stages = source.get("stage_plan", [])
-        stages = stages if isinstance(stages, list) else []
-        stage_limit = max(80, min(1400, total_limit // max(1, len(stages) * 4)))
-        source["stage_plan"] = [
-            row for row in (compact_stage(item, stage_limit) for item in stages) if row
-        ]
-        source["chapter_plan_note"] = self._chapter_plan_clip_text(
-            source.get("chapter_plan_note", ""),
-            max(240, min(2400, total_limit // 8)),
-        )
-        source["author_inspiration"] = self._chapter_plan_clip_text(
-            source.get("author_inspiration", ""),
-            max(800, min(12000, total_limit // 2)),
-        )
-        for key, limit in (
-            ("story_synopsis", 2600),
-            ("bible", 3200),
-            ("world_rules", 3200),
-        ):
-            source[key] = self._chapter_plan_clip_text(source.get(key, ""), limit)
-        if isinstance(source.get("book_contract"), dict):
-            source["book_contract"] = {
-                key: [self._chapter_plan_clip_text(item, 280) for item in value[:24]]
-                for key, value in source["book_contract"].items()
-                if isinstance(value, list) and value
-            }
-        premise = source.get("premise", {})
-        if isinstance(premise, dict):
-            source["premise"] = {
-                key: (
-                    [
-                        self._chapter_plan_clip_text(item, max(80, stage_limit))
-                        for item in value
-                        if str(item or "").strip()
-                    ][:20]
-                    if isinstance(value, list)
-                    else self._chapter_plan_clip_text(value, max(120, stage_limit))
-                )
-                for key, value in premise.items()
-                if value not in (None, "", [], {})
-            }
-        rendered = json.dumps(source, ensure_ascii=False, indent=2)
-        if len(rendered) <= total_limit:
-            return source
-
-        source["premise"] = {
-            key: self._chapter_plan_clip_text(value, 180)
-            for key, value in source.get("premise", {}).items()
-            if not isinstance(value, list)
-        }
-        compacted_stages = []
-        for row in source.get("stage_plan", []):
-            if not isinstance(row, dict):
-                continue
-            compacted = {
-                key: row.get(key, "")
-                for key in ("name", "start_chapter", "end_chapter", "summary", "main_conflict", "end_state")
-                if row.get(key, "") not in (None, "")
-            }
-            events = []
-            for event_index, event in enumerate(row.get("ordered_events", []), 1):
-                if not isinstance(event, dict):
-                    continue
-                event_text = self._chapter_plan_clip_text(event.get("event", ""), 420)
-                result_text = self._chapter_plan_clip_text(event.get("result", ""), 280)
-                if not event_text and not result_text:
-                    continue
-                events.append({
-                    "n": event.get("n", event_index),
-                    "id": _canonical_chapter_plan_event_id(
-                        event.get("id", event.get("i", ""))
-                    ) or f"{_canonical_chapter_plan_stage_id(row.get('id', ''))}-E{event_index:02d}",
-                    "allowed_chapters": event.get("allowed_chapters", []),
-                    "state_delta": deepcopy(event.get("state_delta", {})),
-                    "event": event_text,
-                    "result": result_text,
-                })
-            if events:
-                compacted["ordered_events"] = events
-            if compacted:
-                compacted_stages.append(compacted)
-        source["stage_plan"] = compacted_stages
-        return source
+    def _chapter_plan_compact_creation_framework_context(self, value):
+        """Keep confirmed framework facts intact; the outer request owns the budget."""
+        return deepcopy(value if isinstance(value, dict) else {})
 
     def _chapter_plan_project_context(
         self,
@@ -10530,49 +9712,25 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
                 continue
             existing_chapter_records.append({
                 "index": index,
-                "title": self._chapter_plan_clip_text(chap.get("title", ""), 80),
-                "status": self._chapter_plan_clip_text(chap.get("status", ""), 40),
-                "target_words": self._chapter_plan_clip_text(chap.get("draft_words", ""), 40),
-                "outline": self._chapter_plan_clip_text(chap.get("outline", ""), 2000),
-                "summary": self._chapter_plan_clip_text(chap.get("summary", ""), 900),
-                "key_facts": self._chapter_plan_clip_text(chap.get("key_facts", ""), 1200),
+                "title": self._chapter_plan_full_text(chap.get("title", "")),
+                "status": self._chapter_plan_full_text(chap.get("status", "")),
+                "target_words": self._chapter_plan_full_text(chap.get("draft_words", "")),
+                "outline": self._chapter_plan_full_text(chap.get("outline", "")),
+                "summary": self._chapter_plan_full_text(chap.get("summary", "")),
+                "key_facts": self._chapter_plan_full_text(chap.get("key_facts", "")),
                 "linked_characters": _normalize_name_list(chap.get("linked_characters", [])),
-                "body_tail": self._chapter_plan_clip_text(chap.get("text", ""), 900, keep_tail=True),
+                "ending_hook": deepcopy(chap.get("ending_hook", "")),
+                "state_delta": deepcopy(chap.get("state_delta", {})),
+                "long_term_events": deepcopy(chap.get("long_term_events", [])),
+                "source_stage": deepcopy(chap.get("source_stage", "")),
+                "source_event_ids": deepcopy(chap.get("source_event_ids", [])),
+                "body_tail": self._chapter_plan_full_text(chap.get("text", "")),
             })
         context_existing_count = (
             max(0, int(existing_count_override or 0))
             if existing_count_override is not None else len(chapters)
         )
         batch_mode = context_mode == "batch"
-        # Titles are a small cross-batch identity index. Keep the complete list
-        # separate from detailed chapter context so compression never removes
-        # the information needed to avoid reusing an earlier title.
-        used_chapter_titles = []
-        used_title_indexes = set()
-
-        def add_used_title(index, title):
-            title = str(title or "").strip()
-            if not title:
-                return
-            try:
-                index = int(index or 0)
-            except (TypeError, ValueError):
-                index = 0
-            if index <= 0 or index in used_title_indexes:
-                return
-            used_title_indexes.add(index)
-            used_chapter_titles.append({"index": index, "title": title})
-
-        for index, chapter in enumerate(chapters, 1):
-            if isinstance(chapter, dict):
-                add_used_title(index, chapter.get("title", ""))
-        if batch_mode and isinstance(extra_payload, dict):
-            continuity = extra_payload.get("batch_continuity", {})
-            if isinstance(continuity, dict):
-                for item in continuity.get("planned_chapter_ledger", []):
-                    if isinstance(item, dict):
-                        add_used_title(item.get("index", 0), item.get("title", ""))
-        used_chapter_titles.sort(key=lambda item: item["index"])
         try:
             batch_is_final = bool(
                 batch_mode
@@ -10597,28 +9755,8 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
             # an earlier batch makes a model close the whole novel as soon as
             # the current stage reaches its local climax.
             batch_creative_intent_contract.pop("ending_boundaries", None)
-        detailed_existing_count = 16  # 非批次模式的详细章节数量
-        if batch_mode:
-            # 批次生成模式：传入所有已存在章节的完整提纲，不截断
-            existing_chapters = existing_chapter_records
-            existing_chapter_index = []
-        elif len(existing_chapter_records) > detailed_existing_count:
-            # 非批次模式：只取最后N章详细信息，其余章节压缩为索引
-            existing_chapters = existing_chapter_records[-detailed_existing_count:]
-            existing_chapter_index = _compact_volume_handoff_records(
-                existing_chapter_records,
-                ("index", "title", "status", "target_words"),
-                {"index": 20, "title": 80, "status": 40, "target_words": 30},
-                9000 if batch_mode else 14000,
-                minimal_fields=("index", "title", "status"),
-            )
-        else:
-            existing_chapters = existing_chapter_records
-            existing_chapter_index = []
-        materials_limit = 10000
-        character_total_limit = 20000
-        setting_total_limit = 24000
-        foreshadow_total_limit = 16000
+        existing_chapters = existing_chapter_records
+        existing_chapter_index = []
         wizard_framework = self._chapter_plan_creation_framework_context(project)
         creation_wizard_source = bool(wizard_framework)
         if creation_wizard_source:
@@ -10653,19 +9791,12 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
                 core_result=wizard_core_motive or str(
                     batch_creative_intent_contract.get("core_motive", "") or ""
                 ),
+                preserve_full_fields=True,
             )
         all_foreshadow_items = project.get("foreshadow_items", [])
         all_foreshadow_items = (
             all_foreshadow_items
             if isinstance(all_foreshadow_items, list) else []
-        )
-        foreshadow_catalog = self._chapter_plan_records(
-            all_foreshadow_items,
-            ("code", "name", "type"),
-            160,
-            240,
-            total_limit=8000,
-            minimal_fields=("name", "type"),
         )
         foreshadow_items = all_foreshadow_items
         if creation_wizard_source:
@@ -10674,6 +9805,25 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
                 reference_start_index,
                 reference_end_index,
             )
+        foreshadow_catalog_items = all_foreshadow_items
+        if creation_wizard_source:
+            scoped_foreshadow_keys = {
+                str(item.get("code", "") or item.get("name", "") or "").strip().casefold()
+                for item in foreshadow_items
+                if isinstance(item, dict)
+            }
+            foreshadow_catalog_items = [
+                item
+                for item in all_foreshadow_items
+                if isinstance(item, dict)
+                and str(item.get("code", "") or item.get("name", "") or "").strip().casefold()
+                not in scoped_foreshadow_keys
+            ]
+        foreshadow_catalog = self._chapter_plan_records(
+            foreshadow_catalog_items,
+            ("code", "name", "type"),
+            field_limit=240,
+        )
         raw_profile = project.get("narrative_strategy_profile", {})
         raw_profile = raw_profile if isinstance(raw_profile, dict) else {}
         planning_profile = {
@@ -10686,6 +9836,34 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
         }
         if wizard_core_motive and "core_motive" not in planning_profile:
             planning_profile["core_motive"] = wizard_core_motive
+        project_characters = self._chapter_plan_records(
+            project.get("characters", []),
+            ("name", "role", "goal", "secret", "personality", "voice", "notes"),
+            field_limit=2000,
+            keep_tail_fields={"notes"},
+        )
+        project_settings = self._chapter_plan_records(
+            project.get("lore", []),
+            ("name", "type", "description", "story_known"),
+            field_limit=3000,
+            keep_tail_fields={"description"},
+        )
+        if creation_wizard_source:
+            # The stable project snapshot is the canonical request copy of
+            # these confirmed wizard assets.
+            for framework_key in (
+                "characters",
+                "lore",
+                "mainline_pressure_curve",
+                "terminal_contract",
+                "foreshadows",
+                "bible",
+                "world_rules",
+            ):
+                wizard_framework.pop(framework_key, None)
+            wizard_framework.pop("premise", None)
+            wizard_framework.pop("novel_name", None)
+            wizard_framework.pop("core_motive", None)
         payload = {
             "task": (
                 "生成可以追加到当前项目章节列表的长篇章节规划。"
@@ -10778,7 +9956,7 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
                 "premise": (
                     ""
                     if creation_wizard_source
-                    else self._chapter_plan_clip_text(meta.get("premise", ""), 3000)
+                    else self._chapter_plan_full_text(meta.get("premise", ""))
                 ),
             },
             "narrative_strategy_profile": planning_profile,
@@ -10790,51 +9968,34 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
                 if reference_start_index is not None else None,
                 limit=3600,
                 include_guidance=False,
+                preserve_full_fields=True,
             ),
             "wizard_framework": wizard_framework,
-            "used_chapter_titles": used_chapter_titles,
             "project_materials": {
-                "bible": self._chapter_plan_clip_text(project.get("bible", ""), materials_limit),
-                "world_rules": self._chapter_plan_clip_text(project.get("world_rules", ""), materials_limit),
+                "bible": self._chapter_plan_full_text(project.get("bible", "")),
+                "world_rules": self._chapter_plan_full_text(project.get("world_rules", "")),
                 "timeline": (
                     ""
                     if creation_wizard_source
-                    else self._chapter_plan_clip_text(project.get("timeline", ""), materials_limit, keep_tail=True)
+                    else self._chapter_plan_full_text(project.get("timeline", ""))
                 ),
-                "summary": self._chapter_plan_clip_text(project.get("summary", ""), materials_limit, keep_tail=True),
+                "summary": self._chapter_plan_full_text(project.get("summary", "")),
             },
-            "characters": self._chapter_plan_records(
-                project.get("characters", []),
-                ("name", "role", "goal", "secret", "personality", "voice", "notes"),
-                120,
-                2000,
-                keep_tail_fields={"notes"},
-                total_limit=character_total_limit,
-                minimal_fields=("name", "role", "goal"),
-            ),
-            "settings": self._chapter_plan_records(
-                project.get("lore", []),
-                ("name", "type", "description"),
-                160,
-                3000,
-                keep_tail_fields={"description"},
-                total_limit=setting_total_limit,
-                minimal_fields=("name", "type"),
-            ),
+            "characters": project_characters,
+            "settings": project_settings,
             "foreshadows": self._chapter_plan_records(
                 foreshadow_items,
                 (
-                    "name", "type", "status", "setup_chapter", "payoff_chapter",
-                    "description", "revealed", "remaining_secret",
+                    "code", "name", "type", "status", "setup_chapter", "payoff_chapter",
+                    "description", "revealed", "remaining_secret", "notes",
                 ),
-                160,
-                2000,
+                field_limit=2000,
                 keep_tail_fields={"description", "revealed", "remaining_secret"},
-                total_limit=foreshadow_total_limit,
-                minimal_fields=("name", "type", "description"),
             ),
             "existing_chapters": existing_chapters,
         }
+        if creation_wizard_source and not foreshadow_catalog:
+            payload.pop("foreshadow_catalog", None)
         opening_handoff = str(project.get("volume_opening_handoff_context", "") or "").strip()
         planning_starts_at_first_chapter = (
             context_existing_count == 0
@@ -10849,7 +10010,7 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
         current_handoff = current_continuation.get("handoff", {})
         current_handoff = current_handoff if isinstance(current_handoff, dict) else {}
         continuity_anchors = _compact_volume_continuity_anchors(
-            current_handoff.get("continuity_anchors", []), 3000
+            current_handoff.get("continuity_anchors", [])
         )
         if continuity_anchors:
             payload["cross_volume_continuity"] = {
@@ -10954,6 +10115,10 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
             if terminal_batch_overlap else
             _core_motive_progression_guidance()
         )
+        title_deduplication_guidance = (
+            "标题去重是硬约束：existing_chapters和batch_continuity.planned_chapter_ledger中的标题均已使用；新标题不得重复；"
+            "如果同一事件跨章继续，必须用本章新增的人物行动、冲突结果或关系变化重新命名，不能沿用上一章的事件短语。\n\n"
+        )
         instruction_prefix = (
             "请根据以下 JSON 项目档案生成章节规划。只规划 requested_new_chapters 指定数量的新章节；"
             "不要重写已有章节，不要输出正文。"
@@ -10977,16 +10142,15 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
             "core_motive是本项目唯一的具体执行主线：它回答主角最终必须完成什么。primary_line、core_mainline、"
             "primary_story_engine和Bible.main_conflict在新项目中只是同一主线的兼容表达或执行说明；阶段main_conflict只表示"
             "当前阶段阻碍核心动机的具体问题、门槛或代价，不能被当成另一条全书主线。theme只提供价值命题，不承担章节任务。\n\n"
-            "如果存在wizard_framework，它与故事简介、小说圣经、世界规则、人物、设定和伏笔共同组成向导已经确认的完整底稿；"
+            "如果存在wizard_framework，它与顶层稳定区中的故事简介、小说圣经、世界规则、人物、设定和伏笔共同组成向导已经确认的完整底稿；"
             "故事底盘和十万字阶段规划已经在向导中完成，这里不要再次生成新的总规划，只写当前批次的具体章节。\n\n"
             "注意：结构字段负责守住本章主线、阶段、事件和结尾边界；outline负责用当前小说自己的口吻讲述这一章，"
             "这里只表示事实必须贴合当前题材和人物，不要求生成另一份自然语言版规划；outline同时保留本章给正文扩写使用的具体故事事实。"
             "章节规划可以使用清楚、稳定、便于执行的结构化表达，不需要像发布简介，也不需要单独生成另一份自然语言版规划。"
             "outline直接写本章真正需要给正文继承的具体故事事实；人物、地点、行动、阻力、结果或章末变化按本章需要自然取用，"
             "不要求每章按同一顺序全部出现，也不要为了凑齐项目补写没有发生的内容。不得出现字段名、内部编号、JSON、代码字符、规划过程或工作流程。"
-            "used_chapter_titles列出已经使用过的章节标题；新章节标题不得与其中任何标题重复，也不得与本批次其他新章节标题重复。"
-            "生成前逐项核对标题，重复时必须改成能对应本章具体事件、人物行动或结果的新标题。\n\n"
-            "不要像编辑解释本章功能，不要写‘推动剧情、关系推进、制造悬念、完成任务、阶段作用’等空泛任务词，"
+            + title_deduplication_guidance
+            + "不要像编辑解释本章功能，不要写‘推动剧情、关系推进、制造悬念、完成任务、阶段作用’等空泛任务词，"
             "不要解释本章意义、主题、节奏、主线、人物弧线或读者效果。"
             "以上共享叙事边界适用于全书章节规划，不只适用于终局收尾窗口。每章优先写当前题材里的具体场面和人物正在做的事："
             "谁在什么处境中采取行动，遇到什么现场阻力，作出什么选择，带来什么关系或局势后果。"
@@ -11015,7 +10179,10 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
                 "故事简介、小说圣经、世界规则、人物、设定、伏笔和当前阶段资料共同构成只读底稿；"
                 "它们提供事实和边界，本次只把当前阶段继续落实到具体章节。\n\n"
                 "wizard_framework.stage_plan 只包含当前阶段的阶段事实和有序剧情节点；"
-                "batch_continuity.locked_node_schedule 已由程序锁定节点可以落入的章节范围。"
+                "batch_continuity.locked_node_schedule只给出节点ID、顺序和程序锁定的章节范围，"
+                "节点的完整事实不要从locked_node_schedule重复读取。"
+                "当前阶段边界与方向以stage_plan为准；stage_index和stage_directions只提供其他阶段的边界与方向，"
+                "前阶段主要场景锚点从stage_directions读取。"
                 "按节点的既定顺序安排故事，不改变当前阶段边界，不把下一阶段内容提前写入当前阶段。"
                 "节点编号和落点只供你理解；节点归属由程序按照当前批次的固定槽位回填，不要把节点编号写进章节标题或outline正文，也不要为节点另造章节。"
                 "阶段节点提供计划中的故事事实；按节点已经锁定的章位推进人物行动、阻力和后果，决定性结果在对应章位成立。"
@@ -11028,15 +10195,13 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
                 "如果某节点只是说明状态已经建立，应并入造成该结果的冲突，并写清它怎样迫使人物作出下一次选择。"
                 "涉及记录、复核、责任、封存、归档、审批或其它流程时，只保留改变人物选择、关系、资源、位置、信息或时间窗口的结果，"
                 "不要把查找、比对、确认和整理过程扩成连续章节目标。\n\n"
-                + CHAPTER_EVENT_HANDOFF_GUIDANCE
+                + CHAPTER_PLAN_EVENT_HANDOFF_GUIDANCE
                 + "\n\n"
                 + terminal_node_progression_guidance
                 + "伏笔资料只列当前章节范围内已经出现或即将出现的线索；后续阶段的伏笔等到对应阶段再自然展开。\n\n"
                 "本批次必须返回准确数量的章节，i从1连续到本批数量，列表顺序就是章节顺序；绝对章号、阶段号和节点归属由程序回填，不写进章节标题或outline正文。"
-                "章节名和 outline 是读者与正文作者会看到的内容：章节名从本章具体发生的事情、人物行动、现场冲突、关系变化或结果中自然命名，且不超过15个汉字；"
-                "used_chapter_titles列出已经使用过的章节标题；新章节标题不得与其中任何标题重复，也不得与本批次其他新章节标题重复。"
-                "生成前逐项核对标题，重复时必须改成能对应本章具体事件、人物行动或结果的新标题。\n\n"
-                "outline 直接写本章真正需要给正文继承的具体故事事实；人物、地点、行动、阻力、结果或章末变化按本章需要自然取用，"
+                + title_deduplication_guidance
+                + "outline 直接写本章真正需要给正文继承的具体故事事实；人物、地点、行动、阻力、结果或章末变化按本章需要自然取用，"
                 "不要求每章按同一顺序全部出现，也不要为了凑齐项目补写没有发生的内容。"
                 "outline 建议 250—380 字，保持事实密度，但不要写成字段说明、工作流程、编辑分析或另一份规划表。"
                 "不要把阶段资料逐条复述成清单；让人物在具体场景里行动、碰撞、改变关系或承担后果。"
@@ -11054,7 +10219,6 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
                 + _story_conflict_pacing_guidance(compact=True)
                 + (core_motive_guidance if terminal_batch_overlap else "")
                 + "状态变化要落到人物正在经历的场景、行动和后果，不把同一句状态连续复制到多章。"
-                "章节标题和提纲都使用具体、好读、能看见人物与现场的表达；不写策划术语、抽象形容、办案式说明或编辑式总结。\n"
                 + "只输出一个合法 JSON 对象，结构为 {\"c\":[{\"i\":1,\"t\":\"章节名\",\"o\":\"本章具体故事提纲\",\"p\":[]}]}；"
                 "不要返回source_event_ids、事件编号或其它定位字段；"
                 "列表数量必须严格等于本批次要求，p 只列本章自然涉及的主要人物，没有则为空数组。"
@@ -11963,11 +11127,6 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
         if batch_start <= 0 or batch_end < batch_start:
             return {}
 
-        def compact_stage_value(value, limit):
-            if isinstance(value, (dict, list)):
-                value = json.dumps(value, ensure_ascii=False, separators=(",", ":"))
-            return self._chapter_plan_clip_text(value, limit)
-
         stages = framework.get("stage_plan", [])
         if not isinstance(stages, list):
             return {}
@@ -12006,18 +11165,26 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
                         event.get("id", event.get("i", ""))
                     ) or f"{stage_id}-E{event_index:02d}",
                     "allowed": [max(batch_start, allowed_start), min(batch_end, allowed_end)],
-                    "preconditions": self._chapter_plan_fact_value(event.get("preconditions", ""), "preconditions"),
-                    "event": self._chapter_plan_fact_value(event.get("event", ""), "event"),
-                    "result": self._chapter_plan_fact_value(event.get("result", ""), "result"),
-                    "state_delta": self._chapter_plan_fact_value(event.get("state_delta", ""), "state_delta"),
+                    "preconditions": self._chapter_plan_fact_value(
+                        event.get("preconditions", ""), "preconditions"
+                    ),
+                    "event": self._chapter_plan_fact_value(
+                        event.get("event", ""), "event"
+                    ),
+                    "result": self._chapter_plan_fact_value(
+                        event.get("result", ""), "result"
+                    ),
+                    "state_delta": self._chapter_plan_fact_value(
+                        event.get("state_delta", ""), "state_delta"
+                    ),
                     "is_stage_final_node": event_index == len(raw_events),
                 })
             if not nodes:
                 return {}
             return {
                 "stage_id": stage_id,
-                "stage_name": self._chapter_plan_clip_text(stage.get("name", ""), 120),
-                "stage_summary": compact_stage_value(stage.get("summary", ""), 900),
+                "stage_name": self._chapter_plan_full_text(stage.get("name", "")),
+                "stage_summary": self._chapter_plan_full_text(stage.get("summary", "")),
                 "entry_state": self._chapter_plan_fact_value(stage.get("entry_state", ""), "entry_state"),
                 "exit_state": self._chapter_plan_fact_value(stage.get("exit_state", ""), "exit_state"),
                 "stage_start": stage_start,
@@ -12115,7 +11282,6 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
         """Pass allocation references; actual continuity comes from saved outlines."""
         progress = self._chapter_plan_event_progress(state)
         completed = []
-        active = []
         for event_id, row in progress.items():
             if not isinstance(row, dict):
                 continue
@@ -12128,21 +11294,12 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
             if row.get("status") == "consumed" and allowed_end < int(batch_start or 0):
                 completed.append({
                     "id": event_id,
-                    "chapters": row.get("assigned_chapters", [])[-4:],
-                })
-            elif allowed_end >= int(batch_start or 0) and allowed_start <= int(batch_end or 0):
-                active.append({
-                    "id": event_id,
-                    "order": int(row.get("order", 0) or 0),
-                    "chapters": list(row.get("allowed_chapters", []))[:2],
-                    "status": row.get("status", "pending"),
+                    "chapters": list(row.get("assigned_chapters", [])),
                 })
         completed.sort(key=lambda item: (item.get("chapters", [0])[-1], item.get("id", "")))
-        active.sort(key=lambda item: (item.get("order", 0), item.get("id", "")))
         return {
-            "completed_events": completed[-8:],
-            "active_events": active,
-            "usage": "事件进度仅表示章节槽位已经分配；实际已发生的行动、结果和状态以已保存的章节提纲及previous_batch_tail为准。当前阶段事件的result和state_delta是计划目标，随对应章位中的行动成立。",
+            "completed_events": completed,
+            "usage": "事件进度仅标识此前已分配完成的事件；实际已发生的行动、结果和状态以planned_chapter_ledger中的章节提纲为准。当前批次事件的计划事实以当前阶段事件资料为准，章节落点以locked_node_schedule为准。",
             "last_consumed_event_order": deepcopy(state.get("last_consumed_event_order", {})),
         }
 
@@ -12201,7 +11358,6 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
             "stage_start": int(source.get("stage_start", batch_start) or batch_start),
             "stage_end": int(source.get("stage_end", batch_end) or batch_end),
             "stage_is_final": bool(source.get("stage_is_final", False)),
-            "stage_exit_state": source.get("exit_state", ""),
             "nodes": [
                 {
                     "n": int(node.get("n", 0) or 0),
@@ -12210,11 +11366,6 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
                         int(node.get("n", 0) or 0),
                         list(node.get("allowed", [batch_start, batch_end]))[:2],
                     ),
-                    "preconditions": node.get("preconditions", ""),
-                    "event": self._chapter_plan_fact_value(node.get("event", ""), "event"),
-                    "result": self._chapter_plan_fact_value(node.get("result", ""), "result"),
-                    "state_delta": node.get("state_delta", ""),
-                    "is_stage_final_node": bool(node.get("is_stage_final_node", False)),
                 }
                 for node in source.get("nodes", [])
                 if isinstance(node, dict)
@@ -12232,12 +11383,11 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
             raw_premise = framework.get("premise", {})
             if isinstance(raw_premise, dict):
                 for key in ("title", "synopsis", "core_motive"):
-                    value = self._chapter_plan_clip_text(raw_premise.get(key, ""), 700)
+                    value = self._chapter_plan_full_text(raw_premise.get(key, ""))
                     if value:
                         premise[key] = value
-            framework_core_motive = self._chapter_plan_clip_text(
-                framework.get("core_motive", ""),
-                700,
+            framework_core_motive = self._chapter_plan_full_text(
+                framework.get("core_motive", "")
             )
             if framework_core_motive:
                 premise["core_motive"] = framework_core_motive
@@ -12254,10 +11404,10 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
                 {
                     "n": node.get("n", 0),
                     "allowed": node.get("allowed", []),
-                    "event": node.get("event", ""),
-                    "result": node.get("result", ""),
-                    "preconditions": node.get("preconditions", []),
-                    "state_delta": node.get("state_delta", {}),
+                "event": self._chapter_plan_fact_value(node.get("event", ""), "event"),
+                "result": self._chapter_plan_fact_value(node.get("result", ""), "result"),
+                "preconditions": self._chapter_plan_fact_value(node.get("preconditions", []), "preconditions"),
+                "state_delta": self._chapter_plan_fact_value(node.get("state_delta", {}), "state_delta"),
                 }
                 for node in stage_data.get("nodes", [])
                 if isinstance(node, dict)
@@ -12321,7 +11471,7 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
             row = {
                 "index": item.get("index", ""),
                 "title": item.get("title", ""),
-                "outline": item.get("outline", ""),
+                "outline": deepcopy(item.get("outline", "")),
                 "characters": item.get("characters", []),
                 "stage_id": item.get("stage_id", ""),
             }
@@ -12331,22 +11481,6 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
                     for value in _normalize_name_list(item.get("source_event_ids", []))
                 ]
             ledger.append(row)
-        previous_tail = []
-        for item in generated[-5:]:
-            if not isinstance(item, dict):
-                continue
-            row = {
-                key: deepcopy(item.get(key, ""))
-                for key in (
-                    "index", "title", "outline", "characters", "stage_id",
-                )
-            }
-            if not creation_wizard_project:
-                row["source_event_ids"] = [
-                    _canonical_chapter_plan_event_id(value)
-                    for value in _normalize_name_list(item.get("source_event_ids", []))
-                ]
-            previous_tail.append(row)
         compact_master_plan = _normalize_chapter_plan_foundation(state.get("master_plan", {}))
         # These are already supplied once at the top level. Keeping only the
         # confirmed planning foundation and stage map prevents duplicated
@@ -12368,11 +11502,7 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
                 batch_is_final = False
             if not batch_is_final:
                 master_keys = tuple(key for key in master_keys if key != "ending_promise")
-            compact_master_plan = {
-                key: deepcopy(compact_master_plan.get(key))
-                for key in master_keys
-                if compact_master_plan.get(key) not in (None, "", [], {})
-            }
+            compact_master_plan = {}
         continuity_rules = [
             (
                 "本批包含全书最后一章：仍服从已确认的阶段规划，并在已有章节位置内完成核心矛盾、主要关系和主角最终处境的实际结果；"
@@ -12381,17 +11511,16 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
                 "本批必须服从已确认的阶段规划，不得把批次结尾写成全书结局。"
             ),
             "第1章的相对index对应required_absolute_range起点，章节数量必须精确。",
-            "承接上一批末章状态，避免重复开局、重复冲突或提前进入后续阶段。",
+            "承接planned_chapter_ledger末章状态，避免重复开局、重复冲突或提前进入后续阶段。",
             "原框架阶段高于宏观节奏；不得在前10%/中70%边界处切换题材。",
             "保持本项目主线；项目资料只作连续性参考，不能把背景资料自动变成章节任务。",
-            "标题去重是硬约束：used_chapter_titles中的每个标题都已经用过，新标题不得与其中任何标题重复，也不得与本批次其他新标题重复；如果同一事件跨章继续，必须用本章新增的人物行动、冲突结果或关系变化重新命名，不能沿用上一章的事件短语。",
             "相邻章节应避免无意义重复，但不要求按固定轮换表更换开局、冲突或结尾；以当前人物处境和主线需要为准。",
             (
                 "当前批次与全书终局收尾窗口有交集：窗口内只落实已经安排的直接后果、行动、关系变化或主角处境落点；"
                 "不得新增主要任务、主要敌人、未知信息或等待回答的悬念；最后3章继续沿用已确认的收尾完结安排，"
                 "承接高潮的必要直接后果和最终落点，不重复验证同一成果，也不为填篇幅另开短线。"
                 if batch_terminal_overlap else
-                "上一批末章结尾已经是已发布触发点，下一批第一章必须从新反应、新结果或新阻力开始，不能复播末句、声音、动作落点或结论。"
+                "planned_chapter_ledger末章结尾已经是已发布触发点，下一批第一章必须从新反应、新结果或新阻力开始，不能复播末句、声音、动作落点或结论。"
             ),
         ]
         if batch_terminal_overlap and batch_start > 1:
@@ -12400,16 +11529,16 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
             )
         continuity = {
             "required_absolute_range": [batch_start, batch_end],
-            "master_plan": compact_master_plan,
             "planned_chapter_ledger": ledger,
-            "previous_batch_tail": previous_tail,
             "rules": continuity_rules,
         }
+        if compact_master_plan:
+            continuity["master_plan"] = compact_master_plan
         self._chapter_plan_event_progress(state)
         event_handoff = self._chapter_plan_event_handoff(
             state, batch_start, batch_end
         )
-        if event_handoff.get("completed_events") or event_handoff.get("active_events"):
+        if event_handoff.get("completed_events"):
             continuity["event_handoff"] = event_handoff
         locked_node_schedule = self._chapter_plan_locked_node_schedule(
             state, batch_start, batch_end
@@ -12514,7 +11643,7 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
         batch_start = int(stage_data.get("batch_start", 0) or 0)
         batch_end = int(stage_data.get("batch_end", 0) or 0)
         context = self._chapter_plan_event_placement_context(stage_data)
-        cache_context = str(getattr(self, "_chapter_plan_cache_context", "") or "")
+        cache_context = getattr(self, "_chapter_plan_cache_context", "") or ""
         worker = NovelChapterEventPlacementWorker(
             provider.get("base_url", ""),
             provider.get("api_key", ""),
@@ -12806,7 +11935,7 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
                 return
         self._chapter_plan_request_kind = "batch"
         context = self._chapter_plan_batch_context(state, batch_count)
-        cache_context = str(getattr(self, "_chapter_plan_cache_context", "") or "")
+        cache_context = getattr(self, "_chapter_plan_cache_context", "") or ""
         worker = NovelChapterPlanWorker(
             provider.get("base_url", ""),
             provider.get("api_key", ""),
@@ -15358,7 +14487,7 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
                 "persona": "",
                 "style_cards_version": 0,
                 "style_cards": [],
-                "units": _build_style_profile_units(style_reference, max_units=10, target_chars=2400),
+                "units": _build_style_profile_units(style_reference, target_chars=2400),
                 "merge_results": [],
             }
         if not entry.get("units"):
@@ -17496,7 +16625,7 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
         if not transient_retry or not str(getattr(self, "_chapter_ai_running_status_text", "") or ""):
             self._chapter_ai_running_status_text = str(status_text or "")
         context_text = str(context or "")
-        sent_context = context_text[:NOVEL_AI_CONTEXT_LIMIT]
+        sent_context = context_text
         retry_counts = getattr(self, "_chapter_ai_transient_retry_counts", {})
         retry_attempt = int(retry_counts.get(f"{chapter_id}:{action}", 0) or 0) if isinstance(retry_counts, dict) else 0
         self._log_novel_diagnostic(
@@ -17513,7 +16642,7 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
             sent_context_chars=len(sent_context),
             sent_context_utf8_bytes=len(sent_context.encode("utf-8", errors="replace")),
             context_limit=NOVEL_AI_CONTEXT_LIMIT,
-            context_truncated=len(context_text) > NOVEL_AI_CONTEXT_LIMIT,
+            context_truncated=False,
             context_fill_percent=round(
                 min(100.0, len(sent_context) * 100.0 / max(1, NOVEL_AI_CONTEXT_LIMIT)), 2
             ),
@@ -17566,6 +16695,8 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
 
     @staticmethod
     def _is_transient_chapter_ai_error(err):
+        if isinstance(err, NovelRequestContextLimitError):
+            return False
         text = clean_error_text(err).lower()
         transient_markers = (
             "upstream request failed",
@@ -17638,6 +16769,8 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
         are assembled outside ``NovelWritingWorker`` such as context building
         or a repair response that needs a refreshed prompt.
         """
+        if isinstance(err, NovelRequestContextLimitError):
+            return False
         if not force_retry and not self._is_transient_chapter_ai_error(err):
             return False
         if getattr(self, "_chapter_ai_stop_requested_by_user", False):

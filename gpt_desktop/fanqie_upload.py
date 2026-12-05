@@ -1944,6 +1944,7 @@ class _FanqieBrowserSession:
         chapter_number = str(chapter_number or "").strip()
         if not chapter_number:
             return False
+        self._last_existing_chapter_issue = ""
         title_selectors = tuple(title_selectors or ())
         body_selectors = tuple(
             body_selectors
@@ -1972,6 +1973,79 @@ class _FanqieBrowserSession:
         if editor_ready():
             return True
 
+        chapter_availability_reason = ""
+        chapter_exists_without_editor = False
+        response_listener = None
+
+        def chapter_matches(item):
+            if not isinstance(item, dict):
+                return False
+            value = str(item.get("index", "") or "").strip()
+            if value == chapter_number:
+                return True
+            title = str(item.get("title", "") or "").strip()
+            return bool(
+                re.match(
+                    rf"^第\s*{re.escape(chapter_number)}\s*章(?:\D|$)",
+                    title,
+                )
+            )
+
+        def capture_chapter_availability(response):
+            nonlocal chapter_availability_reason, chapter_exists_without_editor
+            path = urlsplit(str(getattr(response, "url", "") or "")).path
+            if path not in (
+                "/api/author/chapter/chapter_list/v1",
+                "/api/author/search/search_chapter/v0",
+            ):
+                return
+            try:
+                payload = response.json()
+            except Exception:
+                return
+            data = payload.get("data") if isinstance(payload, dict) else None
+            if not isinstance(data, dict):
+                return
+            items = data.get("search_chapter_list") or data.get("chapter_list") or []
+            if not isinstance(items, list):
+                return
+            for item in items:
+                if not chapter_matches(item):
+                    continue
+                chapter_exists_without_editor = True
+                reason = str(
+                    item.get("cant_modify_reason")
+                    or item.get("cannot_modify_reason")
+                    or item.get("modify_reason")
+                    or ""
+                ).strip()
+                if reason:
+                    chapter_availability_reason = reason
+                    return
+
+        def finish(result):
+            if response_listener is not None:
+                try:
+                    self.page.remove_listener("response", response_listener)
+                except Exception:
+                    pass
+            if result:
+                self._last_existing_chapter_issue = ""
+            elif chapter_availability_reason:
+                self._last_existing_chapter_issue = chapter_availability_reason
+            elif chapter_exists_without_editor:
+                self._last_existing_chapter_issue = "番茄后台已找到该章节，但当前没有可用的编辑入口"
+            else:
+                self._last_existing_chapter_issue = ""
+            return result
+
+        if callable(getattr(self.page, "on", None)):
+            response_listener = capture_chapter_availability
+            try:
+                self.page.on("response", response_listener)
+            except Exception:
+                response_listener = None
+
         work_id = _extract_id_from_url(work_url)
         if not work_id:
             work_id = _extract_id_from_url(str(getattr(self.page, "url", "") or ""))
@@ -1979,7 +2053,7 @@ class _FanqieBrowserSession:
             try:
                 self._goto(FANQIE_CHAPTER_MANAGE_URL_TEMPLATE.format(work_id=work_id))
             except Exception:
-                return False
+                return finish(False)
 
         number_pattern = re.compile(
             rf"(?:第\s*){re.escape(chapter_number)}\s*章(?:\D|$)"
@@ -2017,6 +2091,8 @@ class _FanqieBrowserSession:
                             continue
                         target_row_seen = True
                         links = row.locator("a[href*='/publish/'][href*='modifychapter']")
+                        if not links.count():
+                            chapter_exists_without_editor = True
                         for link_index in range(min(links.count(), 4)):
                             link = links.nth(link_index)
                             if not link.is_visible():
@@ -2067,7 +2143,7 @@ class _FanqieBrowserSession:
             timeout_ms=FANQIE_CHAPTER_LIST_READY_TIMEOUT_MS,
             stop_when_chapter_list_ready=True,
         ):
-            return True
+            return finish(True)
 
         # The chapter-management page exposes a search trigger instead of
         # loading all chapters at once.  Search by the absolute number and
@@ -2134,9 +2210,9 @@ class _FanqieBrowserSession:
                 except Exception:
                     time.sleep(0.3)
                 if click_editor_link_in_rows(timeout_ms=15000):
-                    return True
+                    return finish(True)
 
-        return False
+        return finish(False)
 
     def list_works(
         self,
@@ -2382,7 +2458,17 @@ class _FanqieBrowserSession:
                 body_selectors=body_selectors,
                 work_url=work_url,
             ):
-                raise FanqieUploadError(f"未找到番茄后台第{chapter_number}章，已停止批量修订。")
+                reason = str(
+                    getattr(self, "_last_existing_chapter_issue", "") or ""
+                ).strip()
+                if reason:
+                    raise FanqieUploadError(
+                        f"番茄后台第{chapter_number}章当前不可修改：{reason}。"
+                        "批量修订已停止。"
+                    )
+                raise FanqieUploadError(
+                    f"未找到番茄后台第{chapter_number}章，已停止批量修订。"
+                )
         elif not self._wait_for_visible(title_selectors, timeout_ms=15000):
             if not self._click_text(("新建章节", "创建章节", "新增章节", "写新章节", "章节管理")):
                 # Directly opening the publish route can take several seconds

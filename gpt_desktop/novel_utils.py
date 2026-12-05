@@ -169,10 +169,6 @@ CHAPTER_PLAN_EVENT_HANDOFF_GUIDANCE = (
 CHAPTER_PLAN_TITLE_LANGUAGE_GUIDANCE = (
     "【章节标题规则】"
     "标题只写章节主体，不带‘第几章’和序号；标题主体会直接展示给读者，必须是自然、具体、好读的网络小说标题，长度不超过15个汉字（不含章节序号和空白）。"
-    "标题只从outline已经写明的具体事实中命名，优先让实际行动的人物或明确发生变化的事物成为句子主体；"
-    "应落到本章真实发生的人物、场景、动作、冲突、结果或变化，不另造剧情。"
-    "先抓住本章最有辨识度的一个具体事件、人物动作、现场冲突、关键物件、地点变化、关系结果或当场反转，再从这个事实自然命名；"
-    "标题至少要让人能想象出一个正在发生的画面，可以使用对白式、结果式、冲突式、反转式或带悬念的表达，但悬念也必须落在具体的人、物、地点或动作上。"
     "标题不要写成策划标签、抽象概念、空泛情绪、案件名称、报告名称、编辑摘要、工作说明、流程名称或剧情术语，"
     "也不要用‘规则写进别墅’‘命运的转折’‘格局初成’‘关系推进’‘真相揭示’‘局势变化’等抽象表达代替故事标题；"
     "资料中的抽象总结必须还原成具体人物、动作、物件和结果，不能只换几个抽象近义词。"
@@ -2173,23 +2169,31 @@ _TEMPORARY_CHARACTER_NAME_MARKERS = (
     "姓名未明", "姓名不详", "姓名未知", "名字未明", "名字不详", "名字未知",
     "身份未明", "身份不详", "身份未知", "未命名", "无名", "匿名", "待定",
 )
+_TEMPORARY_CHARACTER_NOTES_MARKERS = (
+    "姓名未公开", "姓名尚未公开", "姓名暂未公开", "姓名未披露",
+    "姓名尚未披露", "姓名未公布", "真名未公开",
+)
 _GENERIC_CHARACTER_NAME_LABELS = {
     "内门弟子", "外门弟子", "内门天才", "外门天才", "陌生人", "神秘人",
     "黑衣人", "灰衣人", "白衣人", "来客", "路人", "弟子", "长老",
 }
 
 
-def _is_temporary_character_name(value):
-    """Return whether a character label explicitly says its name is unresolved."""
+def _is_temporary_character_name(value, notes=""):
+    """Return whether a character label or its notes says its name is unresolved."""
     text = _clean_entity_name(value)
     compact = _compact_text(text)
-    return bool(
-        compact
-        and (
-            any(marker in compact for marker in _TEMPORARY_CHARACTER_NAME_MARKERS)
-            or compact in {_compact_text(label) for label in _GENERIC_CHARACTER_NAME_LABELS}
-        )
-    )
+    notes_compact = _compact_text(notes)
+    if not compact:
+        return False
+    if (
+        any(marker in compact for marker in _TEMPORARY_CHARACTER_NAME_MARKERS)
+        or compact in {_compact_text(label) for label in _GENERIC_CHARACTER_NAME_LABELS}
+    ):
+        return True
+    if "旧名：" in notes_compact:
+        return False
+    return any(marker in notes_compact for marker in _TEMPORARY_CHARACTER_NOTES_MARKERS)
 
 
 def _merge_character_identity_text(current, incoming):
@@ -2292,12 +2296,13 @@ def _promote_character_identity(record, incoming_name, incoming_fields=None):
     if not isinstance(record, dict):
         return {}
     old_name = str(record.get("name", "") or "").strip()
+    old_notes = str(record.get("notes", "") or "").strip()
     new_name = _clean_entity_name(incoming_name)
     if (
         not old_name
         or not new_name
         or _compact_text(old_name).casefold() == _compact_text(new_name).casefold()
-        or not _is_temporary_character_name(old_name)
+        or not _is_temporary_character_name(old_name, old_notes)
         or _is_temporary_character_name(new_name)
     ):
         return {}
@@ -2307,7 +2312,9 @@ def _promote_character_identity(record, incoming_name, incoming_fields=None):
     notes = str(record.get("notes", "") or "").strip()
     old_label = f"旧名：{old_name}"
     if old_label not in notes:
-        record["notes"] = f"{notes}\n{old_label}".strip()
+        notes = f"{notes}\n{old_label}".strip()
+    if notes != str(record.get("notes", "") or "").strip():
+        record["notes"] = notes
         changed["notes"] = record["notes"]
     changed.update(_merge_character_identity_fields(record, incoming_fields))
     return changed
@@ -16112,17 +16119,18 @@ def _validate_long_form_memory_update(
                 if kind == "characters" and incoming_name and resolved_ref:
                     record = reference_maps[kind]["id_to_record"].get(resolved_ref, {})
                     current_name = str(record.get("name", "") or "").strip()
+                    current_notes = str(record.get("notes", "") or "").strip()
                     is_identity_promotion = bool(
                         _compact_text(current_name).casefold()
                         != _compact_text(incoming_name).casefold()
-                        and _is_temporary_character_name(current_name)
+                        and _is_temporary_character_name(current_name, current_notes)
                         and not _is_temporary_character_name(incoming_name)
                     )
                     if (
                         _compact_text(current_name).casefold()
                         != _compact_text(incoming_name).casefold()
                         and (
-                            not _is_temporary_character_name(current_name)
+                            not _is_temporary_character_name(current_name, current_notes)
                             or _is_temporary_character_name(incoming_name)
                         )
                     ):
@@ -16171,9 +16179,10 @@ def _validate_long_form_memory_update(
                 )
                 if is_promotion:
                     current_name = str(promotion_record.get("name", "") or "").strip()
+                    current_notes = str(promotion_record.get("notes", "") or "").strip()
                     if (
                         not name
-                        or not _is_temporary_character_name(current_name)
+                        or not _is_temporary_character_name(current_name, current_notes)
                         or _is_temporary_character_name(name)
                     ):
                         errors.append(

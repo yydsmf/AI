@@ -1933,6 +1933,7 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
         self._chapter_ai_sequence_active = False
         self._chapter_ai_sequence_chapter_id = ""
         self._chapter_ai_sequence_started_outline = ""
+        self._chapter_ai_sequence_token = 0
         self._auto_expand_all_active = False
         self._auto_expand_all_waiting_next = False
         self._auto_expand_all_total = 0
@@ -8339,10 +8340,46 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
             self._set_chapter_ai_button_danger(self.auto_expand_all_btn, False)
 
     def _on_chapter_ai_action_clicked(self, action):
-        if str(action or "") == "draft" and self._single_chapter_ai_action_active():
+        if self._chapter_ai_action_is_stop_request(action):
             self.stop_chapter_ai_action()
             return
         self.run_chapter_ai_action(action)
+
+    def _chapter_ai_action_is_stop_request(self, action):
+        """Return whether a chapter action button must stop existing work.
+
+        The visible draft button can be reused for both starting and stopping
+        expansion.  Its label may briefly lag behind a detached runner or a
+        queued retry callback, so the click route must inspect the workflow
+        state instead of relying on the label-specific single-chapter flag.
+        """
+        if str(action or "") != "draft":
+            return False
+        if any(
+            bool(getattr(self, name, False))
+            for name in (
+                "_auto_expand_all_active",
+                "_auto_expand_all_waiting_next",
+                "_chapter_ai_sequence_active",
+                "_chapter_ai_transient_retry_pending",
+            )
+        ):
+            return True
+        detached = self._current_background_chapter_runner()
+        if detached is not None:
+            try:
+                if detached._status_has_active_work():
+                    return True
+            except Exception:
+                pass
+        for name in ("writing_worker", "context_build_worker", "chapter_plan_worker"):
+            worker = getattr(self, name, None)
+            try:
+                if worker is not None and worker.isRunning():
+                    return True
+            except RuntimeError:
+                pass
+        return False
 
     def _single_chapter_ai_action_active(self):
         if getattr(self, "_auto_expand_all_active", False):
@@ -10116,8 +10153,7 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
             _core_motive_progression_guidance()
         )
         title_deduplication_guidance = (
-            "标题去重是硬约束：existing_chapters和batch_continuity.planned_chapter_ledger中的标题均已使用；新标题不得重复；"
-            "如果同一事件跨章继续，必须用本章新增的人物行动、冲突结果或关系变化重新命名，不能沿用上一章的事件短语。\n\n"
+            "标题去重是硬约束：existing_chapters和batch_continuity.planned_chapter_ledger中的标题均已使用；新标题不得重复。\n\n"
         )
         instruction_prefix = (
             "请根据以下 JSON 项目档案生成章节规划。只规划 requested_new_chapters 指定数量的新章节；"
@@ -12912,6 +12948,9 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
         self._chapter_ai_sequence_active = False
         self._chapter_ai_sequence_chapter_id = ""
         self._chapter_ai_sequence_started_outline = ""
+        self._chapter_ai_sequence_token = int(
+            getattr(self, "_chapter_ai_sequence_token", 0) or 0
+        ) + 1
         self._refresh_chapter_ai_action_labels()
 
     def _stage_chapter_ai_draft_for_memory_finalize(self, final_text):
@@ -17033,6 +17072,19 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
             except (TypeError, ValueError):
                 stored_attempt = 0
             if stage == "memory_repair":
+                current_errors = self._memory_bundle_validation_errors(final_text, bundle)
+                if not current_errors:
+                    self._chapter_ai_memory_pending["errors"] = []
+                    if (self.current_chapter_index + 1) % 10 == 0:
+                        self._start_memory_reconciliation(final_text, bundle)
+                    else:
+                        self._chapter_ai_memory_pending = {}
+                        self.chapter_ai_preview.setPlainText(final_text)
+                        self._apply_style_final_result(
+                            final_text, bundle, memory_validated=True
+                        )
+                    return
+                self._chapter_ai_memory_pending["errors"] = current_errors
                 # Retry the failed request in the same logical repair slot; do
                 # not reset the validation budget or create an automatic loop.
                 resume_attempt = stored_attempt if 0 < stored_attempt <= _CHAPTER_AI_MAX_RETRIES else 0
@@ -17064,14 +17116,40 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
                     "当前记忆无法安全回滚，已停止扩写以避免破坏后续章节。"
                 )
                 title = "章节状态不完整"
+            # This guard can run after the draft click has marked the sequence
+            # active but before any worker starts. Clear every pending workflow
+            # marker so the UI cannot remain in a false "expanding" state.
+            self._chapter_ai_sequence_active = False
+            self._chapter_ai_sequence_chapter_id = ""
+            self._chapter_ai_sequence_started_outline = ""
+            self._chapter_ai_sequence_token = int(
+                getattr(self, "_chapter_ai_sequence_token", 0) or 0
+            ) + 1
+            self._chapter_ai_stop_requested_by_user = False
+            self._chapter_ai_style_workflow_active = False
+            self._chapter_ai_active_task = {}
+            self._chapter_ai_running_action = ""
+            self._chapter_ai_running_context = ""
+            self._chapter_ai_running_chapter_id = ""
+            self._chapter_ai_transient_retry_pending = False
+            self._chapter_ai_transient_retry_counts = {}
+            self._chapter_ai_transient_retry_token = int(
+                getattr(self, "_chapter_ai_transient_retry_token", 0) or 0
+            ) + 1
             if getattr(self, "_auto_expand_all_active", False):
+                stop_detail = (
+                    "长期状态已提交，但章节资料不完整。"
+                    if not self._auto_expand_chapter_has_committed_memory(chapter)
+                    else "本章正文、摘要和长期状态已完整提交，不会重复扩写。"
+                )
                 self._stop_auto_expand_all(
-                    f"自动扩写已停止：第{self.current_chapter_index + 1}章长期状态已提交，但章节资料不完整。"
+                    f"自动扩写已停止：第{self.current_chapter_index + 1}章{stop_detail}"
                 )
             else:
                 self.set_status_tip(message)
                 QMessageBox.information(self, title, message)
                 self._set_chapter_ai_actions_enabled(True)
+                self._refresh_chapter_ai_action_labels()
             return
         had_memory_checkpoint = bool(chapter.get("ai_generation_checkpoint"))
         checkpoint_stage = (
@@ -17158,9 +17236,21 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
                 self._set_chapter_ai_actions_enabled(False)
                 self.set_status_tip("正在后台准备本章资料...")
                 self._chapter_ai_sequence_active = True
+                self._chapter_ai_stop_requested_by_user = False
+                self._chapter_ai_sequence_token = int(
+                    getattr(self, "_chapter_ai_sequence_token", 0) or 0
+                ) + 1
+                sequence_token = self._chapter_ai_sequence_token
                 self._refresh_chapter_ai_action_labels()
                 self._schedule_chapter_task_callback(
-                    0, lambda tab: tab._start_chapter_ai_sequence()
+                    0,
+                    lambda tab, token=sequence_token: (
+                        tab._start_chapter_ai_sequence()
+                        if getattr(tab, "_chapter_ai_sequence_active", False)
+                        and int(getattr(tab, "_chapter_ai_sequence_token", 0) or 0) == token
+                        and not getattr(tab, "_chapter_ai_stop_requested_by_user", False)
+                        else None
+                    ),
                 )
                 return
             self._start_chapter_ai_sequence()
@@ -17195,14 +17285,11 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
     def stop_chapter_ai_action(self):
         detached = self._current_background_chapter_runner()
         if detached is not None and not getattr(self, "_is_detached_auto_runner", False):
-            local_writing = getattr(self, "writing_worker", None)
-            local_context = getattr(self, "context_build_worker", None)
-            local_plan = getattr(self, "chapter_plan_worker", None)
-            local_active = any(
-                worker is not None and worker.isRunning()
-                for worker in (local_writing, local_context, local_plan)
-            )
-            if not local_active and detached._status_has_active_work():
+            try:
+                detached_active = bool(detached._status_has_active_work())
+            except Exception:
+                detached_active = False
+            if detached_active:
                 detached.stop_chapter_ai_action()
                 # The hidden runner owns the real worker, so mirror its
                 # terminal status and recalculate the visible-page lock
@@ -17285,6 +17372,26 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
                 if "中止" not in current_status and "停止" not in current_status:
                     action = str(getattr(self, "_chapter_ai_running_action", "") or "")
                     action_label = self._status_action_label(action) or "AI 辅助生成"
+                    self.set_status_tip(f"{action_label}已中止。")
+            elif (
+                getattr(self, "_chapter_ai_sequence_active", False)
+                or getattr(self, "_auto_expand_all_waiting_next", False)
+                or (getattr(self, "_chapter_task_timer_owner", None) or {}).get("pending", 0)
+            ):
+                # The next stage may still be queued before its worker exists.
+                # Invalidate that callback instead of returning with a false
+                # active state that can start the request after the user stops.
+                self._chapter_ai_stop_requested_by_user = True
+                self._chapter_ai_transient_retry_pending = False
+                self._chapter_ai_transient_retry_token = int(
+                    getattr(self, "_chapter_ai_transient_retry_token", 0) or 0
+                ) + 1
+                self._reset_chapter_ai_sequence()
+                self._set_chapter_ai_actions_enabled(True)
+                action = str(getattr(self, "_chapter_ai_running_action", "") or "")
+                action_label = self._status_action_label(action) or "AI 辅助生成"
+                current_status = str(getattr(self, "_status_message", "") or "")
+                if "中止" not in current_status and "停止" not in current_status:
                     self.set_status_tip(f"{action_label}已中止。")
             return
         self._chapter_ai_stop_requested_by_user = True

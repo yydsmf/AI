@@ -823,6 +823,111 @@ class NovelWritingStateTests(unittest.TestCase):
 
         self.assertEqual(started, [True])
 
+    def test_draft_button_stops_auto_expand_instead_of_starting_single_chapter(self):
+        tab = NovelWritingTab.__new__(NovelWritingTab)
+        tab._auto_expand_all_active = True
+        tab._auto_expand_all_waiting_next = False
+        tab._chapter_ai_sequence_active = False
+        tab._chapter_ai_transient_retry_pending = False
+        tab._current_background_chapter_runner = lambda: None
+        stopped = []
+        started = []
+        tab.stop_chapter_ai_action = lambda: stopped.append(True)
+        tab.run_chapter_ai_action = lambda action: started.append(action)
+
+        tab._on_chapter_ai_action_clicked("draft")
+
+        self.assertEqual(stopped, [True])
+        self.assertEqual(started, [])
+
+    def test_background_single_chapter_stop_button_does_not_start_new_draft(self):
+        class RunningDetached:
+            _background_task_kind = "single_chapter"
+
+            def _status_has_active_work(self):
+                return True
+
+        tab = NovelWritingTab.__new__(NovelWritingTab)
+        tab._current_background_chapter_runner = lambda: RunningDetached()
+        stopped = []
+        started = []
+        tab.stop_chapter_ai_action = lambda: stopped.append(True)
+        tab.run_chapter_ai_action = lambda action: started.append(action)
+
+        tab._on_chapter_ai_action_clicked("draft")
+
+        self.assertEqual(stopped, [True])
+        self.assertEqual(started, [])
+
+    def test_stop_prefers_detached_runner_even_when_foreground_worker_is_stale(self):
+        class RunningWorker:
+            def isRunning(self):
+                return True
+
+        class RunningDetached:
+            _background_task_kind = "single_chapter"
+
+            def __init__(self):
+                self.active = True
+                self.stopped = 0
+
+            def _status_has_active_work(self):
+                return self.active
+
+            def stop_chapter_ai_action(self):
+                self.stopped += 1
+                self.active = False
+
+        runner = RunningDetached()
+        tab = NovelWritingTab.__new__(NovelWritingTab)
+        tab._is_detached_auto_runner = False
+        tab._current_background_chapter_runner = lambda: runner
+        tab.writing_worker = RunningWorker()
+        tab.context_build_worker = None
+        tab.chapter_plan_worker = None
+        tab._sync_detached_auto_status = lambda _runner: None
+        tab._update_detached_auto_source_lock = lambda: None
+        tab._schedule_chapter_task_callback = lambda *_args: None
+        tab.set_status_tip = lambda _text: None
+
+        tab.stop_chapter_ai_action()
+
+        self.assertEqual(runner.stopped, 1)
+        self.assertFalse(runner.active)
+
+    def test_stop_invalidates_queued_single_chapter_start_before_worker_exists(self):
+        tab = NovelWritingTab.__new__(NovelWritingTab)
+        tab._is_detached_auto_runner = True
+        tab.current_chapter_index = 0
+        tab.writing_worker = None
+        tab.context_build_worker = None
+        tab.chapter_plan_worker = None
+        tab._chapter_ai_sequence_active = False
+        tab._chapter_ai_sequence_token = 0
+        tab._chapter_ai_stop_requested_by_user = False
+        tab._chapter_ai_transient_retry_pending = False
+        tab._chapter_task_timer_owner = None
+        tab._discard_partial_preview_for_auto_rewrite = lambda source="": None
+        tab._set_chapter_ai_actions_enabled = lambda _enabled: None
+        tab._refresh_chapter_ai_action_labels = lambda: None
+        tab._current_chapter_id = lambda: "chapter-1"
+        tab.set_status_tip = lambda text: setattr(tab, "_status", text)
+        scheduled = []
+        started = []
+        tab._schedule_chapter_task_callback = lambda _delay, callback: scheduled.append(callback)
+        tab._start_chapter_ai_sequence = lambda: started.append(True)
+
+        tab.run_chapter_ai_action("draft")
+        self.assertEqual(len(scheduled), 1)
+        self.assertTrue(tab._chapter_ai_sequence_active)
+
+        tab.stop_chapter_ai_action()
+        scheduled[0](tab)
+
+        self.assertFalse(tab._chapter_ai_sequence_active)
+        self.assertTrue(tab._chapter_ai_stop_requested_by_user)
+        self.assertEqual(started, [])
+
     def test_single_chapter_runner_keeps_first_chapter_index_zero(self):
         chapter = _new_chapter(0)
         tab = NovelWritingTab.__new__(NovelWritingTab)
@@ -3480,8 +3585,16 @@ class NovelWritingStateTests(unittest.TestCase):
         }
         tab.current_chapter_index = 0
         tab._auto_expand_all_active = False
+        tab._chapter_ai_sequence_active = True
+        tab._chapter_ai_sequence_chapter_id = chapter["id"]
+        tab._chapter_ai_transient_retry_pending = True
+        tab._chapter_ai_transient_retry_token = 4
         tab._current_novel_ai_selection = lambda: ({"id": "provider"}, "model", "")
+        tab._current_background_chapter_runner = lambda: None
         tab.set_status_tip = lambda text: setattr(tab, "_status", text)
+        enabled = []
+        tab._set_chapter_ai_actions_enabled = enabled.append
+        tab._refresh_chapter_ai_action_labels = lambda: None
 
         with patch("gpt_desktop.novel_writing_tab.QMessageBox.information") as information:
             tab._start_chapter_ai_sequence()
@@ -3490,6 +3603,11 @@ class NovelWritingStateTests(unittest.TestCase):
         self.assertIn("不能再次扩写", tab._status)
         self.assertEqual(chapter["text"], "完整正文")
         self.assertFalse(getattr(tab, "_chapter_ai_sequence_active", False))
+        self.assertEqual(tab._chapter_ai_sequence_chapter_id, "")
+        self.assertFalse(tab._chapter_ai_transient_retry_pending)
+        self.assertEqual(tab._chapter_ai_transient_retry_token, 5)
+        self.assertEqual(enabled, [True])
+        self.assertFalse(tab._chapter_ai_action_is_stop_request("draft"))
 
     def test_auto_sequence_stops_when_committed_chapter_material_was_cleared(self):
         chapter = _new_chapter(0)
@@ -5750,6 +5868,9 @@ class NovelWritingStateTests(unittest.TestCase):
         tab._note_project_dirty = lambda: None
         tab._set_partial_chapter_ai_preview_state = lambda *_args: None
         tab._chapter_ai_memory_pending = {}
+        tab._memory_bundle_validation_errors = lambda *_args: [
+            "state_reconciliation.checked必须为true"
+        ]
         tab._store_memory_repair_checkpoint(
             "memory_repair",
             final_text,
@@ -5771,6 +5892,59 @@ class NovelWritingStateTests(unittest.TestCase):
         self.assertEqual(started[0][1], bundle)
         self.assertEqual(started[0][2], ["state_reconciliation.checked必须为true"])
         self.assertEqual(tab.current_project["chapters"][0]["ai_generation_checkpoint"]["stage"], "memory_repair")
+
+    def test_chapter_sequence_commits_repair_checkpoint_when_local_revalidation_passes(self):
+        chapter = _new_chapter(0)
+        chapter["outline"] = "原规划提纲"
+        chapter["memory_sync_status"] = "failed"
+        final_text = "已经完成审校的正文终稿。"
+        bundle = {
+            "outline": "实际提纲",
+            "summary": "本章摘要",
+            "key_facts": "关键事实",
+            "memory_update": {"state_reconciliation": {"checked": True}},
+        }
+        tab = NovelWritingTab.__new__(NovelWritingTab)
+        tab.current_project = {
+            "chapters": [chapter],
+            "long_form_memory": {"schema_version": "2", "revision": 107},
+        }
+        tab.current_chapter_index = 0
+        tab.current_project_path = "/tmp/repair-resume-valid.json"
+        tab.chapter_outline = _FakePlainTextEdit(chapter["outline"])
+        tab.chapter_summary = _FakePlainTextEdit(chapter.get("summary", ""))
+        tab.chapter_key_facts = _FakePlainTextEdit(chapter.get("key_facts", ""))
+        tab.chapter_linked = _FakeLineEdit("")
+        tab.chapter_ai_preview = _FakePlainTextEdit("")
+        tab.chapter_ai_stream_text = ""
+        tab._chapter_ai_buttons_by_action = {}
+        tab._auto_expand_all_active = False
+        tab._flush_current_editors = lambda: None
+        tab._current_novel_ai_selection = lambda: ({"name": "hubway.cc"}, "gpt-5.5", "")
+        tab._note_project_dirty = lambda: None
+        tab._set_partial_chapter_ai_preview_state = lambda *_args: None
+        tab._chapter_ai_memory_pending = {}
+        tab._memory_bundle_validation_errors = lambda *_args: []
+        tab._store_memory_repair_checkpoint(
+            "memory_repair",
+            final_text,
+            bundle,
+            validation_errors=["旧版本校验错误"],
+            repair_attempt=3,
+            status="failed",
+        )
+        committed = []
+        tab._apply_style_final_result = lambda *args, **kwargs: committed.append((args, kwargs))
+        tab._start_memory_repair = lambda *_args: self.fail(
+            "已通过本地复验的检查点不应再次调用修复模型"
+        )
+
+        tab._start_chapter_ai_sequence()
+
+        self.assertEqual(len(committed), 1)
+        self.assertEqual(committed[0][0], (final_text, bundle))
+        self.assertEqual(committed[0][1], {"memory_validated": True})
+        self.assertEqual(tab.chapter_ai_preview.toPlainText(), final_text)
 
     def test_legacy_logic_repair_checkpoint_resumes_combined_prose_review(self):
         chapter = _new_chapter(0)

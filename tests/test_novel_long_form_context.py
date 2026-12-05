@@ -9284,6 +9284,57 @@ class NovelLongFormContextTests(unittest.TestCase):
         self.assertIn("正式姓名已进入宗门名册", promoted["notes"])
         self.assertIn("旧名：内门弟子（姓名未明）", promoted["notes"])
 
+    def test_character_with_unpublished_name_in_notes_can_be_promoted(self):
+        chapter = _new_chapter(0)
+        chapter["text"] = "严立群拒绝检查，转身离开评估室。"
+        project = self._project_with_current_chapter(chapter)
+        existing = {
+            "id": "character-c020",
+            "name": "主考专家",
+            "role": "特殊医学能力评估的主考专家",
+            "goal": "依其所坚持的标准评定冷秋白本项表现",
+            "secret": "",
+            "voice": "冷硬、强调时限和唯一结论",
+            "notes": "姓名未公开；不得将身体异常写成已确诊疾病。",
+        }
+        project["characters"] = [existing]
+        update = self._strict_update(project)
+        update["record_updates"]["characters"] = [{
+            "operation": "update",
+            "ref": existing["id"],
+            "name": "严立群",
+            "identity_patch": {
+                "old_name": "主考专家",
+                "new_name": "严立群",
+            },
+            "state": "拒绝检查并离开评估室。",
+            "changes": ["依据正文将临时称谓升级为正式姓名"],
+            "evidence_quote": "严立群拒绝检查",
+        }]
+        update["current_chapter_character_refs"] = [existing["id"]]
+
+        self.assertTrue(_apply_long_form_memory_update(
+            project, 0, update, final_text=chapter["text"]
+        ))
+        promoted = project["characters"][0]
+        self.assertEqual(promoted["id"], existing["id"])
+        self.assertEqual(promoted["name"], "严立群")
+        self.assertIn("姓名未公开", promoted["notes"])
+        self.assertIn("旧名：主考专家", promoted["notes"])
+        self.assertEqual(_promote_character_identity(promoted, "严教授"), {})
+        self.assertEqual(promoted["name"], "严立群")
+        renamed = self._strict_update(project)
+        renamed["record_updates"]["characters"] = [{
+            "operation": "update",
+            "ref": existing["id"],
+            "name": "严教授",
+            "state": "再次出现。",
+        }]
+        rename_errors = _validate_long_form_memory_update(project, 0, renamed)
+        self.assertTrue(any("只能把临时人物升级为正式姓名" in error for error in rename_errors))
+        runtime = project["long_form_memory"]["record_runtime"]["characters"]
+        self.assertIn(existing["id"], runtime)
+
     def test_character_identity_fields_accept_legacy_top_level_and_nested_shapes(self):
         self.assertEqual(
             _character_identity_fields_from_item({

@@ -1490,6 +1490,72 @@ class FanqieUploadTests(unittest.TestCase):
                 chapter_number=9,
             )
 
+    def test_resume_prompt_continues_updated_chapter_and_discards_stale_draft(self):
+        class FakeAction:
+            def __init__(self, clicked, name):
+                self.clicked = clicked
+                self.name = name
+
+            def click(self, timeout=None):
+                self.clicked.append(self.name)
+
+        class FakeLocator:
+            def __init__(self, items):
+                self.items = items
+
+            def count(self):
+                return len(self.items)
+
+            def nth(self, index):
+                return self.items[index]
+
+            @property
+            def first(self):
+                return self.items[0]
+
+        class FakeModal:
+            def __init__(self, text, buttons, clicked):
+                self.text = text
+                self.buttons = set(buttons)
+                self.clicked = clicked
+
+            def is_visible(self):
+                return True
+
+            def inner_text(self, timeout=None):
+                return self.text
+
+            def get_by_text(self, name, exact=False):
+                if exact and name in self.buttons:
+                    return FakeLocator([FakeAction(self.clicked, name)])
+                return FakeLocator([])
+
+        class FakePage:
+            def __init__(self, text, buttons):
+                self.clicked = []
+                self.modal = FakeModal(text, buttons, self.clicked)
+
+            def locator(self, _selector):
+                return FakeLocator([self.modal])
+
+            def wait_for_timeout(self, _milliseconds):
+                return None
+
+        chapter_browser = object.__new__(_FanqieBrowserSession)
+        chapter_browser.page = FakePage(
+            "有刚刚更新的章节，是否继续编辑？", ("放弃", "继续编辑")
+        )
+        self.assertTrue(chapter_browser._dismiss_resume_prompt(continue_existing=True))
+        self.assertEqual(chapter_browser.page.clicked, ["继续编辑"])
+
+        draft_browser = object.__new__(_FanqieBrowserSession)
+        draft_browser.page = FakePage(
+            "有刚刚更新的草稿，是否继续编辑？",
+            ("放弃继续编辑", "继续编辑"),
+        )
+        self.assertTrue(draft_browser._dismiss_resume_prompt())
+        self.assertEqual(draft_browser.page.clicked, ["放弃继续编辑"])
+
     def test_revision_opens_existing_chapter_by_number_and_reuses_editor_flow(self):
         class FakeField:
             def __init__(self, class_name="", placeholder="", on_fill=None):
@@ -1610,7 +1676,7 @@ class FanqieUploadTests(unittest.TestCase):
         browser = object.__new__(_FanqieBrowserSession)
         browser.page = FakePage()
         browser._goto = lambda _url: None
-        browser._dismiss_resume_prompt = lambda: None
+        browser._dismiss_resume_prompt = lambda **_kwargs: None
         browser._click_text = lambda _names, exact=False: self.fail(
             "修订已有章节不应通过新建章节入口"
         )

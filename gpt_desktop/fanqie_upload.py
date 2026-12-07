@@ -1905,8 +1905,15 @@ class _FanqieBrowserSession:
             f"正文长度 {actual_body_length or 0}/{expected_body_length}。"
         )
 
-    def _dismiss_resume_prompt(self):
-        """Discard a stale browser draft before creating the next chapter."""
+    def _dismiss_resume_prompt(self, continue_existing=False):
+        """Resolve the platform resume dialog without blocking the editor.
+
+        A new-chapter draft should keep the historical behavior of discarding
+        a stale browser draft.  When an existing chapter is opened, the
+        platform instead asks whether to continue editing the freshly loaded
+        chapter; continuing is required because that dialog otherwise masks
+        the real ProseMirror editor.
+        """
         try:
             modals = self.page.locator(".byte-modal-wrapper,[role='dialog']")
             for index in range(min(modals.count(), 8)):
@@ -1914,9 +1921,15 @@ class _FanqieBrowserSession:
                 if not modal.is_visible():
                     continue
                 modal_text = str(modal.inner_text(timeout=1000) or "")
-                if "有刚刚更新的草稿" not in modal_text:
+                is_updated_chapter_prompt = "有刚刚更新的章节" in modal_text
+                is_updated_draft_prompt = "有刚刚更新的草稿" in modal_text
+                if not (is_updated_chapter_prompt or is_updated_draft_prompt):
                     continue
-                for name in ("放弃继续编辑", "放弃", "取消继续编辑"):
+                if is_updated_chapter_prompt or continue_existing:
+                    action_names = ("继续编辑",)
+                else:
+                    action_names = ("放弃继续编辑", "放弃", "取消继续编辑")
+                for name in action_names:
                     try:
                         locator = modal.get_by_text(name, exact=True)
                         if locator.count():
@@ -2469,6 +2482,10 @@ class _FanqieBrowserSession:
                 raise FanqieUploadError(
                     f"未找到番茄后台第{chapter_number}章，已停止批量修订。"
                 )
+            # This confirmation is rendered only after the existing chapter
+            # route loads, so the initial prompt check above cannot see it.
+            # Continue editing to remove the modal before touching the body.
+            self._dismiss_resume_prompt(continue_existing=True)
         elif not self._wait_for_visible(title_selectors, timeout_ms=15000):
             if not self._click_text(("新建章节", "创建章节", "新增章节", "写新章节", "章节管理")):
                 # Directly opening the publish route can take several seconds

@@ -17,7 +17,7 @@ CACHE_CONTEXT_SCHEMA_VERSION = "novel-cache-context-v3"
 # The shared preflight gate deliberately uses one provider-neutral unit.
 # Provider-reported token usage remains available as post-request diagnostics,
 # but it is never used to estimate or admit a request before transport.
-NOVEL_AI_CONTEXT_LIMIT = 256000  # characters
+NOVEL_AI_CONTEXT_LIMIT = 300000  # characters
 CACHE_STABLE_END_MARKER = "【缓存稳定资料结束】"
 CACHE_STABLE_START_MARKER = "【缓存固定资料】"
 CACHE_DYNAMIC_START_MARKER = "【本轮动态资料】"

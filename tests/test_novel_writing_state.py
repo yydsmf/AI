@@ -6492,6 +6492,218 @@ class NovelWritingStateTests(unittest.TestCase):
         self.assertEqual(tab._chapter_ai_memory_pending["final_text"], repaired)
         self.assertEqual(tab.chapter_ai_preview.toPlainText(), repaired)
 
+    def test_logic_repair_uses_existing_review_then_memory_finalize_flow(self):
+        chapter = _new_chapter(0)
+        tab = NovelWritingTab.__new__(NovelWritingTab)
+        original = "货车撞上路边的行人。交警随后认定他追尾全责。"
+        repaired = "货车撞上路边的行人。交警随后认定他因撞伤行人承担相应责任。"
+        issue = {
+            "severity": "major",
+            "category": "causality",
+            "earlier_quote": "货车撞上路边的行人",
+            "later_quote": "他追尾全责",
+            "explanation": "正文写明撞到路边行人，却把责任原因写成追尾。",
+        }
+        tab.current_project = {"chapters": [chapter], "long_form_memory": {"revision": 0}}
+        tab.current_chapter_index = 0
+        tab.chapter_ai_preview = _FakePlainTextEdit(original)
+        tab._chapter_ai_memory_pending = {
+            "chapter_id": chapter["id"], "final_text": original,
+            "logic_audit_required": True, "logic_issues": [],
+            "prose_review_required": True,
+            "prose_patch_rounds": 0,
+        }
+        tab._log_novel_diagnostic = lambda *_args, **_kwargs: None
+        tab._chapter_ai_checkpoint_hash = lambda text: str(len(str(text or "")))
+        tab._clear_transient_chapter_ai_retry = lambda *_args, **_kwargs: None
+        tab._store_memory_finalize_checkpoint = lambda *_args, **_kwargs: None
+        finalized = []
+        tab._start_memory_finalize = lambda text, **kwargs: finalized.append((text, kwargs))
+        failures = []
+        tab._fail_memory_sync = lambda message: failures.append(message)
+
+        tab._handle_prose_review_ready(json.dumps({
+            "logic_audit": {"checked": True, "issues": [issue]},
+            "prose_review": {"checked": True, "issues": [], "blocking_issues": []},
+            "repair_patches": [],
+            "logic_repair_patches": [{
+                "issue_index": 1,
+                "original_quote": "他追尾全责",
+                "replacement_text": "他因撞伤行人承担相应责任",
+            }],
+        }, ensure_ascii=False))
+
+        self.assertEqual(failures, [])
+        self.assertEqual(finalized, [(repaired, {"resumed": True, "prose_patch_applied": True})])
+        self.assertEqual(tab._chapter_ai_memory_pending["logic_issues"], [])
+
+    def test_empty_followup_audit_cannot_clear_unchanged_hard_logic_evidence(self):
+        chapter = _new_chapter(0)
+        tab = NovelWritingTab.__new__(NovelWritingTab)
+        text = "货车撞上路边的行人。交警随后认定他追尾全责。"
+        issue = {
+            "severity": "major", "category": "causality",
+            "earlier_quote": "货车撞上路边的行人",
+            "later_quote": "他追尾全责",
+            "explanation": "撞到路边行人和追尾责任的事故类型不一致。",
+        }
+        tab.current_project = {"chapters": [chapter], "long_form_memory": {"revision": 0}}
+        tab.current_chapter_index = 0
+        tab.chapter_ai_preview = _FakePlainTextEdit(text)
+        tab._chapter_ai_memory_pending = {
+            "chapter_id": chapter["id"], "final_text": text,
+            "logic_audit_required": True, "logic_issues": [issue],
+            "prose_review_required": True,
+            "prose_patch_rounds": 0,
+        }
+        tab._log_novel_diagnostic = lambda *_args, **_kwargs: None
+        tab._schedule_transient_chapter_ai_retry = lambda *_args, **kwargs: False
+        tab._start_memory_finalize = lambda *_args, **_kwargs: self.fail(
+            "旧硬逻辑证据仍在时，空审读不能进入记忆整理"
+        )
+        failures = []
+        tab._fail_memory_sync = lambda message: failures.append(message)
+
+        tab._handle_prose_review_ready(json.dumps({
+            "logic_audit": {"checked": True, "issues": []},
+            "prose_review": {"checked": True, "issues": [], "blocking_issues": []},
+            "repair_patches": [],
+            "logic_repair_patches": [],
+        }, ensure_ascii=False))
+
+        self.assertEqual(len(failures), 1)
+        self.assertIn("前后证据", failures[0])
+        self.assertEqual(tab._chapter_ai_memory_pending["logic_issues"], [issue])
+
+    def test_local_hints_do_not_force_repairs_or_a_second_review(self):
+        body = "去年她撞了人。今年他追尾全责。"
+        tab = NovelWritingTab.__new__(NovelWritingTab)
+        chapter = _new_chapter(0)
+        tab.current_project = {"chapters": [chapter]}
+        tab.current_chapter_index = 0
+        tab.chapter_ai_preview = _FakePlainTextEdit("")
+        tab._ai_project_snapshot = lambda: deepcopy(tab.current_project)
+        tab._store_memory_finalize_checkpoint = lambda *args, **kwargs: True
+        tab._next_novel_diagnostic_request_id = lambda *args: "test"
+        calls = []
+        tab._start_chapter_ai_worker = lambda action, context, *args, **kwargs: calls.append((action, context))
+        tab._start_prose_review(body, logic_issues=[{
+            "source": "local_scan_accident_definition", "earlier_quote": "去年她撞了人", "later_quote": "今年他追尾全责",
+        }])
+        self.assertIn("待核实的事件描述", calls[0][1])
+        self.assertNotIn("必须逐项复核的未闭环硬逻辑问题", calls[0][1])
+        self.assertEqual(tab._chapter_ai_memory_pending["logic_issues"], [])
+        tab._handle_prose_review_ready(json.dumps({
+            "logic_audit": {"checked": True, "issues": []}, "prose_review": {"checked": True, "issues": []},
+            "repair_patches": [], "logic_repair_patches": [],
+        }))
+        self.assertEqual([action for action, _ in calls], ["prose_review", "memory_finalize"])
+        self.assertEqual(tab._chapter_ai_memory_pending["final_text"], body)
+        self.assertEqual(chapter["text"], "")
+
+    def test_cross_chapter_review_carries_unfixed_issue_and_only_patches_current_text(self):
+        tab = NovelWritingTab.__new__(NovelWritingTab)
+        previous, current = _new_chapter(0), _new_chapter(1)
+        previous["text"] = "她的车撞上了路口的行人。"
+        body = "我撞了人之后，他却写成追尾全责。"
+        tab.current_project = {"chapters": [previous, current], "long_form_memory": {"active_facts": [{
+            "id": "AF-0001", "evidence": previous["text"], "evidence_chapter_id": previous["id"],
+            "fact": "她撞了行人。",
+        }]}}
+        tab.current_chapter_index = 1
+        tab.chapter_ai_preview = _FakePlainTextEdit("")
+        tab._ai_project_snapshot = lambda: deepcopy(tab.current_project)
+        tab._next_novel_diagnostic_request_id = lambda *args: "offline"
+        tab._store_memory_finalize_checkpoint = lambda *args, **kwargs: True
+        tab._log_novel_diagnostic = lambda *args, **kwargs: None
+        calls, retries = [], []
+        tab._start_chapter_ai_worker = lambda action, *args, **kwargs: calls.append(action)
+        tab._schedule_transient_chapter_ai_retry = lambda action, msg, **kwargs: retries.append(msg) or True
+        issue = {"severity": "major", "category": "fact_boundary", "earlier_quote": "撞上了路口的行人",
+                 "later_quote": "他却写成追尾全责", "explanation": "前章确认撞到行人，事故对象不符。"}
+        tab._start_prose_review(body, resumed=True, logic_issues=[issue])
+        result = {"logic_audit": {"checked": True, "issues": []}, "prose_review": {"checked": True, "issues": []},
+                  "repair_patches": [], "logic_repair_patches": []}
+        tab._handle_prose_review_ready(json.dumps(result))
+        self.assertIn("前后证据", retries[0])
+        self.assertEqual(calls, ["prose_review"])
+        result["logic_audit"]["issues"] = [issue]
+        result["logic_repair_patches"] = [{"issue_index": 1, "original_quote": "他却写成追尾全责",
+                                             "replacement_text": "他认定我负全责"}]
+        tab._handle_prose_review_ready(json.dumps(result))
+        self.assertEqual(calls, ["prose_review", "memory_finalize"])
+        self.assertEqual(tab._chapter_ai_memory_pending["final_text"], "我撞了人之后，他认定我负全责。")
+        self.assertEqual(previous["text"], "她的车撞上了路口的行人。")
+        self.assertFalse(current["text"])
+
+    def test_review_retry_preserves_confirmed_issues_and_discards_partial_edits(self):
+        body = "屏风早已撤下。管事扑向屏风边缘。她抬头望了一眼窗外。"
+        issue = {"earlier_quote": "屏风早已撤下", "later_quote": "管事扑向屏风边缘", "severity": "major",
+                 "category": "object_state", "explanation": "屏风撤下后已经不在原处。"}
+        chapter = _new_chapter(0)
+        tab = NovelWritingTab.__new__(NovelWritingTab)
+        tab.current_project = {"chapters": [chapter]}
+        tab.current_chapter_index = 0
+        tab.chapter_ai_preview = _FakePlainTextEdit(body)
+        pending = {"chapter_id": chapter["id"], "final_text": body, "prose_patch_rounds": 0,
+                   "logic_issues": [], "prose_review_required": True}
+        tab._chapter_ai_memory_pending = pending
+        retries = []
+        tab._schedule_transient_chapter_ai_retry = lambda action, message, **kw: retries.append((action, message)) or True
+        tab._start_memory_finalize = lambda *args, **kwargs: self.fail("不能提交未解决的问题")
+        review = {"logic_audit": {"checked": True, "issues": [issue]}, "prose_review": {"checked": True, "issues": []},
+                  "repair_patches": [{"before": "她抬头望了一眼窗外。", "after": "管事扑向屏风边缘。", "reason": "引入重复定位"}],
+                  "logic_repair_patches": [{"issue_index": 1, "original_quote": "管事扑向屏风边缘", "replacement_text": "管事扑向门口"}]}
+        tab._handle_prose_review_ready(json.dumps(review))
+        self.assertIn("合并补丁校验失败", retries[0][1])
+        self.assertEqual(pending["logic_issues"], [issue])
+        self.assertEqual(pending["prose_patch_rounds"], 0)
+        self.assertEqual(pending["final_text"], body)
+        self.assertEqual(tab.chapter_ai_preview.toPlainText(), body)
+        review["logic_audit"]["issues"] = []
+        review["logic_repair_patches"] = []
+        tab._handle_prose_review_ready(json.dumps(review))
+        self.assertIn("前后证据", retries[1][1])
+        self.assertEqual(pending["logic_issues"], [issue])
+
+    def test_prose_review_resume_keeps_unresolved_logic_issue_in_prompt(self):
+        chapter = _new_chapter(0)
+        tab = NovelWritingTab.__new__(NovelWritingTab)
+        text = "货车撞上路边的行人。交警随后认定他追尾全责。"
+        issue = {
+            "severity": "major", "category": "causality",
+            "earlier_quote": "货车撞上路边的行人",
+            "later_quote": "他追尾全责",
+            "explanation": "事故经过和责任原因相互矛盾。",
+        }
+        tab.current_project = {"chapters": [chapter], "long_form_memory": {"revision": 0}}
+        tab.current_chapter_index = 0
+        tab.chapter_ai_preview = _FakePlainTextEdit(text)
+        tab.chapter_ai_stream_text = ""
+        tab._chapter_ai_memory_transaction_id = "tx-resume-logic"
+        tab._chapter_ai_memory_pending = {}
+        tab._chapter_ai_model = "gpt-6.1-sol"
+        tab._chapter_ai_provider = {"name": "test-provider"}
+        tab._store_memory_finalize_checkpoint = lambda *_args, **_kwargs: None
+        tab._next_novel_diagnostic_request_id = lambda *_args, **_kwargs: "tx-resume-logic"
+        tab._ai_project_snapshot = lambda: tab.current_project
+        started = []
+        tab._start_chapter_ai_worker = lambda action, context, status, **kwargs: started.append(
+            (action, context, status, kwargs)
+        )
+
+        tab._start_prose_review(
+            text,
+            resumed=True,
+            logic_issues=[issue],
+        )
+
+        self.assertEqual(len(started), 1)
+        self.assertEqual(started[0][0], "prose_review")
+        self.assertIn("必须逐项复核的未闭环硬逻辑问题", started[0][1])
+        self.assertIn("他追尾全责", started[0][1])
+        self.assertEqual(tab._chapter_ai_memory_pending["logic_issues"], [issue])
+
     def test_reviewed_body_preserves_valid_long_form_memory_and_boundary_reconciliation(self):
         original = "赵明取走桌上那封旧信。\n她抬头看向门外，风从走廊尽头吹来。"
         repaired = original.replace("抬头看向", "抬头望向")
@@ -6614,21 +6826,26 @@ class NovelWritingStateTests(unittest.TestCase):
         tab.current_chapter_index = 9
         tab.chapter_ai_preview = _FakePlainTextEdit("")
         tab.chapter_ai_stream_text = ""
-        tab._chapter_ai_memory_pending = {
-            "chapter_id": chapter["id"],
-            "final_text": "赵明确认资料来源仍然未知。",
-            "bundle": {}, "reconciliation_started": False,
-        }
+        body = "赵明确认资料来源仍然未知。"
+        tab._store_memory_finalize_checkpoint = lambda *args, **kwargs: True
+        tab._log_novel_diagnostic = lambda *args, **kwargs: None
+        tab._next_novel_diagnostic_request_id = lambda *args: "test"
         tab._ai_project_snapshot = lambda: deepcopy(tab.current_project)
         started = []
         tab._start_chapter_ai_worker = lambda action, context, status_text="", resume_prefix="": started.append(
             (action, context, status_text)
         )
+        commits = []
+        tab._apply_style_final_result = lambda text, bundle, memory_validated: commits.append(
+            tab._prepare_staged_memory_commit(text, bundle)
+        )
+        tab._start_memory_finalize(body)
+        self.assertEqual([item[0] for item in started], ["memory_finalize"])
         result = json.dumps({
             "logic_audit": {"checked": True, "issues": []},
             "prose_review": {"checked": True, "issues": []},
             "outline": "1. 赵明核对资料。",
-            "summary": "赵明确认资料来源仍未知。",
+            "summary": "赵明确认资料来源已查明。",
             "key_facts": ["资料来源仍然未知。"],
             "long_form_memory": {
                 "schema_version": 2,
@@ -6668,9 +6885,33 @@ class NovelWritingStateTests(unittest.TestCase):
 
         tab._handle_memory_finalize_ready(result)
 
-        self.assertEqual([item[0] for item in started], ["memory_reconcile"])
-        self.assertIn("只审查第十章边界的状态语义", started[0][1])
+        self.assertEqual([item[0] for item in started], ["memory_finalize", "memory_reconcile"])
+        self.assertIn("只审查第十章边界的状态语义", started[1][1])
+        self.assertIn("资料来源已查明", started[1][1])
         self.assertEqual(chapter["memory_reconciliation_status"], "pending")
+        self.assertEqual((chapter["text"], commits, tab.current_project["long_form_memory"]["revision"]), ("", [], 9))
+        edit = {"field": "summary", "before": "来源已查明", "after": "来源仍未知", "evidence_quote": "资料来源仍然未知"}
+        reply = {"base_revision": 9, "corrections": {"state_reconciliation": {"resolved_contradictions": [edit]}}}
+        retries = []
+        tab._schedule_transient_chapter_ai_retry = lambda action, error, **kwargs: retries.append((action, error)) or True
+        original = deepcopy(tab._chapter_ai_memory_pending["bundle"])
+        tab._handle_memory_reconciliation_ready(json.dumps(dict(reply, base_revision=8)))
+        self.assertEqual(retries[0][0], "memory_reconcile")
+        self.assertIn("base_revision", retries[0][1])
+        self.assertEqual(tab._chapter_ai_memory_pending["bundle"], original)
+        self.assertEqual(commits, [])
+        tab._handle_memory_reconciliation_ready(json.dumps(reply))
+        self.assertEqual([item[0] for item in started], ["memory_finalize", "memory_reconcile"])
+        self.assertEqual(len(commits), 1)
+        staged, changed, text, _, summary, facts = commits[0]
+        self.assertTrue(changed)
+        self.assertEqual((text, summary), (body, "赵明确认资料来源仍未知。"))
+        self.assertEqual(staged["long_form_memory"]["revision"], 10)
+        self.assertEqual(len(staged["long_form_memory"]["update_journal"]), 1)
+        self.assertEqual(staged["chapters"][9]["text"], text)
+        self.assertEqual(staged["chapters"][9]["summary"], summary)
+        self.assertEqual(staged["chapters"][9]["key_facts"], facts)
+        self.assertEqual(chapter["text"], "")
 
     def test_boundary_reconciliation_failure_keeps_package_for_next_resume(self):
         chapter = _new_chapter(9)

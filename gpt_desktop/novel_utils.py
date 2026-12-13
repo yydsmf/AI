@@ -3,6 +3,7 @@ import re
 import uuid
 import hashlib
 import json
+import logging
 import math
 import unicodedata
 from copy import deepcopy
@@ -25,6 +26,7 @@ CHAPTER_ANALYSIS_STATUS_CURRENT = "current"
 CHAPTER_ANALYSIS_STATUS_SMALL_CHANGE = "small_change"
 CHAPTER_ANALYSIS_STATUS_PENDING = "pending"
 CHAPTER_ANALYSIS_STATUS_UNWRITTEN = "unwritten"
+CHAPTER_LOGIC_ISSUE_LIMIT = 6
 CHAPTER_ANALYSIS_QUICK_SIMILARITY_LOCAL_RATIO_LIMIT = 0.50
 # Shared character ceiling for the final provider payload and its diagnostics.
 # Context builders do not reserve or consume this ceiling independently.
@@ -2165,6 +2167,51 @@ def _apply_character_string_canon(record, canon):
     return changed
 
 
+def _collect_local_logic_hints(text):
+    """Point out related passages, without inferring event identity or fault."""
+    hints = []
+    vehicle = pedestrian = False
+    for match in re.finditer(r"[^。！？；\r\n]+[。！？；]?", str(text or "")):
+        sentence = match.group().strip()
+        rear_end = re.search(r"追尾|未保持安全车距", sentence)
+        person = re.search(r"撞(?:了人|人|伤行人|倒行人|上[^，。！？；]*(?:行人|人影))|把人撞", sentence)
+        if rear_end or person:
+            vehicle |= bool(rear_end)
+            pedestrian |= bool(person)
+            hints.append(sentence)
+    return hints if vehicle and pedestrian else []
+
+
+def _same_chapter_logic_issue(body, old_issue, new_issue, prior_evidence=()):
+    if not isinstance(old_issue, dict) or not isinstance(new_issue, dict):
+        return False
+    for field in ("earlier_quote", "later_quote"):
+        old = str(old_issue.get(field) or "").strip()
+        new = str(new_issue.get(field) or "").strip()
+        if not old or not new:
+            return False
+        if field == "earlier_quote" and (old not in body or new not in body):
+            if old not in body and new not in body:
+                if not any(old in source and new in source for source in prior_evidence):
+                    return False
+            elif not any((old if old not in body else new) in source for source in prior_evidence):
+                return False
+            # A retry may switch to a local witness for the same later error.
+            continue
+        if old not in body or new not in body:
+            return False
+        if old == new:
+            continue
+        # Nearby but disjoint quotes can describe entirely different problems.
+        if body.count(old) != 1 or body.count(new) != 1:
+            return False
+        left = max(body.index(old), body.index(new))
+        right = min(body.index(old) + len(old), body.index(new) + len(new))
+        if len(_compact_text(body[left:right])) < 4:
+            return False
+    return True
+
+
 _TEMPORARY_CHARACTER_NAME_MARKERS = (
     "姓名未明", "姓名不详", "姓名未知", "名字未明", "名字不详", "名字未知",
     "身份未明", "身份不详", "身份未知", "未命名", "无名", "匿名", "待定",
@@ -2173,17 +2220,22 @@ _TEMPORARY_CHARACTER_NOTES_MARKERS = (
     "姓名未公开", "姓名尚未公开", "姓名暂未公开", "姓名未披露",
     "姓名尚未披露", "姓名未公布", "真名未公开",
 )
+_TEMPORARY_CHARACTER_IDENTITY_MARKERS = (
+    "姓名及具体职务未知", "姓名和具体职务未知", "姓名及职务未知",
+    "姓名与具体职务未知", "姓名尚未确定", "名字尚未确定",
+)
 _GENERIC_CHARACTER_NAME_LABELS = {
     "内门弟子", "外门弟子", "内门天才", "外门天才", "陌生人", "神秘人",
     "黑衣人", "灰衣人", "白衣人", "来客", "路人", "弟子", "长老",
 }
 
 
-def _is_temporary_character_name(value, notes=""):
-    """Return whether a character label or its notes says its name is unresolved."""
+def _is_temporary_character_name(value, notes="", role=""):
+    """Return whether a character label or identity metadata says its name is unresolved."""
     text = _clean_entity_name(value)
     compact = _compact_text(text)
     notes_compact = _compact_text(notes)
+    role_compact = _compact_text(role)
     if not compact:
         return False
     if (
@@ -2193,7 +2245,14 @@ def _is_temporary_character_name(value, notes=""):
         return True
     if "旧名：" in notes_compact:
         return False
-    return any(marker in notes_compact for marker in _TEMPORARY_CHARACTER_NOTES_MARKERS)
+    return any(
+        marker in notes_compact or marker in role_compact
+        for marker in (
+            *_TEMPORARY_CHARACTER_NOTES_MARKERS,
+            *_TEMPORARY_CHARACTER_IDENTITY_MARKERS,
+            *_TEMPORARY_CHARACTER_NAME_MARKERS,
+        )
+    )
 
 
 def _merge_character_identity_text(current, incoming):
@@ -2236,6 +2295,27 @@ def _merge_character_identity_fields(record, incoming_fields):
         record["notes"] = merged_notes
         changed["notes"] = merged_notes
     return changed
+
+
+_CHARACTER_NAME_FIELDS = ("name", "正式姓名", "姓名", "real_name", "new_name")
+
+
+def _character_name_options(item, current_name=""):
+    """Read explicit name channels only; an echoed current label isn't a rename."""
+    names = {}
+    for channel in ("", "identity_patch", "canon", "fields", "patch"):
+        source = item.get(channel) if channel else item
+        if not isinstance(source, dict):
+            continue
+        for field in _CHARACTER_NAME_FIELDS:
+            value = source.get(field)
+            if not isinstance(value, str):
+                continue
+            name = _clean_entity_name(value)
+            key = _compact_text(name).casefold()
+            if key and key != _compact_text(_clean_entity_name(current_name)).casefold():
+                names.setdefault(key, (name, f"{channel}.{field}" if channel else field))
+    return names
 
 
 def _character_identity_fields_from_item(item):
@@ -2291,24 +2371,143 @@ def _character_identity_fields_from_item(item):
     return result
 
 
+def _normalize_character_supplements(item, fields):
+    # Do not collapse competing explicit names before the target ID is known.
+    patch = item.get("identity_patch")
+    if isinstance(patch, dict):
+        fields.update({k: patch[k] for k in _CHARACTER_NAME_FIELDS if k in patch})
+    if fields:
+        item["identity_patch"] = fields
+    canon = item.get("canon")
+    if isinstance(canon, dict):
+        item["canon"] = {k: canon[k] for k in _CHARACTER_NAME_FIELDS if k in canon}
+
+
+def _verified_character_promotions(project, payload, body):
+    """Resolve all claims before mutating any card, including same-batch collisions."""
+    maps = _long_form_record_reference_maps(project)["characters"]
+    records = maps["id_to_record"]
+    claims, owners, evidence, quote_owners = {}, {}, {}, {}
+    for record_id, record in records.items():
+        key = _compact_text(_clean_entity_name(record.get("name"))).casefold()
+        owners.setdefault(key, set()).add(record_id)
+
+    def rows(section, key):
+        group = payload.get(section)
+        items = group.get(key) if isinstance(group, dict) else None
+        return [row for row in items if isinstance(row, dict)] if isinstance(items, list) else []
+
+    def collect_evidence(record_id, item):
+        quote = str(item.get("evidence_quote") or item.get("evidence") or "").strip()
+        if record_id and quote and quote in body and len(_compact_text(quote)) >= 4:
+            quote_owners.setdefault(quote, set()).add(record_id)
+            evidence.setdefault(record_id, []).append((quote, str(item.get("state") or "")))
+
+    for item in rows("record_updates", "characters"):
+        record_id = _resolve_long_form_record_ref(project, "characters", item.get("ref") or item.get("id"))
+        if not record_id:
+            if item.get("operation") == "create":
+                for key in _character_name_options(item):
+                    owners.setdefault(key, set()).add(None)
+            continue
+        record = records[record_id]
+        options = _character_name_options(item, record.get("name"))
+        for key in options:
+            owners.setdefault(key, set()).add(record_id)
+        if options and _is_temporary_character_name(record.get("name"), record.get("notes"), record.get("role")):
+            claims.setdefault(record_id, {}).update(options)
+        collect_evidence(record_id, item)
+    for item in rows("state_patch", "character_states"):
+        refs = _long_form_character_state_refs(item)
+        if len(refs) == 1:
+            collect_evidence(_resolve_long_form_record_ref(project, "characters", refs[0]), item)
+
+    verified = {}
+    for record_id, options in claims.items():
+        if len(options) != 1:
+            continue
+        key, (name, source) = next(iter(options.items()))
+        if owners[key] != {record_id} or _is_temporary_character_name(name):
+            continue
+        for quote, state in evidence.get(record_id, []):
+            if name not in quote or quote_owners[quote] != {record_id} or body.count(quote) != 1:
+                continue
+            # Check the actual clause, not just a quote cut after a negation.
+            position = body.index(quote) + quote.index(name)
+            prefix = re.split(r"[。！？；\n]", body[:position])[-1]
+            suffix = re.split(r"[。！？；\n]", body[position + len(name):])[0]
+            uncertain = r"否认|并非|不是|疑似|可能|未确认|假名|冒充|也许|难道|未必|不叫|不姓|自称|化名"
+            if (re.search(uncertain, prefix) or re.match(r"[”’\"']*(?:吗|么|吧|只是化名|是假名)", suffix)
+                    or body[position + len(name):].startswith(("？", "?"))
+                    or re.search(r"(?:否认|疑似|可能|不叫|并非|不是)[^，。！？；\n]*" + re.escape(name), state)):
+                continue
+            # An incidental object of a verb is not an identity.
+            lead = re.split(r"[，、：,:\"“‘]", prefix)[-1].strip(" ”’")
+            if lead and not (lead.endswith(records[record_id]["name"]) or re.search(
+                    r"(?:叫|名叫|名为|原名是|真名是|姓名是|认出是|认出为|名字是|就是|正是|姓名为)$", lead)):
+                continue
+            verified[record_id] = (name, source)
+            break
+    return verified
+
+
+def _resolved_character_description(value):
+    text = re.sub(r"姓名[及和与、](具体职务|职务)未知", r"\1未知", str(value or ""))
+    text = re.sub(r"(^|[，,；;。\n])(?:姓名|名字)(?:尚未确定|未知|不详|未明)(?=$|[，,；;。\n])", r"\1", text)
+    return re.sub(r"([，,；;])(?=[，,；;。])", "", text).strip("，,；;\n ")
+
+
+def _promoted_character_role(old_role, incoming_role):
+    """Retire only resolved placeholders and redundant same-owner labels."""
+    role = _resolved_character_description(old_role)
+    incoming = str(incoming_role or "").strip()
+    if not incoming or re.search(r"不详|未知|未明|不明|待核|未确认|疑似|可能|尚未|并非|不是|否认|自称|冒充|曾任", incoming):
+        return role
+    if re.search(r"(?:职务[为是：]|担任)[^，,；;。\n]+|(?:外勤|法人代表|法定代表人|经理|主管|助理|秘书|司机|技师|主任|负责人)(?=$|[，,；;。\n])", incoming):
+        role = re.sub(r"(^|[，,；;。\n])(?:具体)?职务未知(?=$|[，,；;。\n])", r"\1", role)
+    # A generic subordinate label is superseded only for the same principal.
+    def drop_overlapping_label(match):
+        owner = match.group(2)
+        if re.search(
+            r"(?:^|[，,；;。\n])" + re.escape(owner) + r"(?:身边|的)?(?:长期|贴身)?"
+            r"(?:(?:随行|跟随|随侍)的[^，,；;。\n]*(?:外勤|秘书|司机|保镖|助理|助手|下属)|随从|下属|助手|助理)"
+            r"(?=$|[，,；;。\n])", incoming,
+        ):
+            return match.group(1)
+        return match.group(0)
+
+    role = re.sub(r"(^|[，,；;。\n])([^，,；;。\n]+?)(?:身边|的)?(?:长期露面|长期跟随)的下属(?=$|[，,；;。\n])",
+                  drop_overlapping_label, role)
+    return re.sub(r"[，,；;](?=[，,；;。])", "", role).strip("，,；;\n ").lstrip("。")
+
+
 def _promote_character_identity(record, incoming_name, incoming_fields=None):
     """Rename a temporary character and merge explicit identity details, keeping its ID."""
     if not isinstance(record, dict):
         return {}
     old_name = str(record.get("name", "") or "").strip()
     old_notes = str(record.get("notes", "") or "").strip()
+    old_role = str(record.get("role", "") or "").strip()
     new_name = _clean_entity_name(incoming_name)
     if (
         not old_name
         or not new_name
         or _compact_text(old_name).casefold() == _compact_text(new_name).casefold()
-        or not _is_temporary_character_name(old_name, old_notes)
+        or not _is_temporary_character_name(old_name, old_notes, old_role)
         or _is_temporary_character_name(new_name)
     ):
         return {}
 
     changed = {"name": new_name}
     record["name"] = new_name
+    if isinstance(incoming_fields, dict) and incoming_fields.get("role"):
+        record["role"] = _promoted_character_role(old_role, incoming_fields["role"])
+    changed.update(_merge_character_identity_fields(record, incoming_fields))
+    for field in ("role", "notes"):
+        if record.get(field):
+            resolved = _resolved_character_description(record[field]).replace("。；", "。")
+            if resolved != record[field]:
+                record[field] = changed[field] = resolved
     notes = str(record.get("notes", "") or "").strip()
     old_label = f"旧名：{old_name}"
     if old_label not in notes:
@@ -2316,7 +2515,6 @@ def _promote_character_identity(record, incoming_name, incoming_fields=None):
     if notes != str(record.get("notes", "") or "").strip():
         record["notes"] = notes
         changed["notes"] = record["notes"]
-    changed.update(_merge_character_identity_fields(record, incoming_fields))
     return changed
 
 
@@ -7264,12 +7462,70 @@ def _recent_chapter_context(chapters, chapter_index, window=6, project=None):
     return "\n".join(parts), _normalize_name_list(linked)
 
 
-def _record_recent_context_map(project, records, before_index, name_key="name", limit_per_record=2):
+def _format_chapter_index_ranges(indices):
+    """Format matched chapter numbers without repeating their chapter facts."""
+    normalized = sorted({int(value) for value in indices if int(value) > 0})
+    if not normalized:
+        return ""
+    ranges = []
+    start = previous = normalized[0]
+    for value in normalized[1:]:
+        if value == previous + 1:
+            previous = value
+            continue
+        ranges.append(str(start) if start == previous else f"{start}-{previous}")
+        start = previous = value
+    ranges.append(str(start) if start == previous else f"{start}-{previous}")
+    return "、".join(ranges)
+
+
+_AMBIGUOUS_CHARACTER_TITLE = re.compile(
+    r"[老小阿][\u4e00-\u9fff]|[\u4e00-\u9fff](?:总|董|哥|姐|叔|姨|医生|主任|教授|老师|师傅|先生|小姐|律师)"
+)
+
+
+def _chapter_character_evidence_ids(chapter):
+    """Use committed identities, never a planned or next-chapter selection."""
+    ids = set()
+
+    def collect(source, field="character_ids"):
+        values = source.get(field) if isinstance(source, dict) else None
+        if isinstance(values, list):
+            ids.update(value for value in values if isinstance(value, str) and value)
+
+    collect(chapter, "actual_linked_character_ids")
+    collect(chapter.get("state_reconciliation"))
+    events = chapter.get("long_term_events")
+    for event in events if isinstance(events, list) else []:
+        if isinstance(event, dict):
+            collect(event.get("storage"))
+    return ids
+
+
+def _record_recent_context_map(
+    project,
+    records,
+    before_index,
+    name_key="name",
+    limit_per_record=2,
+    index_only=False,
+    legacy_context_out=None,
+):
     project = project if isinstance(project, dict) else {}
     chapters = project.get("chapters", [])
     chapters = chapters if isinstance(chapters, list) else []
     records = records if isinstance(records, list) else []
     before_index = max(0, min(int(before_index or 0), len(chapters)))
+    if index_only:
+        chapter_ids = [
+            _chapter_character_evidence_ids(chap) if isinstance(chap, dict) else set()
+            for chap in chapters[:before_index]
+        ]
+        alias_counts = Counter(
+            alias
+            for person in (project.get("characters") or []) if isinstance(person, dict)
+            for alias in {_compact_text(value).casefold() for value in _record_aliases(person)}
+        )
     out = {}
     for record in records:
         if not isinstance(record, dict):
@@ -7279,8 +7535,16 @@ def _record_recent_context_map(project, records, before_index, name_key="name", 
         aliases = _record_aliases(record, name_key=name_key)
         if not key or not aliases:
             continue
+        if index_only:
+            record_id = str(record.get("id") or "").strip()
+            key = record_id or key
+            aliases = [alias for alias in aliases if alias_counts[_compact_text(alias).casefold()] <= 1]
+            # A title or short form alone cannot identify its bearer across scenes.
+            distinct_aliases = [alias for alias in aliases if not _is_temporary_character_name(alias)
+                                and not _AMBIGUOUS_CHARACTER_TITLE.fullmatch(alias)]
         alias_keys = {_compact_text(alias) for alias in aliases if _compact_text(alias)}
         lines = []
+        matched_indices = []
         for index in range(before_index - 1, -1, -1):
             chap = chapters[index]
             if not isinstance(chap, dict):
@@ -7297,7 +7561,13 @@ def _record_recent_context_map(project, records, before_index, name_key="name", 
                 str(chap.get(field, "") or "")
                 for field in ("title", "summary", "key_facts", "text")
             )
-            if not ((alias_keys & linked_keys) or any(_name_in_text(alias, text) for alias in aliases)):
+            if index_only:
+                linked_by_id = record_id in chapter_ids[index]
+                legacy_link = not chapter_ids[index] and alias_keys & linked_keys
+                if not (linked_by_id or legacy_link or any(_name_in_text(alias, text) for alias in distinct_aliases)):
+                    continue
+                matched_indices.append(index + 1)
+            elif not ((alias_keys & linked_keys) or any(_name_in_text(alias, text) for alias in aliases)):
                 continue
             line = _chapter_reference_line(
                 index + 1,
@@ -7312,7 +7582,13 @@ def _record_recent_context_map(project, records, before_index, name_key="name", 
             else:
                 title = str(chap.get("title", "") or f"章节 {index + 1}").strip()
                 lines.append(f"第{index + 1}章 {title}｜出现/被提及")
-        if lines:
+        if index_only and matched_indices:
+            index_text = _format_chapter_index_ranges(matched_indices)
+            if index_text:
+                out[key] = f"关联章节（含被提及）：{index_text}章"
+            if isinstance(legacy_context_out, dict) and lines:
+                legacy_context_out[key] = "；".join(reversed(lines))
+        elif lines:
             out[key] = "；".join(reversed(lines))
     return out
 
@@ -9680,7 +9956,10 @@ def _prose_language_review_guidance(style_dialogue=False):
         "【正文硬逻辑核对】\n"
         "按正文先后核对人物生死、清醒、伤势、位置，物件存在、撤走、开合、损毁、移动和持有人，"
         "以及进出场、时间因果、数字、人物与组织关系、明确知识、权限和事实边界。"
-        "logic_audit记录有前后逐字原文证明的互斥状态，每项附较早和较晚的正文证据及矛盾原因，最多3项critical或major问题。"
+        "把同一事件分散在叙述、对白、书面记录和回忆中的描述放在一起，对照相关连续性资料的事实和逐字证据，"
+        "区分实际经过、当事人说法与已证实的结果。不同事件、连锁后果、有依据的误解或隐瞒不强行统一。"
+        "以已成立的事实为准，不能只因一句出现较早就认定它正确；章节提纲不是证据。"
+        f"logic_audit记录有前后逐字原文证明的互斥状态，每项附较早和较晚的正文证据及矛盾原因，最多{CHAPTER_LOGIC_ISSUE_LIMIT}项critical或major问题。"
         "硬矛盾交由已有逻辑局部修复处理；语言补丁处理句意、搭配和接话，保留已成立的剧情事实。\n"
         "【正文输出纯净性】\n"
         "逐段检查无必要的其他语种残留、未翻译普通词句、乱码、编码损坏、异常替代字符和无意义的字母数字符号混排。"
@@ -12307,10 +12586,16 @@ def _long_form_compact_update_contract_instructions(project, chapter_index):
         '已有人物更新结构为{"operation":"update","ref":"C001","state":"本章持续变化","evidence_quote":"正文逐字证据"}；'
         '已有设定更新结构为{"operation":"update","ref":"L001","state":"本章动态变化","story_known":"正文已公开内容","evidence_quote":"正文逐字证据"}。'
         "update不得输出canon、type、description或整份身份定义；人物补充使用identity_patch，设定新增公开内容使用story_known。"
+        '新设定的canon使用对象{"type":"设定类型","description":"稳定定义"}，与story_known分开。'
+        '物件状态用key标识物件；对应设定卡时另填lore_ref为已有L引用或本次新建的NL临时key，不能把物件key当作设定引用。'
         "人物卡：只为有明确姓名或稳定称谓、后续会再次出场或持续影响关系/主线的具体人物create；一次性路人、无名群体和只完成单章功能的人物不要建卡。新人物create使用NC临时key，新设定create使用NL临时key，并填写稳定名称和canon；人物canon的role、goal、secret、personality、voice、notes逐项只填写最终正文能够支持的内容，不能为了填满字段猜测。人物字段必须独立判断：直接对白足够辨识时必须提取voice；正文明确呈现出可长期保留的性格变化时才提取personality；明确争夺资源/机缘、控制或进入地点、保护/排除/追杀/阻止对象、职责或利益诉求时必须提取goal；只有正文明确揭示的隐情才提取secret。personality和voice都只保留能够迁移到其它场景的长期特点，notes只保留稳定关系底色、长期身份变化或后文必须继承的资料；固定笑点、固定口头禅、固定动作套路、具体食物/道具/地点、某章行为、出场桥段、一次性反应和临时情绪不得写入人物卡。不能因为secret无证据而连带留空goal、personality或voice。"
-        "已有人物若正文补出了此前空缺的身份、目标、秘密、人物性格/特点或语言风格，使用identity_patch逐项补齐；程序保留已有内容，并只追加正文有证据的新补充，不覆盖或替换旧资料。已有姓名未明或临时称谓人物正式命名时，继续沿用原人物ref并用name升级同一ID。"
+        "已有人物若正文补出了此前空缺的身份、目标、秘密、人物性格/特点或语言风格，使用identity_patch逐项补齐；程序保留已有内容，并只追加正文有证据的新补充，不覆盖或替换旧资料。"
         "如果正文把已有的姓名未明或临时称谓人物正式命名，必须沿用原人物ref并用update填写name为正式姓名，"
         "不得新建第二张人物卡；只有正文没有对应旧人物时才create。"
+        "临时称谓人物正式命名时必须输出："
+        '{"operation":"update","ref":"C0xx","name":"正式姓名","identity_patch":{"role":"正文支持的新身份"},"state":"本章变化","evidence_quote":"正文逐字证据"}；'
+        "正式姓名填在更新项的name，evidence_quote须包含姓名并支持同一人；只写进state或identity_patch.role不算完成命名。"
+        "推测、否认、他人姓名不能用于命名；身份确认不代表与其相关的行为已经证实。"
         "不得改写导入的人物卡、设定定义或伏笔计划。新增记录不要生成真实ID，真实ID由程序分配。"
         "foreshadow_updates只写本章实际埋设、推进、回收或废弃的伏笔；create使用NT临时key。"
         "伏笔原始说明、计划章节和历史运行观察只用于识别背景；历史运行观察是旧章节的观察记录，不能替代本章最终正文证据。"
@@ -12494,8 +12779,8 @@ def _long_form_update_contract_instructions(project, chapter_index, compact=Fals
             if stage_boundary else
             "state_lifecycle_review.scope必须为current_chapter；复核本章已选及本章触及的物件、冲突和任务。"
         )
-        + "record_updates只记录动态状态和本章变化；新人物使用canon逐项填写正文有证据的身份、目标、秘密、人物性格/特点、语言风格和长期备注，不能猜测。人物字段必须独立判断：直接对白足够辨识时必须提取voice；正文明确呈现出可长期保留的性格变化时才提取personality；明确争夺资源/机缘、控制或进入地点、保护/排除/追杀/阻止对象、职责或利益诉求时必须提取goal；只有正文明确揭示的隐情才提取secret。personality和voice都只保留能够迁移到其它场景的长期特点，notes只保留稳定关系底色、长期身份变化或后文必须继承的资料；固定笑点、固定口头禅、固定动作套路、具体食物/道具/地点、某章行为、出场桥段、一次性反应和临时情绪不得写入人物卡。不能因为secret无证据而连带留空goal、personality或voice。已有角色只在正文补出原卡空缺信息时使用identity_patch逐项补齐，程序保留已有内容并追加明确的新补充，不覆盖或替换旧资料。已有临时人物正式命名时也使用原ref和identity_patch完成同一ID升级。"
-        "已有临时人物在正文中获得正式姓名时，必须用原ref加name完成同一ID升级；不能把正式姓名另建为新人物。"
+        + "record_updates只记录动态状态和本章变化；新人物使用canon逐项填写正文有证据的身份、目标、秘密、人物性格/特点、语言风格和长期备注，不能猜测。人物字段必须独立判断：直接对白足够辨识时必须提取voice；正文明确呈现出可长期保留的性格变化时才提取personality；明确争夺资源/机缘、控制或进入地点、保护/排除/追杀/阻止对象、职责或利益诉求时必须提取goal；只有正文明确揭示的隐情才提取secret。personality和voice都只保留能够迁移到其它场景的长期特点，notes只保留稳定关系底色、长期身份变化或后文必须继承的资料；固定笑点、固定口头禅、固定动作套路、具体食物/道具/地点、某章行为、出场桥段、一次性反应和临时情绪不得写入人物卡。不能因为secret无证据而连带留空goal、personality或voice。已有角色只在正文补出原卡空缺信息时使用identity_patch逐项补齐，程序保留已有内容并追加明确的新补充，不覆盖或替换旧资料。"
+        "已有临时人物在正文中获得正式姓名时，必须用原ref加name完成同一ID升级，evidence_quote包含姓名并支持同一人；不能把正式姓名另建为新人物。"
         "所有fact_updates、record_updates和foreshadow_updates必须附带最终正文中连续逐字出现的8-60字evidence_quote。"
         "keep不改写事实，可不填evidence_quote；其余事实操作必须有逐字证据。"
         "state_patch只写本章新增或变化的状态，未变化项省略；已结束冲突、任务或对象必须放入state_retirements。"
@@ -13477,12 +13762,27 @@ def _normalize_long_form_state_aliases(update):
                                 if not str(canon.get(field, "") or "").strip():
                                     canon[field] = value
                             item["canon"] = canon
-                    elif identity_fields:
+                    elif identity_fields or _character_name_options(item):
                         # Older responses put identity fields at the top level or
                         # under canon/fields. Normalize them into the explicit
                         # supplement channel so update validation stays strict.
-                        item["identity_patch"] = identity_fields
-                        item["canon"] = {}
+                        _normalize_character_supplements(item, identity_fields)
+                elif kind == "lore" and operation == "create":
+                    # Older responses put the type beside a string definition.
+                    # Never turn public story/runtime text into author canon.
+                    raw = item.get("canon")
+                    canon = dict(raw) if isinstance(raw, dict) else {}
+                    if isinstance(raw, str) and raw.strip():
+                        canon["description"] = raw.strip()
+                    for source in (item.get("fields"), item):
+                        if not isinstance(source, dict):
+                            continue
+                        for field in ("type", "description"):
+                            value = source.get(field)
+                            if isinstance(value, str) and value.strip() and not str(canon.get(field) or "").strip():
+                                canon[field] = value.strip()
+                    if canon:
+                        item["canon"] = canon
                 if not str(item.get("ref", "") or "").strip() and operation != "create":
                     kind_specific_ref = (
                         "character_id" if kind == "characters" else "lore_id"
@@ -14213,9 +14513,8 @@ def _normalize_long_form_canonical_character_refs(project, update):
         item["ref"] = resolved_ref
         item["operation"] = "update"
         identity_fields = _character_identity_fields_from_item(item)
-        if identity_fields:
-            item["identity_patch"] = identity_fields
-            item["canon"] = {}
+        if identity_fields or _character_name_options(item):
+            _normalize_character_supplements(item, identity_fields)
     payload["record_updates"] = record_updates
     return payload
 
@@ -14223,23 +14522,22 @@ def _normalize_long_form_canonical_character_refs(project, update):
 def _normalize_long_form_update_payload(project, chapter_index, update):
     payload = deepcopy(update) if isinstance(update, dict) else {}
     payload.pop("_parse_repaired", None)
-    if (
+    compact = (
         payload.get("compact_delta_version") == LONG_FORM_COMPACT_DELTA_VERSION
         or payload.get("output_mode") == "compact_delta_v1"
-    ):
-        payload = _normalize_long_form_state_aliases(payload)
-        payload = _normalize_long_form_character_refs(project, payload)
+    )
+    if not compact and "state_patch" not in payload and isinstance(payload.get("state_snapshot"), dict):
+        payload["state_patch"] = deepcopy(payload["state_snapshot"])
+    payload = _normalize_long_form_state_aliases(payload)
+    payload = _normalize_long_form_character_refs(project, payload)
+    _resolve_object_lore_aliases(project, payload)
+    if compact:
         payload = _bind_first_seen_long_form_object_aliases(
             project,
             _normalize_long_form_memory(project.get("long_form_memory", {})),
             payload,
         )
         payload = _expand_compact_long_form_memory_update(project, chapter_index, payload)
-        payload = _normalize_long_form_state_aliases(payload)
-        payload = _normalize_long_form_character_refs(project, payload)
-    else:
-        if "state_patch" not in payload and isinstance(payload.get("state_snapshot"), dict):
-            payload["state_patch"] = deepcopy(payload.get("state_snapshot", {}))
         payload = _normalize_long_form_state_aliases(payload)
         payload = _normalize_long_form_character_refs(project, payload)
     payload = _normalize_long_form_canonical_character_refs(project, payload)
@@ -14671,7 +14969,61 @@ def _long_form_object_record_namespace(project, item):
     return ""
 
 
-def _normalize_long_form_structural_refs(project, chapter_index, update):
+def _link_derived_object_event(project, payload, lore_id, object_key, source, final_text):
+    """Attach the mirrored object only to an unambiguous, evidenced lore event."""
+    events = payload.get("long_term_events")
+    body = _compact_text(final_text)
+    if not isinstance(events, list) or not body:
+        return
+
+    def quote(row):
+        text = _compact_text(row.get("evidence_quote") or row.get("evidence"))
+        return text if len(text) >= _EVIDENCE_MIN_LITERAL_CHARS and body.count(text) == 1 else ""
+
+    evidence = quote(source)
+    if not evidence:
+        return
+    facts = {}
+    updates = payload.get("fact_updates")
+    for fact in updates if isinstance(updates, list) else []:
+        if isinstance(fact, dict):
+            ref = fact.get("key") if fact.get("operation") in ("add", "supersede") else fact.get("id")
+            if isinstance(ref, str) and ref:
+                facts[ref] = quote(fact) if ref not in facts else ""
+
+    def same_passage(other):
+        if not other:
+            return False
+        # Two adjoining clauses of the same sentence can be quoted separately.
+        a, b = sorted((evidence, other), key=body.index)
+        gap = body[body.index(a) + len(a):body.index(b)]
+        return not gap or bool(re.fullmatch(r"[，,、：:‘’“”\"']+", gap))
+
+    candidates = []
+    anchors = []
+    for event in events:
+        storage = event.get("storage") if isinstance(event, dict) else None
+        if not isinstance(storage, dict):
+            continue
+        keys = storage.get("object_keys", [])
+        refs = storage.get("lore_refs", [])
+        fact_refs = storage.get("fact_refs", [])
+        if not all(isinstance(values, list) for values in (keys, refs, fact_refs)) or object_key in keys:
+            return
+        if not any(_resolve_long_form_record_ref(project, "lore", ref) == lore_id for ref in refs):
+            continue
+        event_quote = quote(event)
+        if not event_quote:
+            return
+        candidates.append(storage)
+        if same_passage(event_quote) or any(same_passage(facts.get(str(ref))) for ref in fact_refs):
+            anchors.append(storage)
+    matches = anchors or candidates
+    if len(matches) == 1:
+        matches[0].setdefault("object_keys", []).append(object_key)
+
+
+def _normalize_long_form_structural_refs(project, chapter_index, update, final_text=""):
     payload = _normalize_long_form_event_storage_refs(project, chapter_index, update)
     payload = _bind_first_seen_long_form_object_aliases(
         project,
@@ -14838,6 +15190,7 @@ def _normalize_long_form_structural_refs(project, chapter_index, update):
     # snapshot cannot drift apart.
     record_updates = payload.get("record_updates", {})
     record_updates = record_updates if isinstance(record_updates, dict) else {}
+    derived_objects = []
     for item in record_updates.get("lore", []) if isinstance(record_updates.get("lore"), list) else []:
         if not isinstance(item, dict):
             continue
@@ -14880,6 +15233,7 @@ def _normalize_long_form_structural_refs(project, chapter_index, update):
                 "state": state,
             }
             object_rows.append(existing_row)
+            derived_objects.append((lore_id, object_key, item))
         else:
             if not str(existing_row.get("key", "") or "").strip():
                 existing_row["key"] = object_key
@@ -15006,6 +15360,8 @@ def _normalize_long_form_structural_refs(project, chapter_index, update):
     for event in payload.get("long_term_events", []) if isinstance(payload.get("long_term_events"), list) else []:
         if isinstance(event, dict) and isinstance(event.get("storage"), dict):
             normalize_object_references(event["storage"], "object_keys")
+    for lore_id, object_key, source in derived_objects:
+        _link_derived_object_event(project, payload, lore_id, object_key, source, final_text)
     return _normalize_long_form_runtime_review_refs(project, chapter_index, payload)
 
 
@@ -15129,6 +15485,16 @@ def _normalize_long_form_runtime_review_refs(project, chapter_index, payload):
                 value for value in unchanged
                 if canonical(kind, value) not in changed
             ]
+        # A correction may echo a persistent ID for an existing short alias.
+        for values in (refs, reviewed, unchanged):
+            seen = set()
+            unique = []
+            for value in values:
+                identity = canonical(kind, value)
+                if identity not in seen:
+                    seen.add(identity)
+                    unique.append(value)
+            values[:] = unique
 
     runtime_review = reconciliation.get("record_runtime_review")
     if not isinstance(runtime_review, dict):
@@ -15408,6 +15774,8 @@ def _resolve_long_form_stored_temp_refs(value, temp_refs):
     field_kinds = {
         "character_id": "characters", "character_ref": "characters", "character_ids": "characters", "character_refs": "characters",
         "lore_id": "lore", "lore_ref": "lore", "lore_ids": "lore", "lore_refs": "lore",
+        "reviewed_lore_refs": "lore", "unchanged_lore_refs": "lore",
+        "reviewed_foreshadow_refs": "foreshadows", "unchanged_foreshadow_refs": "foreshadows",
         "foreshadow_id": "foreshadows", "foreshadow_ref": "foreshadows", "foreshadow_ids": "foreshadows", "foreshadow_refs": "foreshadows",
         "fact_id": "facts", "fact_ref": "facts", "fact_ids": "facts", "fact_refs": "facts",
         "object_key": "objects", "object_keys": "objects",
@@ -16116,28 +16484,21 @@ def _validate_long_form_memory_update(
                     errors.append(f"{kind}更新第{index}项引用未知记录：{ref}")
                 incoming_name = str(item.get("name", "") or "").strip()
                 is_identity_promotion = False
-                if kind == "characters" and incoming_name and resolved_ref:
+                if kind == "characters" and resolved_ref:
                     record = reference_maps[kind]["id_to_record"].get(resolved_ref, {})
                     current_name = str(record.get("name", "") or "").strip()
-                    current_notes = str(record.get("notes", "") or "").strip()
-                    is_identity_promotion = bool(
-                        _compact_text(current_name).casefold()
-                        != _compact_text(incoming_name).casefold()
-                        and _is_temporary_character_name(current_name, current_notes)
-                        and not _is_temporary_character_name(incoming_name)
-                    )
-                    if (
-                        _compact_text(current_name).casefold()
-                        != _compact_text(incoming_name).casefold()
-                        and (
-                            not _is_temporary_character_name(current_name, current_notes)
-                            or _is_temporary_character_name(incoming_name)
+                    options = _character_name_options(item, current_name)
+                    if len(options) == 1:
+                        incoming_name = next(iter(options.values()))[0]
+                        is_identity_promotion = (
+                            _is_temporary_character_name(current_name, record.get("notes"), record.get("role"))
+                            and not _is_temporary_character_name(incoming_name)
                         )
-                    ):
-                        errors.append(
-                            f"characters更新第{index}项只能把临时人物升级为正式姓名："
-                            f"{current_name} -> {incoming_name}"
-                        )
+                        if not is_identity_promotion:
+                            errors.append(
+                                f"characters更新第{index}项只能把临时人物升级为正式姓名："
+                                f"{current_name} -> {incoming_name}"
+                            )
                 changes = item.get("changes", [])
                 has_changes = (
                     bool(str(changes or "").strip())
@@ -16164,7 +16525,8 @@ def _validate_long_form_memory_update(
                 ):
                     errors.append(f"{kind}更新第{index}项运行态变化为空")
                 if isinstance(item.get("canon"), dict) and any(
-                    str(value or "").strip() for value in item.get("canon", {}).values()
+                    str(value or "").strip() for key, value in item.get("canon", {}).items()
+                    if kind != "characters" or key not in _CHARACTER_NAME_FIELDS
                 ) and not is_identity_promotion:
                     errors.append(f"{kind}更新第{index}项不得修改永久canon字段")
             else:
@@ -16180,9 +16542,12 @@ def _validate_long_form_memory_update(
                 if is_promotion:
                     current_name = str(promotion_record.get("name", "") or "").strip()
                     current_notes = str(promotion_record.get("notes", "") or "").strip()
+                    current_role = str(promotion_record.get("role", "") or "").strip()
                     if (
                         not name
-                        or not _is_temporary_character_name(current_name, current_notes)
+                        or not _is_temporary_character_name(
+                            current_name, current_notes, current_role
+                        )
                         or _is_temporary_character_name(name)
                     ):
                         errors.append(
@@ -17296,7 +17661,7 @@ _CHAPTER_LOGIC_AUDIT_CATEGORIES = {
 }
 
 
-def _chapter_logic_audit_validation_errors(final_text, audit):
+def _chapter_logic_audit_validation_errors(final_text, audit, prior_evidence=()):
     """Validate quoted hard contradictions without judging story semantics locally."""
     body = str(final_text or "").strip()
     if not isinstance(audit, dict):
@@ -17304,12 +17669,12 @@ def _chapter_logic_audit_validation_errors(final_text, audit):
     errors = []
     if audit.get("checked") is not True:
         errors.append("logic_audit.checked必须为true")
-    issues = audit.get("issues", [])
+    issues = audit.get("issues")
     if not isinstance(issues, list):
         return errors + ["logic_audit.issues必须为数组"]
-    if len(issues) > 3:
-        errors.append("logic_audit.issues最多只能包含3项明确硬矛盾")
-    for index, item in enumerate(issues[:3], 1):
+    if len(issues) > CHAPTER_LOGIC_ISSUE_LIMIT:
+        return errors + [f"logic_audit.issues最多只能包含{CHAPTER_LOGIC_ISSUE_LIMIT}项明确硬矛盾"]
+    for index, item in enumerate(issues, 1):
         if not isinstance(item, dict):
             errors.append(f"logic_audit第{index}项必须为对象")
             continue
@@ -17322,8 +17687,10 @@ def _chapter_logic_audit_validation_errors(final_text, audit):
             errors.append(f"logic_audit第{index}项severity必须为critical或major")
         if category not in _CHAPTER_LOGIC_AUDIT_CATEGORIES:
             errors.append(f"logic_audit第{index}项category无效")
-        if len(_compact_text(earlier_quote)) < 4 or earlier_quote not in body:
-            errors.append(f"logic_audit第{index}项earlier_quote不是正文中4字以上逐字原文")
+        if len(_compact_text(earlier_quote)) < 4 or not (
+            earlier_quote in body or any(earlier_quote in source for source in prior_evidence)
+        ):
+            errors.append(f"logic_audit第{index}项earlier_quote须逐字引用本章正文或所给活跃事实的前章evidence，至少4字")
         if len(_compact_text(later_quote)) < 4 or later_quote not in body:
             errors.append(f"logic_audit第{index}项later_quote不是正文中4字以上逐字原文")
         if len(_compact_text(explanation)) < 6:
@@ -17338,14 +17705,14 @@ def _chapter_logic_audit_validation_errors(final_text, audit):
 
 
 def _chapter_logic_audit_blocking_issues(audit):
-    if not isinstance(audit, dict) or audit.get("checked") is not True:
+    if not isinstance(audit, dict) or audit.get("checked") is not True or not isinstance(audit.get("issues"), list):
         return []
     return [
         deepcopy(item)
         for item in audit.get("issues", [])
         if isinstance(item, dict)
         and str(item.get("severity", "") or "").strip().lower() in {"critical", "major"}
-    ][:3]
+    ]
 
 
 def _apply_chapter_prose_repair_patches(final_text, patches):
@@ -17448,14 +17815,32 @@ def _apply_chapter_logic_repair_patches(final_text, issues, patches):
             continue
         earlier_quote = str(issue.get("earlier_quote", "") or "").strip()
         later_quote = str(issue.get("later_quote", "") or "").strip()
+        # Prior evidence is read-only, even when it contains a substring
+        # which happens to be unique in this chapter.
+        local_quotes = (earlier_quote, later_quote) if earlier_quote in body else (later_quote,)
         if not any(
             evidence and (evidence in original_quote or original_quote in evidence)
-            for evidence in (earlier_quote, later_quote)
+            for evidence in local_quotes
         ):
             errors.append(f"局部修复问题{issue_index}没有覆盖审查证据")
             continue
-        if replacement_text == original_quote:
+        # New reviews identify the disputed words in the existing explanation.
+        # Old reviews still use literal evidence and the localization rules above.
+        target = re.search(r"应改原文「([^」]+)」", str(issue.get("explanation") or ""))
+        if target and not any(target[1] in evidence and target[1] in original_quote
+                              for evidence in local_quotes):
+            errors.append(f"局部修复问题{issue_index}未覆盖审计指定的应改原文")
+            continue
+        before = re.sub(r"[\W_]", "", original_quote)
+        after = re.sub(r"[\W_]", "", replacement_text)
+        if before == after:
             errors.append(f"局部修复问题{issue_index}没有实际修改")
+            continue
+        anchors = [target[1]] if target else [
+            evidence for evidence in local_quotes if evidence and evidence in original_quote
+        ]
+        if anchors and all(replacement_text.count(anchor) >= original_quote.count(anchor) for anchor in anchors):
+            errors.append(f"局部修复问题{issue_index}仍保留原冲突表述，请修改事实错误所在的文字而非周边措辞")
             continue
         if len(replacement_text) > max(1200, len(original_quote) * 3):
             errors.append(f"局部修复问题{issue_index}替换内容过长，不符合最小修改")
@@ -18423,6 +18808,8 @@ def _build_long_form_memory_finalize_context(project, chapter_index, final_text)
         "只依据已经完成正文审读的【最终正文】，提取实际提纲、本章摘要、需继承关键事实和版本2长篇记忆增量；"
         "输出仅包含outline、summary、key_facts、long_form_memory四个资料字段，所有内容都以最终正文已经发生的事实为依据。"
         "原规划提纲和下一章资料用于理解当前语境与后续承接，事实状态以最终正文为准。\n"
+        "输出前对照最终正文逐项核对实际提纲、摘要、关键事实、状态、人物变化和长期事件中的施事者、信息来源、结果与确定程度。"
+        "区分尝试与成功、转述与亲历、记录与实际执行、人物自称与客观确认；同一事实在各处不能互相矛盾。\n"
         "长篇记忆优先保存人物行动造成的最终结果，以及后文确实需要知道的状态变化。"
         "输出前逐段检查人物实际出场和带来的新信息，以及伤势、能力、关系、位置、关键物、未决任务、"
         "伏笔和章末持续风险是否真的发生变化；只记录后续章节若不知道就会写错的结果，不记录正文的办理过程。\n"
@@ -18524,7 +18911,31 @@ def _build_long_form_memory_finalize_context(project, chapter_index, final_text)
     )
 
 
-def _build_chapter_prose_review_context(project, chapter_index, final_text):
+def _review_prior_evidence(chapters, chapter_index, selected_facts):
+    """Only prior chapter text quoted in this request's active facts."""
+    previous = {ch.get("id"): ch for ch in chapters[:chapter_index] if isinstance(ch, dict) and ch.get("id")}
+    quotes = []
+    for fact in selected_facts:
+        if not isinstance(fact, dict):
+            continue
+        quote = str(fact.get("evidence") or "").strip()
+        chapter_id = str(fact.get("evidence_chapter_id") or "")
+        if not chapter_id and not fact.get("evidence_chapter_index"):
+            chapter_id = str(fact.get("source_chapter_id") or "")
+        chapter = previous.get(chapter_id)
+        if not chapter_id:
+            try:
+                number = int(fact.get("evidence_chapter_index") or fact.get("source_chapter_index") or 0)
+            except (TypeError, ValueError):
+                continue
+            if 0 < number <= min(chapter_index, len(chapters)):
+                chapter = chapters[number - 1]
+        if quote and isinstance(chapter, dict) and quote in str(chapter.get("text") or ""):
+            quotes.append(quote)
+    return quotes
+
+
+def _build_chapter_prose_review_context(project, chapter_index, final_text, *, prior_evidence=None):
     project = project if isinstance(project, dict) else {}
     chapters = project.get("chapters", []) if isinstance(project.get("chapters"), list) else []
     chapter = (
@@ -18539,6 +18950,9 @@ def _build_chapter_prose_review_context(project, chapter_index, final_text):
         selection if isinstance(selection, dict) else {},
     )
     selected_memory = _long_form_memory_sections(project, selection)
+    if prior_evidence is not None:
+        selected_facts = json.loads(selected_memory["活跃连续性事实"])["active_facts"]
+        prior_evidence.extend(_review_prior_evidence(chapters, chapter_index, selected_facts))
     task = (
         f"对第{chapter_index + 1}章《{chapter.get('title', '')}》进行一次独立的正文审读。"
         "审读覆盖全章语义、词义搭配、施事与动作对象、对白回应关系、局部逻辑和明确的正文元信息泄漏；"
@@ -18554,10 +18968,16 @@ def _build_chapter_prose_review_context(project, chapter_index, final_text):
         '"logic_repair_patches":[{"issue_index":1,"original_quote":"正文中唯一出现的连续原文",'
         '"replacement_text":"最小修复后的正文"}]}。'
         "logic_audit与prose_review必须明确返回checked:true；无问题时issues返回空数组，repair_patches没有必要时返回空数组。"
-        "logic_audit最多报告3项有前后逐字证据的硬矛盾。每项硬矛盾必须在logic_repair_patches中有且仅有一个对应补丁；"
+        f"logic_audit最多报告{CHAPTER_LOGIC_ISSUE_LIMIT}项有前后逐字证据的硬矛盾。每项硬矛盾必须在logic_repair_patches中有且仅有一个对应补丁；"
+        "优先从本章按先后顺序逐字引用；跨章时earlier_quote只可引用相关连续性资料中active_facts的前章evidence原文，"
+        "不得引用提纲、事实概述或已被替代的历史。later_quote始终来自本章正文，跨章冲突只可修补本章later_quote所在位置。"
         "没有硬矛盾时logic_repair_patches必须为空数组，不得增加审计之外的问题。"
         "逻辑补丁只修复审计已确认的矛盾，不重新审稿，不扩写、删减或重组其他段落；每项只选择解除矛盾的最小连续原文范围，"
-        "优先替换后出现的冲突动作或状态，并保留既定剧情结果、人物口吻、段落节奏和附近措辞。不得补充解释、流程、总结、伏笔或新事件，"
+        "在explanation中说明依据并标出应改原文「错误的关键短语」，该短语须逐字出自对应证据和original_quote；"
+        "替换这一错误表述，保留有证据支持的一侧、既定剧情结果、人物口吻和附近措辞，不能只润色外围文字。"
+        "同一错误有多处不连续的表述时，逐处核对直接表述和暗含相同前提的措辞，按位置分别报告、分别修补；"
+        "返回前在本次审读内通读替换结果，核对其余位置，不为凑数修改。"
+        "不得补充解释、流程、总结、伏笔或新事件，"
         "也不得把修复写成角色讲道理。original_quote必须从最终正文逐字复制、在全文中唯一出现，并与对应问题的earlier_quote或later_quote存在逐字包含关系；"
         "replacement_text只填写可直接放回原位置的正文，可以为空以删除明确多余的冲突文字。"
         "普通repair_patches不得修改或覆盖logic_audit证据及逻辑补丁涉及的正文范围。修补最多6项，每项范围局部且before必须能在正文中逐字唯一定位。"
@@ -18630,13 +19050,62 @@ def _parse_memory_reconciliation_result(value):
         return {"parsed": False, "corrections": {}}
     corrections = data.get(
         "corrections",
-        data.get("state_corrections", data.get("long_form_memory_patch", data.get("memory_patch", {}))),
+        data.get("state_corrections", data.get("long_form_memory_patch", data.get("memory_patch"))),
     )
-    if isinstance(corrections, dict) and "replace" in corrections and isinstance(corrections.get("replace"), dict):
-        corrections = corrections.get("replace", {})
+    if isinstance(corrections, dict) and "replace" in corrections:
+        corrections = corrections["replace"]
     if not isinstance(corrections, dict):
-        corrections = {}
-    return {"parsed": True, "corrections": deepcopy(corrections)}
+        return {"parsed": False, "corrections": {}}
+    for key, kind in (("fact_updates", list), ("long_term_events", list), ("foreshadow_updates", list),
+                      ("state_patch", dict), ("state_retirements", dict), ("state_lifecycle_review", dict),
+                      ("record_updates", dict), ("state_reconciliation", dict)):
+        if key in corrections and not isinstance(corrections[key], kind):
+            return {"parsed": False, "corrections": {}}
+    result = {"parsed": True, "corrections": corrections}
+    if "base_revision" in data:
+        revision = str(data["base_revision"]).strip()
+        if not re.fullmatch(r"[0-9]+", revision):
+            return {"parsed": False, "corrections": {}}
+        result["base_revision"] = int(revision)
+    return result
+
+
+def _apply_reconciled_chapter_text(bundle, corrections, final_text):
+    """Only apply explicit, evidence-backed edits to the pending chapter metadata."""
+    review = corrections.get("state_reconciliation", {})
+    rows = review.get("resolved_contradictions", []) if isinstance(review, dict) else []
+    if not isinstance(rows, list):
+        return ["对账resolved_contradictions必须为数组"]
+    edits = {"summary": [], "key_facts": []}
+    for row in rows:
+        # Legacy entries describe resolved problems in prose, not replacements.
+        if not isinstance(row, dict) or not ("before" in row or "after" in row):
+            continue
+        field = row.get("field")
+        if field not in ("summary", "key_facts"):
+            return ["对账资料纠错仅允许本章摘要或关键事实"]
+        before, after, quote = (row.get(k) for k in ("before", "after", "evidence_quote"))
+        text = bundle.get(field, "")
+        if (not all(isinstance(s, str) and s.strip() for s in (before, after, quote, text))
+                or before == after or text.count(before) != 1 or quote not in final_text
+                or not _long_form_evidence_present(quote, final_text)):
+            return [f"对账{field}纠错缺少唯一原文、有效替换或本章逐字证据"]
+        start = text.index(before)
+        edits[field].append((start, start + len(before), after))
+    updated = {}
+    for field, changes in edits.items():
+        if not changes:
+            continue
+        text = bundle[field]
+        limit = len(text)
+        for start, end, after in sorted(changes, reverse=True):
+            if end > limit:
+                return [f"对账{field}纠错位置重叠"]
+            text = text[:start] + after + text[end:]
+            limit = start
+        updated[field] = text
+    bundle.update(updated)
+    return []
 
 
 def _normalize_long_form_reconciliation_patch(project, patch):
@@ -18772,6 +19241,37 @@ def _merge_long_form_memory_reconciliation_patch(memory_update, patch, project=N
     if not isinstance(corrections, dict):
         return merged
 
+    def record_id(kind, value):
+        ref = str(value or "").strip()
+        return (_resolve_long_form_record_ref(project, kind, ref) if project and ref else "") or ref
+
+    def record_identity(kind, row):
+        if row.get("operation") == "create":
+            return row.get("key")
+        return record_id(kind, row.get("ref") or row.get("id") or row.get("key"))
+
+    def corrected_row(old, item):
+        combined = deepcopy(old)
+        combined.update(deepcopy(item))
+        if old.get("ref"):
+            combined["ref"] = old["ref"]
+        if isinstance(old.get("identity_patch"), dict) and isinstance(item.get("identity_patch"), dict):
+            combined["identity_patch"] = {**old["identity_patch"], **item["identity_patch"]}
+        # Normalization mirrors state into changes. Refresh those copies only,
+        # retaining independent developments supplied by the original update.
+        if item.get("state") and item["state"] != old.get("state") and not item.get("changes"):
+            changes = old.get("changes", [])
+            if isinstance(changes, list):
+                combined["changes"] = [item["state"] if s == old.get("state") else s for s in changes]
+            elif changes == old.get("state"):
+                combined["changes"] = [item["state"]]
+        if item.get("state") and not (item.get("evidence_quote") or item.get("evidence")):
+            combined.pop("evidence_quote", None)
+            combined.pop("evidence", None)
+        elif item.get("evidence") and not item.get("evidence_quote"):
+            combined["evidence_quote"] = item["evidence"]
+        return combined
+
     def merge_list(path, incoming, key_func):
         if not isinstance(incoming, list):
             return
@@ -18793,7 +19293,7 @@ def _merge_long_form_memory_reconciliation_patch(memory_update, patch, project=N
                 replaced = False
                 for index, old in enumerate(existing):
                     if isinstance(old, dict) and key_func(old) == identity:
-                        existing[index] = deepcopy(item)
+                        existing[index] = corrected_row(old, item)
                         replaced = True
                         break
                 if replaced:
@@ -18804,10 +19304,10 @@ def _merge_long_form_memory_reconciliation_patch(memory_update, patch, project=N
     def fact_identity(item):
         operation = str(item.get("operation", "") or "").strip().lower()
         key = str(item.get("key", "") or "").strip()
-        item_id = str(item.get("id", "") or "").strip()
+        item_id = str(item.get("id") or item.get("ref") or item.get("fact_id") or item.get("fact_ref") or "").strip()
         # Temporary NF facts are identified by their key even when a repair
         # response incorrectly puts that key in ``id`` and calls it update.
-        if operation == "add" or key.upper().startswith("NF-") or item_id.upper().startswith("NF-"):
+        if operation == "add" or (operation != "supersede" and key.upper().startswith("NF")):
             return key or item_id
         return item_id or key
 
@@ -18823,23 +19323,32 @@ def _merge_long_form_memory_reconciliation_patch(memory_update, patch, project=N
             replaced = False
             if identity:
                 for index, old in enumerate(existing):
-                    if not isinstance(old, dict) or fact_identity(old) != identity:
+                    if not isinstance(old, dict):
                         continue
                     old_operation = str(old.get("operation", "") or "").strip().lower()
                     new_operation = str(item.get("operation", "") or "").strip().lower()
-                    if old_operation == "add" and new_operation == "update":
-                        # Reconciliation may refine a newly added fact, but it
-                        # must not turn the temporary NF record into an AF update.
+                    # A supersede has two handles: the old AF and the new NF.
+                    by_new_key = old_operation == "supersede" and new_operation == "update" and old.get("key") == identity
+                    if fact_identity(old) != identity and not by_new_key:
+                        continue
+                    if old_operation in {"add", "supersede"} and new_operation == "update":
+                        # A wording correction must not change the fact lifecycle.
                         preserved = deepcopy(old)
                         for field, value in item.items():
-                            if field in {"operation", "id", "key"}:
+                            if field in {"operation", "id", "key", "ref", "fact_ref", "fact_id"}:
                                 continue
                             if isinstance(value, str) and not value.strip():
                                 continue
                             preserved[field] = deepcopy(value)
-                        preserved["operation"] = "add"
-                        preserved["key"] = str(old.get("key", "") or item.get("key", "")).strip()
+                        if item.get("fact") and item["fact"] != old.get("fact"):
+                            preserved["evidence_quote"] = item.get("evidence_quote") or item.get("evidence", "")
                         existing[index] = preserved
+                    elif new_operation == old_operation == "update":
+                        combined = {**old, **deepcopy(item)}
+                        combined["id"] = identity
+                        if not item.get("evidence_quote"):
+                            combined["evidence_quote"] = item.get("evidence", "")
+                        existing[index] = combined
                     else:
                         existing[index] = deepcopy(item)
                     replaced = True
@@ -18853,6 +19362,7 @@ def _merge_long_form_memory_reconciliation_patch(memory_update, patch, project=N
     def event_identity(item):
         event_id = str(
             item.get("event_key", "")
+            or item.get("key", "")
             or item.get("event_id", "")
             or item.get("id", "")
             or ""
@@ -18899,7 +19409,7 @@ def _merge_long_form_memory_reconciliation_patch(memory_update, patch, project=N
                 old = existing[fallback_index]
                 combined = deepcopy(old) if isinstance(old, dict) else {}
                 for field, value in item.items():
-                    if field == "event_key" and str(old.get("event_key", "") or "").strip():
+                    if field in ("event_key", "key") and (old.get("event_key") or old.get("key")):
                         continue
                     if field == "storage" and isinstance(value, dict):
                         storage = combined.get("storage", {})
@@ -18916,15 +19426,14 @@ def _merge_long_form_memory_reconciliation_patch(memory_update, patch, project=N
         merged["long_term_events"] = existing
 
     merge_long_term_events(corrections.get("long_term_events", []))
-    merge_list(("foreshadow_updates",), corrections.get("foreshadow_updates", []), lambda item: str(
-        item.get("ref", "") or item.get("id", "") or item.get("key", "") or item.get("name", "")
-    ).strip())
+    merge_list(("foreshadow_updates",), corrections.get("foreshadow_updates", []),
+               lambda item: record_identity("foreshadows", item))
     for kind in ("characters", "lore"):
         merge_list(
             ("record_updates", kind),
             (corrections.get("record_updates", {}) or {}).get(kind, [])
             if isinstance(corrections.get("record_updates", {}), dict) else [],
-            lambda item: str(item.get("ref", "") or item.get("id", "") or item.get("key", "") or item.get("name", "")).strip(),
+            lambda item: record_identity(kind, item),
         )
 
     state_patch = corrections.get("state_patch", {})
@@ -18937,10 +19446,12 @@ def _merge_long_form_memory_reconciliation_patch(memory_update, patch, project=N
             if str(state_patch.get(key, "") or "").strip():
                 current_state[key] = str(state_patch.get(key, "") or "").strip()
         list_keys = {
-            "character_states": lambda item: "|".join(sorted(_long_form_character_state_refs(item))),
+            "character_states": lambda item: "|".join(sorted(
+                record_id("characters", ref) for ref in _long_form_character_state_refs(item)
+            )),
             "relationship_states": lambda item: "|".join(sorted(
-                str(ref or "").strip()
-                for ref in item.get("refs", item.get("characters", []))
+                record_id("characters", ref)
+                for ref in _long_form_relationship_ref_values(item.get("refs", item.get("characters", [])))
                 if str(ref or "").strip()
             )),
             "object_states": lambda item: _compact_text(item.get("key", item.get("name", ""))),
@@ -18958,7 +19469,7 @@ def _merge_long_form_memory_reconciliation_patch(memory_update, patch, project=N
                 if identity:
                     for index, old in enumerate(merge_target):
                         if isinstance(old, dict) and key_func(old) == identity:
-                            merge_target[index] = deepcopy(item)
+                            merge_target[index] = corrected_row(old, item)
                             replaced = True
                             break
                 if not replaced:
@@ -19181,6 +19692,11 @@ def _build_long_form_memory_reconcile_context(
         '"record_updates":{"characters":[],"lore":[]},'
         '"foreshadow_updates":[],"long_term_events":[],"state_reconciliation":{}}}。'
         "只返回能由最终正文逐字证实、且能修正原增量语义的最小纠错项；没有错误就返回空数组和空对象。"
+        "纠正已有长期事件必须原样沿用其key或event_key，不能另编编号。修正状态时同步核对相关changes及证据。"
+        "对照本章摘要、关键事实与纠错后的状态，核对行动人、信息来源、行动结果及确定程度。"
+        "如本章摘要或关键事实也有事实错误，在corrections.state_reconciliation.resolved_contradictions数组内逐项给出"
+        '{"field":"summary或key_facts","before":"本章该字段中唯一的错误原文","after":"最小纠正文本","evidence_quote":"最终正文连续逐字证据"}。'
+        "仅纠正本章相关片段，保留其余文字，不改正文、规划提纲或前章。无此类错误时省略该数组。"
         "不要返回完整状态，不要重写未出错的更新，不要新建人物/设定/伏笔，不要凭空增加事实。"
         "证据来源有严格分区：evidence_quote只能从【最终正文】逐字连续复制；"
         "【最近十章正文、摘要与关键事实】只用于比较前后状态，禁止从其中复制任何证据，"
@@ -19348,6 +19864,39 @@ def _long_form_same_object_entity(existing, incoming):
         return True
     shorter, longer = sorted((old_name, new_name), key=len)
     return len(shorter) >= 4 and shorter.casefold() in longer.casefold()
+
+
+def _resolve_object_lore_aliases(project, payload):
+    """A generic ref can denote an object key; only bind proven lore references."""
+    patch = payload.get("state_patch")
+    rows = patch.get("object_states") if isinstance(patch, dict) else None
+    if not isinstance(rows, list) or not rows:
+        return
+    updates = payload.get("record_updates")
+    lore = updates.get("lore") if isinstance(updates, dict) else None
+    proposed = Counter(
+        str(row.get("key") or "").strip() for row in (lore if isinstance(lore, list) else [])
+        if isinstance(row, dict) and row.get("operation") == "create" and row.get("name")
+    )
+    memory = project.get("long_form_memory") if isinstance(project, dict) else None
+    snapshot = memory.get("state_snapshot") if isinstance(memory, dict) else None
+    objects = snapshot.get("object_states") if isinstance(snapshot, dict) else None
+    existing = {str(row.get("key") or ""): row for row in (objects if isinstance(objects, list) else [])
+                if isinstance(row, dict)}
+    for row in rows:
+        if not isinstance(row, dict) or row.get("lore_ref") or row.get("lore_id"):
+            continue
+        ref = str(row.get("ref") or "").strip()
+        if not ref:
+            continue
+        lore_id = _resolve_long_form_record_ref(project, "lore", ref)
+        new_lore = proposed[ref] == 1 and re.fullmatch(r"NL-?\d+", ref, re.I)
+        if not (lore_id or new_lore) or ref in existing:
+            continue
+        bound = _long_form_object_lore_id(project, existing.get(str(row.get("key") or "")))
+        if bound and bound != lore_id:
+            continue
+        row["lore_ref"] = ref
 
 
 def _long_form_object_lore_id(project, item):
@@ -19801,7 +20350,7 @@ def _merge_long_form_state_patch(
         item_id = resolve_record(
             "characters", item.get("ref", item.get("character_id", ""))
         )
-        name = str(item.get("name", "") or character_names.get(item_id, "")).strip()
+        name = str(character_names.get(item_id) or item.get("name", "")).strip()
         state = str(item.get("state", "") or "").strip()
         return {"character_id": item_id, "name": name, "state": state} if item_id and state else None
 
@@ -20333,7 +20882,7 @@ def _sync_foreshadow_setup_from_body(project, chapter_index, final_text, payload
     return payload
 
 
-def _apply_long_form_memory_update_unchecked(project, chapter_index, payload, update_hash):
+def _apply_long_form_memory_update_unchecked(project, chapter_index, payload, update_hash, final_text=""):
     chapters = project["chapters"]
     chapter = chapters[chapter_index]
     memory = _backfill_long_form_fact_scopes(
@@ -20349,6 +20898,7 @@ def _apply_long_form_memory_update_unchecked(project, chapter_index, payload, up
     touched_fact_ids = []
 
     record_updates = payload.get("record_updates", {}) if isinstance(payload.get("record_updates"), dict) else {}
+    promotions = _verified_character_promotions(project, payload, final_text or chapter.get("text") or "")
     for kind, project_key, factory, canon_fields in (
         ("characters", "characters", _new_character, ("role", "goal", "secret", "personality", "voice", "notes")),
         ("lore", "lore", _new_lore, ("type", "description")),
@@ -20377,6 +20927,8 @@ def _apply_long_form_memory_update_unchecked(project, chapter_index, payload, up
                     record = factory(len(records))
                     record["id"] = uuid.uuid4().hex
                     record["name"] = name
+                    if kind == "lore":
+                        record["type"] = "其他"
                     canon = (
                         _character_identity_fields_from_item(item)
                         if kind == "characters"
@@ -20397,11 +20949,15 @@ def _apply_long_form_memory_update_unchecked(project, chapter_index, payload, up
                 continue
             if kind == "characters":
                 identity_fields = _character_identity_fields_from_item(item)
-                if operation == "update":
-                    _promote_character_identity(record, item.get("name"), identity_fields)
-                    _merge_character_identity_fields(record, identity_fields)
+                if item_id in promotions and record.get("name") != promotions[item_id][0]:
+                    name, source = promotions[item_id]
+                    old_name = record.get("name", "")
+                    if _promote_character_identity(record, name, identity_fields):
+                        logging.getLogger(__name__).info(
+                            "[identity_upgrade] chapter=%s record_id=%s old_name=%r new_name=%r source=%s",
+                            chapter_index + 1, item_id, old_name, name, source,
+                        )
                 else:
-                    _promote_character_identity(record, item.get("name"), identity_fields)
                     _merge_character_identity_fields(record, identity_fields)
                 raw_identity = item.get("identity_patch")
                 if not isinstance(raw_identity, (dict, str)):
@@ -20688,6 +21244,10 @@ def _apply_long_form_memory_update_unchecked(project, chapter_index, payload, up
         payload.get("state_patch", {}), payload.get("state_retirements", {}),
         temp_refs=temp_refs,
     )
+    for row in memory["state_snapshot"].get("character_states", []):
+        record_id = row.get("character_id")
+        if record_id in promotions:
+            row["name"] = reference_maps["characters"]["id_to_record"][record_id]["name"]
     state_lifecycle_review = payload.get("state_lifecycle_review", {})
     if isinstance(state_lifecycle_review, dict):
         reviewed_objects = [
@@ -21003,6 +21563,7 @@ def _apply_long_form_memory_update_unchecked(project, chapter_index, payload, up
         "update_hash": update_hash,
         "applied_at": now_str(),
     })
+
     project["long_form_memory"] = memory
     chapter["memory_sync_status"] = "complete"
     chapter["memory_revision"] = revision_after
@@ -21017,12 +21578,12 @@ def _apply_long_form_memory_update(project, chapter_index, update, final_text=""
     chapters = project.get("chapters", []) if isinstance(project.get("chapters"), list) else []
     if chapter_index < 0 or chapter_index >= len(chapters) or not isinstance(chapters[chapter_index], dict):
         return False
-    payload = _normalize_long_form_structural_refs(project, chapter_index, update)
+    payload = _normalize_long_form_structural_refs(project, chapter_index, update, final_text)
     if str(final_text or "").strip():
         payload = _sync_foreshadow_setup_from_body(
             project, chapter_index, final_text, payload
         )
-        payload = _normalize_long_form_structural_refs(project, chapter_index, payload)
+        payload = _normalize_long_form_structural_refs(project, chapter_index, payload, final_text)
     update_hash = hashlib.sha256(
         json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
     ).hexdigest()
@@ -21048,7 +21609,7 @@ def _apply_long_form_memory_update(project, chapter_index, update, final_text=""
     stage_boundary = (chapter_index + 1) % 10 == 0
     before_memory = _normalize_long_form_memory(project.get("long_form_memory", {}))
     try:
-        _apply_long_form_memory_update_unchecked(working, chapter_index, payload, update_hash)
+        _apply_long_form_memory_update_unchecked(working, chapter_index, payload, update_hash, final_text)
         if stage_boundary:
             after_memory = _normalize_long_form_memory(
                 working.get("long_form_memory", {})
@@ -21115,53 +21676,18 @@ def _build_chapter_ai_context(project, chapter_index, action):
         linked_characters = []
     planned_linked_characters = _normalize_name_list(linked_characters)
 
-    # 自动继承前一章的 memory_selection（批次边界记忆修复）
+    # The previous commit already selected the current chapter's handoff.
+    # Fall back only when it is absent, never just because a batch starts.
     current_memory_selection = chap.get("memory_selection", {})
     if not isinstance(current_memory_selection, dict):
         current_memory_selection = {}
 
-    # === 第五层强化：批次边界检测与记忆刷新 ===
-    # 检测是否处于批次边界或记忆过窄状态
-    is_batch_boundary = False
-    batch_boundary_reason = ""
-
-    if action in {"draft", "outline"}:
-        # 条件1：章节索引是30的倍数（批次边界）
-        if chapter_index > 0 and chapter_index % 30 == 0:
-            is_batch_boundary = True
-            batch_boundary_reason = f"章节{chapter_index + 1}为批次边界（每30章）"
-
-        # 条件2：memory_selection 完全为空
-        elif not current_memory_selection:
-            is_batch_boundary = True
-            batch_boundary_reason = "memory_selection为空"
-
-    # At a real batch boundary, inherit the previous selection so the next
-    # request keeps the same continuity route.  The number of selected facts
-    # is not a boundary signal: a chapter may legitimately depend on one fact.
-    # Selection validity is checked by _long_form_memory_sections instead.
-    if is_batch_boundary and chapter_index > 0:
+    if action in {"draft", "outline"} and chapter_index > 0 and not current_memory_selection:
         prev_chap = chapters[chapter_index - 1]
         if isinstance(prev_chap, dict):
             prev_selection = prev_chap.get("memory_selection", {})
             if isinstance(prev_selection, dict):
-                import logging
-                logger = logging.getLogger(__name__)
-                logger.info(
-                    f"[Batch Boundary Safety] Chapter {chapter_index + 1}: {batch_boundary_reason}, "
-                    f"inheriting the prior continuity route without a fact-count threshold"
-                )
-                current_memory_selection = {
-                    "character_ids": list(prev_selection.get("character_ids", [])),
-                    "lore_ids": list(prev_selection.get("lore_ids", [])),
-                    "setting_ids": list(prev_selection.get("setting_ids", [])),
-                    "foreshadow_ids": list(prev_selection.get("foreshadow_ids", [])),
-                    "fact_ids": list(prev_selection.get("fact_ids", [])),
-                    "_batch_boundary_inherited": True,
-                    "_inherited_from_chapter": chapter_index,
-                    "_boundary_reason": batch_boundary_reason,
-                }
-                # 注意：这里只是用于上下文构建，不会写回 chapter 数据
+                current_memory_selection = prev_selection
 
     memory_selection, _planned_routes = _active_foreshadow_selection(
         project,
@@ -21260,8 +21786,18 @@ def _build_chapter_ai_context(project, chapter_index, action):
         if matched and item_id and item_id not in selected_character_ids_found:
             selected_characters.append(item)
             selected_character_ids_found.add(item_id)
-    character_recent_map = _record_recent_context_map(project, selected_characters, chapter_index)
+    # Preserve downstream cross-section dedupe while omitting this repeated
+    # chapter prose from the character block sent to the model.
+    character_dedupe_map = {}
+    character_recent_map = _record_recent_context_map(
+        project,
+        selected_characters,
+        chapter_index,
+        index_only=True,
+        legacy_context_out=character_dedupe_map,
+    )
     character_lines = []
+    character_dedupe_lines = []
     for char in selected_characters:
         name = str(char.get("name", "") or "").strip()
         if not name:
@@ -21284,14 +21820,32 @@ def _build_chapter_ai_context(project, chapter_index, action):
             if value:
                 detail_parts.append(f"{label}：{value}")
         detail = "｜".join(detail_parts)
-        recent_state = character_recent_map.get(_compact_text(name), "")
+        history_key = str(char.get("id") or "").strip() or _compact_text(name)
+        recent_state = character_recent_map.get(history_key, "")
         if recent_state:
-            recent_state = "最近状态：" + clean_context_text(recent_state)
+            recent_state = clean_context_text(recent_state)
             detail = f"{detail}｜{recent_state}" if detail else recent_state
         runtime_state = _record_runtime_context(runtime_project, "characters", char.get("id", ""))
         if runtime_state:
             detail = f"{detail}｜{runtime_state}" if detail else runtime_state
         character_lines.append(f"- {name}｜{detail}" if detail else f"- {name}")
+
+        dedupe_detail = "｜".join(detail_parts)
+        dedupe_recent_state = character_dedupe_map.get(history_key, "")
+        if dedupe_recent_state:
+            dedupe_recent_state = "最近状态：" + clean_context_text(dedupe_recent_state)
+            dedupe_detail = (
+                f"{dedupe_detail}｜{dedupe_recent_state}"
+                if dedupe_detail else dedupe_recent_state
+            )
+        if runtime_state:
+            dedupe_detail = (
+                f"{dedupe_detail}｜{runtime_state}"
+                if dedupe_detail else runtime_state
+            )
+        character_dedupe_lines.append(
+            f"- {name}｜{dedupe_detail}" if dedupe_detail else f"- {name}"
+        )
 
     if selected_lore_ids:
         selected_lore = [
@@ -22087,6 +22641,9 @@ def _build_chapter_ai_context(project, chapter_index, action):
     raw_context_titles = {"当前章节", "正文风格参考", "正文自然表达边界"}
     emitted_prose_task = ""
     for title, content, _section_limit, _keep_tail in sections:
+        seen_before_section = (
+            set(seen_context_lines) if title == "本章相关人物" else None
+        )
         if title == "正文自然表达边界":
             content = _without_repeated_prose_guidance(content, emitted_prose_task)
         section_content = content if title in raw_context_titles else _dedupe_text_lines(content)
@@ -22105,6 +22662,21 @@ def _build_chapter_ai_context(project, chapter_index, action):
                 if len(key) >= 30:
                     seen_context_lines.add(key)
             section_content = "\n".join(unique_lines).strip()
+        if title == "本章相关人物" and seen_before_section is not None:
+            legacy_content = _dedupe_text_lines("\n".join(character_dedupe_lines))
+            if action in story_layer_actions:
+                legacy_content, _reference_replacements = _sanitize_prose_internal_references(
+                    project,
+                    legacy_content,
+                )
+            legacy_seen_lines = seen_before_section
+            for line in legacy_content.splitlines():
+                key = _compact_text(line)
+                if len(key) >= 30 and key in legacy_seen_lines:
+                    continue
+                if len(key) >= 30:
+                    legacy_seen_lines.add(key)
+            seen_context_lines = legacy_seen_lines
         full_content = section_content or "暂无"
         if title == "本次任务" and action == "draft":
             emitted_prose_task = full_content

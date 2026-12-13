@@ -232,12 +232,15 @@ from .novel_utils import (
     _prose_review_blocking_issues,
     _prose_review_validation_errors,
     _merge_long_form_memory_reconciliation_patch,
+    _apply_reconciled_chapter_text,
     _merge_long_form_memory_repair_full,
     _merge_long_form_memory_repair_patch,
     _apply_chapter_prose_repair_patches,
     _apply_chapter_logic_repair_patches,
     _chapter_logic_audit_blocking_issues,
     _chapter_logic_audit_validation_errors,
+    _collect_local_logic_hints,
+    _same_chapter_logic_issue,
     _repair_literal_count_claims,
     _sanitize_prose_internal_references,
     _literalize_long_form_memory_evidence,
@@ -14894,7 +14897,7 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
         pending = pending if isinstance(pending, dict) else {}
         task = self._current_chapter_ai_task_context()
         checkpoint = {
-            "version": 2,
+            "version": 3,
             "stage": str(stage or "memory_finalize"),
             "status": str(status or "pending"),
             "project_path": str(
@@ -14936,6 +14939,12 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
             ),
             "prose_patch_rounds": max(0, int(prose_patch_rounds or 0)),
             "prose_review_required": bool(pending.get("prose_review_required", False)),
+            "logic_audit_required": bool(pending.get("logic_audit_required", False)),
+            "logic_issues": [
+                deepcopy(item)
+                for item in pending.get("logic_issues", [])
+                if isinstance(item, dict)
+            ],
             "created_at": str(previous.get("created_at", "") or now_str()),
             "updated_at": now_str(),
         }
@@ -15341,7 +15350,7 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
         source_matches = checkpoint_source_hash == current_text_hash or current_text_hash == final_text_hash
         allowed_stages = set(allowed_stages or {"memory_finalize"})
         valid = (
-            checkpoint_version in {1, 2}
+            checkpoint_version in {1, 2, 3}
             and str(checkpoint.get("stage", "") or "") in allowed_stages
             and str(checkpoint.get("chapter_id", "") or "") == str(chapter.get("id", "") or "")
             and project_matches
@@ -15492,7 +15501,8 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
         resumed=False,
         transient_retry=False,
         validation_feedback="",
-        prose_patch_rounds=0,
+        prose_patch_rounds=None,
+        logic_issues=None,
     ):
         text = str(final_text or "").strip()
         if not text:
@@ -15535,6 +15545,32 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
             or getattr(self, "_chapter_ai_memory_transaction_id", "")
             or self._next_novel_diagnostic_request_id("prose-review")
         )
+        previous_pending = getattr(self, "_chapter_ai_memory_pending", {})
+        previous_pending = (
+            previous_pending
+            if isinstance(previous_pending, dict)
+            and previous_pending.get("chapter_id") == self._current_chapter_id()
+            else {}
+        )
+        if logic_issues is None:
+            stored_issues = previous_pending.get("logic_issues")
+            if not isinstance(stored_issues, list):
+                stored_issues = checkpoint.get("logic_issues", [])
+            logic_issues = stored_issues
+        # Old checkpoints may contain local hints mixed into confirmed issues.
+        logic_issues = [
+            deepcopy(item) for item in logic_issues or [] if isinstance(item, dict)
+            and not str(item.get("source", "")).startswith("local_scan")
+        ]
+        local_hints = _collect_local_logic_hints(text)
+        if prose_patch_rounds is None:
+            prose_patch_rounds = previous_pending.get(
+                "prose_patch_rounds", checkpoint.get("prose_patch_rounds", 0)
+            )
+        try:
+            prose_patch_rounds = max(0, int(prose_patch_rounds or 0))
+        except (TypeError, ValueError):
+            prose_patch_rounds = 0
         self._chapter_ai_memory_transaction_id = transaction_id
         self._chapter_ai_memory_pending = {
             "chapter_id": self._current_chapter_id(),
@@ -15544,19 +15580,30 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
             "bundle": {},
             "errors": [],
             "logic_audit_required": True,
-            "logic_issues": [],
+            "logic_issues": logic_issues,
             "reconciliation_started": False,
             "prose_review_required": True,
-            "prose_patch_rounds": max(0, int(prose_patch_rounds or 0)),
+            "prose_patch_rounds": prose_patch_rounds,
             "resumed_prose_review": bool(resumed),
         }
         self._store_memory_finalize_checkpoint(text, stage="prose_review")
+        prior_evidence = []
         context = _build_chapter_prose_review_context(
-            self._ai_project_snapshot(), self.current_chapter_index, text
+            self._ai_project_snapshot(), self.current_chapter_index, text, prior_evidence=prior_evidence
         )
+        self._chapter_ai_memory_pending["prior_evidence"] = prior_evidence
+        review_guidance = []
+        if local_hints:
+            review_guidance.append(
+                "【待核实的事件描述】\n以下为正文顺序中的相关原文。请逐处核实是否指向同一事件，"
+                "若只撞到行人，核查书面记录、对白和回忆中的追尾、未保持安全车距等措辞是否无依据地预设另有前车。"
+                "若确认存在这一矛盾，逐处删除或纠正错误前提，保留有依据的责任认定，不补造前车。"
+                "结合前文证据判断是否能同时成立。不同事件、连锁后果、转述、误解或有依据的隐瞒可能合理。"
+                "只有确认互斥才列入logic_audit，不确定或已排除时保留原文。\n"
+                + json.dumps(local_hints, ensure_ascii=False, separators=(",", ":"))
+            )
         if transient_retry:
-            context = append_cache_dynamic(
-                context,
+            review_guidance.append(
                 "【本次是正文审读重试】\n"
                 "上一次审读结果无法解析或补丁未通过本地定位校验；本次仍须完整返回logic_audit、prose_review、repair_patches和logic_repair_patches。"
                 + (
@@ -15564,6 +15611,17 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
                     if str(validation_feedback or "").strip() else ""
                 )
             )
+        if logic_issues:
+            carried = json.dumps(logic_issues, ensure_ascii=False, separators=(",", ":"))
+            review_guidance.append(
+                "【必须逐项复核的未闭环硬逻辑问题】\n"
+                "以下问题来自本章此前审读，不能因本轮审计为空而自动视为解决。请对照当前完整正文逐项复核："
+                "若矛盾仍存在（包括换词后的同义表达），在logic_audit.issues中用当前正文原文重新报告并提供逻辑修补；"
+                "仅当正文事实关系已经明确一致时才可不再报告。修补后也必须重新复核，不能依据旧引文消失就判定已解决。\n"
+                + carried
+            )
+        if review_guidance:
+            context = append_cache_dynamic(context, "\n\n".join(review_guidance))
         self.chapter_ai_preview.setPlainText(text)
         self.chapter_ai_stream_text = ""
         status_text = self._chapter_ai_retry_status("prose_review") if transient_retry else (
@@ -15590,15 +15648,39 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
         patches = parsed.get("repair_patches", []) if parsed.get("parsed") else []
         logic_patches = parsed.get("logic_repair_patches") if parsed.get("parsed") else None
         errors = []
+        prior_evidence = pending.get("prior_evidence", ())
+        audit_errors = _chapter_logic_audit_validation_errors(final_text, audit, prior_evidence)
         if not parsed.get("parsed"):
             errors.append("正文审读结果无法解析（JSON格式错误）")
         else:
-            errors.extend(_chapter_logic_audit_validation_errors(final_text, audit))
+            errors.extend(audit_errors)
             errors.extend(_prose_review_validation_errors(review, present=True, final_text=final_text))
             if not isinstance(patches, list):
                 errors.append("repair_patches必须为数组")
             if not isinstance(logic_patches, list):
                 errors.append("logic_repair_patches必须为数组")
+        reported_logic_issues = [] if audit_errors else _chapter_logic_audit_blocking_issues(audit)
+        unmatched = list(reported_logic_issues)
+        unreported_unchanged_issues = []
+        for carried in pending.get("logic_issues", []):
+            if not isinstance(carried, dict):
+                continue
+            earlier = str(carried.get("earlier_quote") or "").strip()
+            later = str(carried.get("later_quote") or "").strip()
+            if not earlier or not later or later not in final_text:
+                continue
+            if earlier not in final_text and not any(earlier in quote for quote in prior_evidence):
+                continue
+            match = next((item for item in unmatched if _same_chapter_logic_issue(
+                final_text, carried, item, prior_evidence
+            )), None)
+            if match is None:
+                unreported_unchanged_issues.append(carried)
+            else:
+                unmatched.remove(match)
+        # Retain previously confirmed issues across invalid responses and checkpoints.
+        retry_logic_issues = unreported_unchanged_issues + reported_logic_issues
+        pending["logic_issues"] = retry_logic_issues
         if errors:
             if self._schedule_transient_chapter_ai_retry(
                 "prose_review",
@@ -15609,10 +15691,31 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
                     resumed=True,
                     transient_retry=True,
                     validation_feedback="；".join(errors),
+                    logic_issues=retry_logic_issues,
                 ),
             ):
                 return
             self._fail_memory_sync("；".join(errors))
+            return
+        if unreported_unchanged_issues:
+            message = (
+                "此前确认的硬逻辑问题仍保留原有前后证据，本轮审读未重新核对；"
+                "不能据此进入长期记忆整理"
+            )
+            if self._schedule_transient_chapter_ai_retry(
+                "prose_review",
+                message,
+                force_retry=True,
+                retry_callback=lambda tab: tab._start_prose_review(
+                    final_text,
+                    resumed=True,
+                    transient_retry=True,
+                    validation_feedback=message,
+                    logic_issues=retry_logic_issues,
+                ),
+            ):
+                return
+            self._fail_memory_sync(message)
             return
         bundle = {
             "logic_audit": deepcopy(audit),
@@ -15621,7 +15724,7 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
             "repair_patches": deepcopy(patches),
             "logic_repair_patches": deepcopy(logic_patches),
         }
-        original_logic_issues = _chapter_logic_audit_blocking_issues(audit)
+        original_logic_issues = reported_logic_issues
         _logic_repaired_text, logic_patch_errors = _apply_chapter_logic_repair_patches(
             final_text, original_logic_issues, logic_patches
         )
@@ -15635,6 +15738,7 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
                     resumed=True,
                     transient_retry=True,
                     validation_feedback="；".join(logic_patch_errors),
+                    logic_issues=retry_logic_issues,
                 ),
             ):
                 return
@@ -15692,6 +15796,7 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
                     resumed=True,
                     transient_retry=True,
                     validation_feedback="；".join(patch_errors),
+                    logic_issues=retry_logic_issues,
                 ),
             ):
                 return
@@ -15711,6 +15816,7 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
                     resumed=True,
                     transient_retry=True,
                     validation_feedback="；".join(logic_patch_errors),
+                    logic_issues=retry_logic_issues,
                 ),
             ):
                 return
@@ -15718,9 +15824,17 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
             return
         logic_patch_applied = final_text != prose_repaired_text
         any_patch_applied = bool(patch_applied or logic_patch_applied)
+        if patch_applied:
+            pending["prose_patch_rounds"] = 1
+            self._log_novel_diagnostic(
+                "chapter_prose_repair_patch_applied",
+                level="info", action="prose_review", chapter_id=self._current_chapter_id(),
+                patch_count=len(safe_patches), patch_round=1, prose_review=deepcopy(review),
+                before_chars=len(source_final_text), after_chars=len(prose_repaired_text),
+            )
         pending["final_text"] = final_text
         pending["bundle"] = bundle
-        pending["logic_issues"] = []
+        pending["logic_issues"] = reported_logic_issues
         self._chapter_ai_memory_pending = pending
         blocking = _prose_review_blocking_issues(review, final_text)
         if blocking:
@@ -15737,6 +15851,8 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
                 before_chars=len(prose_repaired_text),
                 after_chars=len(final_text),
             )
+        pending["logic_issues"] = []
+        self._chapter_ai_memory_pending = pending
         self._clear_transient_chapter_ai_retry("prose_review")
         self.chapter_ai_preview.setPlainText(final_text)
         self._start_memory_finalize(
@@ -15772,22 +15888,6 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
         if errors or repaired_text == str(final_text or "").strip():
             return str(final_text or "").strip(), errors, False
         bundle["repair_patches"] = []
-        pending["prose_patch_rounds"] = 1
-        pending["final_text"] = repaired_text
-        pending["bundle"] = deepcopy(bundle)
-        self._chapter_ai_memory_pending = pending
-        self.chapter_ai_preview.setPlainText(repaired_text)
-        self._log_novel_diagnostic(
-            "chapter_prose_repair_patch_applied",
-            level="info",
-            action=action,
-            chapter_id=self._current_chapter_id(),
-            patch_count=len(patches),
-            patch_round=1,
-            prose_review=deepcopy(bundle.get("prose_review", {})),
-            before_chars=len(str(final_text or "")),
-            after_chars=len(repaired_text),
-        )
         return repaired_text, [], True
 
     def _start_memory_reconciliation(self, final_text, bundle, resumed=False):
@@ -15925,10 +16025,14 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
                 self.current_project,
                 self.current_chapter_index,
                 merged_update,
+                final_text,
             )
         bundle = deepcopy(original_bundle)
         bundle["memory_update"] = merged_update
-        errors = self._memory_bundle_validation_errors(final_text, bundle)
+        errors = _apply_reconciled_chapter_text(bundle, corrections, final_text)
+        if "base_revision" in parsed and str(parsed["base_revision"]) != str(merged_update.get("base_revision")):
+            errors.append("边界对账base_revision与待提交的记忆版本不匹配")
+        errors.extend(self._memory_bundle_validation_errors(final_text, bundle))
         if errors:
             self._log_novel_diagnostic(
                 "memory_reconciliation_validation_failed",
@@ -16112,6 +16216,7 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
             self.current_project,
             self.current_chapter_index,
             normalized_update,
+            final_text,
         )
         # Keep the normalized compact delta in the repair checkpoint as well.
         # A repair call should patch one stable shape instead of rediscovering
@@ -16482,6 +16587,8 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
         )
         if not memory_changed:
             return None, False, "", "", "", ""
+        # Applying the delta replaces the staged project's nested objects.
+        staged_chapter = staged_project["chapters"][chapter_index]
         if _is_confirmed_project_final_chapter(self.current_project, chapter_index):
             new_text = _ensure_final_chapter_completion_marker(new_text)
         staged_chapter["text"] = new_text
@@ -17072,6 +17179,19 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
             except (TypeError, ValueError):
                 stored_attempt = 0
             if stage == "memory_repair":
+                if (
+                    self._chapter_ai_memory_pending.get("logic_audit_required")
+                    or self._chapter_ai_memory_pending.get("logic_issues")
+                ):
+                    self._start_prose_review(
+                        final_text,
+                        resumed=True,
+                        prose_patch_rounds=int(
+                            repair_checkpoint.get("prose_patch_rounds", 0) or 0
+                        ),
+                        logic_issues=self._chapter_ai_memory_pending.get("logic_issues", []),
+                    )
+                    return
                 current_errors = self._memory_bundle_validation_errors(final_text, bundle)
                 if not current_errors:
                     self._chapter_ai_memory_pending["errors"] = []
@@ -17103,6 +17223,7 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
                     prose_patch_rounds=int(
                         repair_checkpoint.get("prose_patch_rounds", 0) or 0
                     ),
+                    logic_issues=self._chapter_ai_memory_pending.get("logic_issues", []),
                 )
             return
         has_committed_marker = self._chapter_has_committed_memory_marker(chapter)

@@ -9,6 +9,7 @@ from gpt_desktop.core import reasoning_effort_for_model
 from gpt_desktop.novel_utils import (
     CORE_STORY_QUALITY_GUIDANCE,
     _build_chapter_ai_context,
+    _format_chapter_index_ranges,
     _build_style_execution_context,
     _grounded_prose_contract,
     _new_chapter,
@@ -36,6 +37,39 @@ from gpt_desktop.workers import (
 
 
 class NovelAnalysisWorkerTests(unittest.TestCase):
+    def test_character_history_uses_chapter_indices_and_keeps_full_chapter_facts(self):
+        previous = _new_chapter(0)
+        previous["title"] = "第一章 暗门"
+        previous["summary"] = "赵明进入琉璃塔。"
+        previous["key_facts"] = "琉璃塔暗门已开启；赵明拿到旧卷。"
+        previous["linked_characters"] = ["赵明"]
+        current = _new_chapter(1)
+        current["title"] = "第二章 旧卷"
+        current["outline"] = "赵明追查旧卷来源。"
+        project = {
+            "meta": {"title": "测试小说"},
+            "chapters": [previous, current],
+            "characters": [{"id": "char-zhao", "name": "赵明", "role": "主角"}],
+        }
+
+        context = str(_build_chapter_ai_context(project, 1, "draft"))
+        character_section = context.split("【本章相关人物】\n", 1)[1].split(
+            "\n\n【本章相关设定】", 1
+        )[0]
+        history_section = context.split("【前文继承摘要】\n", 1)[1].split(
+            "\n\n【近几章连续性】", 1
+        )[0]
+
+        self.assertIn("关联章节（含被提及）：1章", character_section)
+        self.assertNotIn("最近状态", character_section)
+        self.assertNotIn("琉璃塔暗门已开启", character_section)
+        self.assertIn("琉璃塔暗门已开启", history_section)
+        self.assertIn("赵明拿到旧卷", history_section)
+        self.assertEqual(
+            _format_chapter_index_ranges([15, 3, 2, 2, 1, 8, 10, 9]),
+            "1-3、8-10、15",
+        )
+
     def test_prose_language_accuracy_is_shared_once_across_prose_actions(self):
         for action, marker in (
             ("draft", "【小说正文直写】"),
@@ -2312,9 +2346,11 @@ class NovelAnalysisWorkerTests(unittest.TestCase):
         self.assertEqual(results, [("draft", "正式正文。")])
         self.assertEqual(worker.diagnostics["ignored_reasoning_chars"], 11)
 
-    def test_writing_worker_sends_up_to_shared_novel_context_limit(self):
-        context = "长篇上下文" * 36000
-        worker = NovelWritingWorker("http://example.test", "key", "model", "outline", context)
+    def test_writing_worker_sends_exact_shared_novel_context_limit(self):
+        worker = NovelWritingWorker("http://example.test", "key", "model", "outline", "")
+        system_prompt = worker._action_prompt()
+        context = "长" * (workers_module.NOVEL_AI_CONTEXT_LIMIT - len(system_prompt))
+        worker.context = context
         session = _FakeStreamSession([
             'data: {"choices":[{"delta":{"content":"1. 提纲"},"finish_reason":"stop"}]}',
         ])
@@ -2323,8 +2359,25 @@ class NovelAnalysisWorkerTests(unittest.TestCase):
         worker.run()
 
         sent = session.last_payload["messages"][1]["content"]
-        self.assertEqual(len(sent), workers_module.NOVEL_AI_CONTEXT_LIMIT)
-        self.assertEqual(sent, context[:workers_module.NOVEL_AI_CONTEXT_LIMIT])
+        self.assertEqual(len(system_prompt) + len(sent), workers_module.NOVEL_AI_CONTEXT_LIMIT)
+        self.assertEqual(sent, context)
+
+    def test_writing_worker_rejects_context_over_limit_before_network_request(self):
+        worker = NovelWritingWorker("http://example.test", "key", "model", "outline", "")
+        system_prompt = worker._action_prompt()
+        worker.context = "长" * (workers_module.NOVEL_AI_CONTEXT_LIMIT - len(system_prompt) + 1)
+        session = _FakeStreamSession([])
+        worker._session = session
+        errors = []
+        worker.failed.connect(errors.append)
+
+        worker.run()
+
+        self.assertEqual(session.last_payload, None)
+        self.assertEqual(worker.diagnostics["api_call_count"], 0)
+        self.assertEqual(len(errors), 1)
+        self.assertIn("超过统一上限", errors[0])
+        self.assertIn("over=1字符", errors[0])
 
     def test_memory_worker_requests_structured_json_response_format(self):
         worker = NovelWritingWorker(

@@ -4,14 +4,7 @@ from copy import deepcopy
 
 from gpt_desktop.novel_cache_context import split_cache_context
 from gpt_desktop.novel_utils import (
-    LONG_FORM_CONTEXT_SAFETY_MARGIN,
-    LONG_FORM_CONTEXT_SOFT_LIMIT,
     LONG_FORM_COMPACT_DELTA_VERSION,
-    LONG_FORM_MEMORY_FINALIZE_INDEX_LIMIT,
-    LONG_FORM_MEMORY_IDENTITY_INDEX_LIMIT,
-    LONG_FORM_RECONCILIATION_CONTEXT_LIMIT,
-    LONG_FORM_SELECTION_INDEX_LIMIT,
-    LONG_FORM_STATE_DIRECTORY_LIMIT,
     LONG_FORM_STAGE_REVIEW_SCOPE,
     NOVEL_AI_CONTEXT_LIMIT,
     STYLE_CARD_CACHE_VERSION,
@@ -22,6 +15,10 @@ from gpt_desktop.novel_utils import (
     _apply_long_form_memory_update,
     _apply_chapter_logic_repair_patches,
     _apply_chapter_prose_repair_patches,
+    _apply_reconciled_chapter_text,
+    _collect_local_logic_hints,
+    _same_chapter_logic_issue,
+    _verified_character_promotions,
     _build_chapter_ai_context,
     _build_chapter_prose_review_context,
     _build_long_form_memory_finalize_context,
@@ -69,6 +66,8 @@ from gpt_desktop.novel_utils import (
     _story_conflict_pacing_guidance,
     _project_core_motive_text,
     _resolve_long_form_record_ref,
+    _resolve_long_form_stored_temp_refs,
+    _record_recent_context_map,
     _merge_long_form_memory_repair_patch,
     _merge_long_form_memory_repair_full,
     _merge_long_form_memory_reconciliation_patch,
@@ -151,7 +150,7 @@ class NovelLongFormContextTests(unittest.TestCase):
                     self.assertEqual(sections["stable"], split_cache_context(
                         _build_chapter_prose_review_context(project, 0, "另一轮正文。")
                     )["stable"])
-                    self.assertLessEqual(len(review), LONG_FORM_CONTEXT_SOFT_LIMIT)
+                    self.assertIn(final_text, sections["dynamic"])
 
             tab.current_project["style_profile_id"] = "__none__"
             project = tab._ai_project_snapshot()
@@ -2390,7 +2389,7 @@ class NovelLongFormContextTests(unittest.TestCase):
         self.assertIn("第二章才揭晓虎符来自旧案内鬼", summary_context)
         self.assertIn("正文没有写到的内容不要写入摘要或关键事实", summary_context)
 
-    def test_selection_index_has_stable_budget_and_keeps_selected_record_details(self):
+    def test_selection_index_keeps_selected_record_details(self):
         current = _new_chapter(0)
         current["memory_selection"] = {
             "character_ids": ["char-239"],
@@ -2452,7 +2451,7 @@ class NovelLongFormContextTests(unittest.TestCase):
             project, 0, selection=current["memory_selection"]
         )
 
-        self.assertLessEqual(len(index_text), LONG_FORM_SELECTION_INDEX_LIMIT)
+        self.assertNotIn("已按字符预算压缩省略", index_text)
         self.assertIn("当前章已选择记录详情", index_text)
         self.assertIn("人物239", index_text)
         self.assertIn("第239号人物的永久身份说明", index_text)
@@ -2739,7 +2738,6 @@ class NovelLongFormContextTests(unittest.TestCase):
         index_text = _build_long_form_selection_index(project, 0)
 
         self.assertGreater(len(index_text), 15000)
-        self.assertLessEqual(len(index_text), LONG_FORM_SELECTION_INDEX_LIMIT)
         self.assertNotIn("已按字符预算压缩省略", index_text)
         self.assertIn("人物20项，设定27项，伏笔21项，活跃事实392项，阶段档案9项", index_text)
         self.assertIn("C001=人物0", index_text)
@@ -2751,14 +2749,13 @@ class NovelLongFormContextTests(unittest.TestCase):
         self.assertIn("AF-0392=medical_case:C001:branch_391:continuity_constraint", index_text)
         self.assertIn("SA-0009=第81-90章", index_text)
 
-    def test_250_chapter_selection_index_keeps_every_reference_within_budget(self):
+    def test_250_chapter_selection_index_keeps_every_reference(self):
         project = self._large_250_chapter_state_project()
 
         index_text = _build_long_form_selection_index(project, 249)
         state_directory = _build_long_form_state_directory(project)
 
-        self.assertLessEqual(len(index_text), LONG_FORM_SELECTION_INDEX_LIMIT)
-        self.assertLessEqual(len(state_directory), LONG_FORM_STATE_DIRECTORY_LIMIT)
+        self.assertNotIn("已按字符预算压缩省略", index_text + state_directory)
         self.assertGreater(len(state_directory), 18000)
         self.assertIn(
             "活跃事实935项，阶段档案24项，人物状态80项，关系状态60项，"
@@ -2782,17 +2779,14 @@ class NovelLongFormContextTests(unittest.TestCase):
         self.assertIn("CF-0100=第0100项冲突", index_text)
         self.assertIn("TASK-0130=第0130项任务", index_text)
 
-    def test_250_chapter_memory_finalize_context_keeps_full_index_under_shared_limit(self):
+    def test_250_chapter_memory_finalize_context_keeps_full_index(self):
         project = self._large_250_chapter_state_project()
         final_text = "赵明核对完最后一页卷宗，确认旧案仍有三条线索需要继续追查。" * 30
 
         context = _build_long_form_memory_finalize_context(project, 249, final_text)
         index_section = self._context_section(context, "AI资料更新与下一章选择索引")
 
-        self.assertLessEqual(
-            len(context),
-            NOVEL_AI_CONTEXT_LIMIT - LONG_FORM_CONTEXT_SAFETY_MARGIN + 16,
-        )
+        self.assertNotIn("已按字符预算压缩省略", context)
         self.assertIn(final_text, context)
         self.assertIn("AF-0935", index_section)
         self.assertIn("OBJ-0250", index_section)
@@ -2801,10 +2795,7 @@ class NovelLongFormContextTests(unittest.TestCase):
         self.assertIn("C080=人物079", index_section)
         self.assertIn("L090=设定089", index_section)
         self.assertIn("F070=F0070｜伏笔069", index_section)
-        self.assertLessEqual(
-            len(index_section),
-            LONG_FORM_MEMORY_FINALIZE_INDEX_LIMIT + LONG_FORM_MEMORY_IDENTITY_INDEX_LIMIT,
-        )
+        self.assertIn("AF-0001", index_section)
         self.assertIn(
             f"state_lifecycle_review.scope必须为{LONG_FORM_STAGE_REVIEW_SCOPE}",
             context,
@@ -2852,6 +2843,37 @@ class NovelLongFormContextTests(unittest.TestCase):
         self.assertIn("AF-0935｜", facts_section)
         self.assertIn("SA-0024", archive_section)
         self.assertNotIn("SA-0023", archive_section)
+
+    def test_batch_boundary_prefers_current_selection_and_inherits_only_when_empty(self):
+        project = self._project_with_current_chapter(_new_chapter(0))
+        project["chapters"] = [_new_chapter(i) for i in range(91)]
+        project["lore"] = [{"id": key, "name": name, "type": "物件"}
+                           for key, name in [("old", "旧库账单"), ("new", "进店自检备份")]]
+        project["long_form_memory"] = {
+            "active_facts": [{"id": key, "fact": key} for key in ("AF-0001", "AF-0002")],
+            "state_snapshot": {"object_states": [
+                {"key": key, "name": key, "state": "已封存"} for key in ("old", "new")
+            ]},
+        }
+        previous, current = project["chapters"][-2:]
+        previous["memory_selection"] = {"lore_ids": ["old"], "fact_ids": ["AF-0001"],
+                                        "object_keys": ["old"], "_restrict_state": True}
+        for action in ("draft", "outline"):
+            for selection, name, key, fact in [
+                ({"lore_ids": ["new"], "fact_ids": ["AF-0002"], "object_keys": ["new"],
+                  "_restrict_state": True}, "进店自检备份", "new", "AF-0002"),
+                ({}, "旧库账单", "old", "AF-0001"),
+            ]:
+                current["memory_selection"] = deepcopy(selection)
+                context = _build_chapter_ai_context(project, 90, action)
+                def section(title):
+                    return context.split(f"【{title}】\n")[1].split("\n【")[0].strip()
+                self.assertIn(name, section("本章相关设定"))
+                facts = json.loads(section("活跃连续性事实"))["active_facts"]
+                self.assertEqual([x["id"] for x in facts], [fact])
+                objects = json.loads(section("当前状态快照"))["object_states"]
+                self.assertEqual([x["key"] for x in objects], [key])
+                self.assertEqual(current["memory_selection"], selection)
 
     def test_next_chapter_selection_persists_state_refs_and_only_expands_selected_details(self):
         current = _new_chapter(0)
@@ -2991,6 +3013,36 @@ class NovelLongFormContextTests(unittest.TestCase):
             LONG_FORM_STAGE_REVIEW_SCOPE,
         )
         self.assertTrue(project["chapters"][9]["memory_boundary_integrity"]["verified"])
+
+    def test_character_indices_follow_ids_across_renames_and_skip_shared_titles(self):
+        people = [
+            {"id": "a", "name": "周泰", "notes": "旧名：随行的下属"},
+            {"id": "b", "name": "老陈", "role": "法务"},
+            {"id": "c", "name": "陈景舟", "role": "医生"},
+        ]
+        chapters = [dict(_new_chapter(i), text="有人来过。") for i in range(9)]
+        chapters[0].update(actual_linked_character_ids=["a"], text="下属低头应了声。")
+        chapters[1].update(actual_linked_character_ids=["c"], text="老陈，手术怎么样？")
+        chapters[2].update(text="老陈送来文件。", memory_selection={"character_ids": ["b"]})
+        chapters[3].update(state_reconciliation={"character_ids": ["a"]})
+        chapters[4].update(long_term_events=[{"storage": {"character_ids": ["a"]}}])
+        chapters[5].update(actual_linked_character_ids=["b"], text="法务签字。")
+        chapters[6].update(text="周泰曾见过他。")
+        chapters[7].update(linked_characters=["陈景舟"])
+        chapters[8].update(actual_linked_character_ids=["a"], text="")
+        project = {"characters": people, "chapters": chapters}
+        result = _record_recent_context_map(project, people, 9, index_only=True)
+        self.assertEqual(result["a"], "关联章节（含被提及）：1、4-5、7章")
+        self.assertEqual(result["b"], "关联章节（含被提及）：6章")
+        self.assertEqual(result["c"], "关联章节（含被提及）：2、8章")
+
+    def test_same_name_character_indices_do_not_overwrite_each_other(self):
+        people = [{"id": k, "name": "林青"} for k in ("a", "b")]
+        chapters = [dict(_new_chapter(i), text="林青来了。", actual_linked_character_ids=[k])
+                    for i, k in enumerate(("a", "b"))]
+        project = {"characters": people, "chapters": chapters}
+        self.assertEqual(_record_recent_context_map(project, people, 2, index_only=True),
+                         {"a": "关联章节（含被提及）：1章", "b": "关联章节（含被提及）：2章"})
 
     def test_chapter_context_prioritizes_linked_character_beyond_first_batch(self):
         current = _new_chapter(0)
@@ -3686,6 +3738,91 @@ class NovelLongFormContextTests(unittest.TestCase):
 
         self.assertEqual(repaired, "正文原样保留。")
         self.assertEqual(errors, [])
+
+    def test_logic_hints_keep_all_locations_in_order_without_deciding_fault(self):
+        lines = ["报告写着未保持安全车距。", "我撞了人。", "他说按追尾全责处理。", "他又提起分神追尾。"]
+        text = ("当晚又下了一场雨。" * 150).join(lines)
+        self.assertEqual(_collect_local_logic_hints(text), lines)
+        self.assertEqual(_collect_local_logic_hints("车撞上路口护栏。报告写的是追尾。"), [])
+        self.assertFalse(_chapter_logic_audit_blocking_issues({"checked": True, "issues": None}))
+        self.assertTrue(_chapter_logic_audit_validation_errors(text, {"checked": True, "issues": None}))
+        self.assertTrue(_chapter_logic_audit_validation_errors(text, {"checked": True, "issues": [{
+            "severity": "major", "category": "causality", "explanation": "两种事故经过无法同时成立",
+            "earlier_quote": lines[2], "later_quote": lines[1],
+        }]}))
+
+    def test_logic_review_accepts_six_distinct_locations_and_rejects_seven(self):
+        body = "行人被车撞倒。" + "".join(f"记录{i}写着追尾。" for i in range(7))
+        issues = [{"severity": "major", "category": "fact_boundary", "earlier_quote": "行人被车撞倒",
+                   "later_quote": f"记录{i}写着追尾", "explanation": "只有撞人证据，应改原文「追尾」。"}
+                  for i in range(7)]
+        audit = {"checked": True, "issues": issues[:6]}
+        self.assertEqual(_chapter_logic_audit_validation_errors(body, audit), [])
+        confirmed = _chapter_logic_audit_blocking_issues(audit)
+        self.assertEqual(len(confirmed), 6)
+        patches = [{"issue_index": i+1, "original_quote": row["later_quote"],
+                    "replacement_text": f"记录{i}写着撞人"} for i, row in enumerate(confirmed)]
+        fixed, errors = _apply_chapter_logic_repair_patches(body, confirmed, patches)
+        self.assertEqual(errors, [])
+        self.assertEqual(fixed.count("写着撞人"), 6)
+        audit["issues"] = issues
+        self.assertIn("6项", _chapter_logic_audit_validation_errors(body, audit)[0])
+
+    def test_prior_evidence_is_limited_to_selected_active_literal_sources(self):
+        old, current = _new_chapter(0), _new_chapter(1)
+        old["text"] = "她撞上路口那个无辜人影。车头已经变形。另一条历史记录。"
+        current["memory_selection"] = {"fact_ids": ["AF-0001", "AF-0003"]}
+        project = self._project_with_current_chapter(current)
+        project["chapters"] = [old, current]
+        project["long_form_memory"] = {
+            "active_facts": [{"id": f"AF-000{i}", "evidence_chapter_id": old["id"], "evidence": q,
+                              "fact": "这是不能作为原文的概述"} for i, q in enumerate(
+                                  ["她撞上路口那个无辜人影", "车头已经变形", "前文不存在的话"], 1)],
+            "fact_history": [{"id": "AF-0001", "evidence": "另一条历史记录", "source_chapter_id": old["id"]}],
+        }
+        body = "路口那个无辜人影。案卷写着追尾全责。"
+        prior = []
+        _build_chapter_prose_review_context(project, 1, body, prior_evidence=prior)
+        self.assertEqual(prior, ["她撞上路口那个无辜人影"])
+        issue = {"severity": "major", "category": "fact_boundary", "earlier_quote": prior[0],
+                 "later_quote": "案卷写着追尾全责", "explanation": "事故对象与前文不符。"}
+        audit = {"checked": True, "issues": [issue]}
+        self.assertEqual(_chapter_logic_audit_validation_errors(body, audit, prior), [])
+        unchanged, errors = _apply_chapter_logic_repair_patches(body, [issue], [
+            {"issue_index": 1, "original_quote": "路口那个无辜人影", "replacement_text": "一辆车"}])
+        self.assertEqual(unchanged, body)
+        self.assertTrue(errors)
+        for bad in ("车头已经变形", "前文不存在的话", "另一条历史记录", "这是不能作为原文的概述"):
+            issue["earlier_quote"] = bad
+            self.assertTrue(_chapter_logic_audit_validation_errors(body, audit, prior))
+
+    def test_logic_issue_matches_both_evidence_spans_not_nearby_problems(self):
+        body = "两扇屏风被撤下，门也被锁上。管事又扑向屏风边缘，随后推开了门。"
+        issue = {"earlier_quote": "两扇屏风被撤下", "later_quote": "管事又扑向屏风边缘"}
+        self.assertTrue(_same_chapter_logic_issue(body, issue, {
+            "earlier_quote": "屏风被撤下，", "later_quote": "又扑向屏风边缘，",
+        }))
+        self.assertFalse(_same_chapter_logic_issue(body, issue, {
+            "earlier_quote": "门也被锁上", "later_quote": "随后推开了门",
+        }))
+
+    def test_logic_patch_must_fix_the_disputed_words_not_the_supported_side(self):
+        body = "她说我撞了人。卷宗定的追尾全责。"
+        issue = {"earlier_quote": "我撞了人", "later_quote": "定的追尾全责",
+                 "explanation": "证据只支持撞人，应改原文「追尾全责」。"}
+        for before, after in [("我撞了人", "我追尾了"), ("定的追尾全责", "认定的追尾全责"),
+                              ("定的追尾全责", "定的追尾，全责")]:
+            with self.subTest(after=after):
+                result, errors = _apply_chapter_logic_repair_patches(body, [issue], [{
+                    "issue_index": 1, "original_quote": before, "replacement_text": after,
+                }])
+                self.assertTrue(errors)
+                self.assertEqual(result, body)
+        result, errors = _apply_chapter_logic_repair_patches(body, [issue], [{
+            "issue_index": 1, "original_quote": "定的追尾全责", "replacement_text": "认定她负全责",
+        }])
+        self.assertEqual(errors, [])
+        self.assertEqual(result, "她说我撞了人。卷宗认定她负全责。")
 
     def test_long_form_memory_update_is_parsed_and_applied_without_local_inference(self):
         chapter = _new_chapter(0)
@@ -4558,6 +4695,60 @@ class NovelLongFormContextTests(unittest.TestCase):
         self.assertIn(new_character["id"], next_selection["character_ids"])
         self.assertIn(new_lore["id"], next_selection["lore_ids"])
 
+    def test_lore_create_preserves_string_canon_and_binds_object_refs_in_one_commit(self):
+        project = self._project_with_current_chapter(_new_chapter(0))
+        project["chapters"].append(_new_chapter(1))
+        project["lore"] = [{"id": "old", "name": "历史工单", "type": "文件", "description": "旧定义"}]
+        project["long_form_memory"] = {"state_snapshot": {"object_states": [
+            {"key": "NL2", "name": "NL2", "state": "尚未核实", "lore_id": ""}]}}
+        update = self._strict_update(project)
+        update["record_updates"]["lore"] = [
+            {"operation": "create", "key": "NL3", "name": "缓存备份", "type": "数字证据批次",
+             "canon": "来自旧设备。", "story_known": "发现一张照片。", "state": "原机仍在仓库。"},
+            {"operation": "create", "key": "NL4", "name": "纸质材料", "type": "错误类型",
+             "canon": {"type": "文件", "description": "保单和收据。"}, "state": "已取出。"},
+            {"operation": "create", "key": "NL5", "name": "协议副本", "fields": {"description": "纸质副本。"},
+             "state": "已封存。"},
+        ]
+        update["state_patch"]["object_states"] = [
+            {"key": "NL2", "ref": "L001", "state": "签字可见"},
+            {"key": "NL3", "ref": "NL3", "state": "留存照片"},
+            {"key": "NL4", "ref": "NL3", "lore_ref": "NL4", "state": "已取出"},
+        ]
+        update["next_chapter_memory"] = {"object_keys": ["NL2", "NL3", "NL4"]}
+        self.assertTrue(_apply_long_form_memory_update(project, 0, update), project["chapters"][0]["memory_sync_error"])
+        cards = project["lore"]
+        self.assertEqual([(x["type"], x["description"]) for x in cards], [
+            ("文件", "旧定义"), ("数字证据批次", "来自旧设备。"), ("文件", "保单和收据。"), ("其他", "纸质副本。")])
+        self.assertEqual(cards[1]["story_known"], "发现一张照片。")
+        rows = project["long_form_memory"]["state_snapshot"]["object_states"]
+        self.assertEqual([(r["key"], r["name"], r["lore_id"]) for r in rows],
+                         [(f"NL{i}", card["name"], card["id"]) for i, card in enumerate(cards[:3], 2)])
+
+    def test_review_storage_resolves_temporary_refs_in_their_own_namespace(self):
+        review = {"reviewed_lore_refs": ["NL-1", "L002"], "unchanged_lore_refs": ["NL-1"],
+                  "reviewed_foreshadow_refs": ["NTF1"], "unchanged_foreshadow_refs": ["NTF1"]}
+        stored = _resolve_long_form_stored_temp_refs(
+            {"record_runtime_review": review, "object_keys": ["NL-1"], "notes": "NL-1"},
+            {"lore": {"NL-1": "ledger"}, "foreshadows": {"NTF1": "clue"}},
+        )
+        self.assertEqual(stored["record_runtime_review"], {
+            "reviewed_lore_refs": ["ledger", "L002"], "unchanged_lore_refs": ["ledger"],
+            "reviewed_foreshadow_refs": ["clue"], "unchanged_foreshadow_refs": ["clue"]})
+        self.assertEqual(stored["object_keys"], ["NL-1"])
+        self.assertEqual(stored["notes"], "NL-1")
+
+    def test_object_ref_does_not_guess_at_existing_or_unproven_lore(self):
+        project = self._project_with_current_chapter(_new_chapter(0))
+        project["lore"] = [{"id": "old", "name": "收据", "type": "文件"}]
+        update = self._strict_update(project)
+        update["state_patch"]["object_states"] = [
+            {"key": "包裹", "ref": "NL9", "state": "装有收据"},
+            {"key": "文箱", "ref": "C001", "state": "在门口"},
+        ]
+        rows = _normalize_long_form_update_payload(project, 0, update)["state_patch"]["object_states"]
+        self.assertFalse(any(x.get("lore_ref") for x in rows))
+
     def test_new_state_temp_refs_resolve_in_events_reconciliation_lifecycle_and_next_selection(self):
         current = _new_chapter(0)
         following = _new_chapter(1)
@@ -4912,7 +5103,7 @@ class NovelLongFormContextTests(unittest.TestCase):
         self.assertIn("long_term_events", context)
         self.assertIn("state_reconciliation", context)
         self.assertTrue(context.startswith("【任务】\n"))
-        self.assertLessEqual(len(context), LONG_FORM_CONTEXT_SOFT_LIMIT)
+        self.assertNotIn("已按字符预算压缩省略", context)
 
     def test_fact_scope_change_requires_new_fact_without_cross_scope_replacement(self):
         chapter = _new_chapter(0)
@@ -5138,6 +5329,45 @@ class NovelLongFormContextTests(unittest.TestCase):
             ),
             [],
         )
+
+    def test_derived_object_links_only_to_unique_evidenced_event(self):
+        project = self._project_with_current_chapter(_new_chapter(0))
+        project["lore"] = [{"id": "file", "name": "探视资料"}]
+        project["long_form_memory"] = {"state_snapshot": {"object_states": [
+            {"key": "OBJ1", "lore_id": "file", "name": "探视资料", "state": "封存"}]}}
+        update = self._strict_update(project)
+        source = "来人只在护士站问了几句"
+        fact = "探视登记有两条陌生记录"
+        first = "她决定亲自去调取底档"
+        second = "父亲要求她停止调查"
+        body = fact + "，" + source + "。" + first + "。" + second + "。"
+        update["record_updates"]["lore"] = [{"operation": "update", "ref": "L001",
+            "state": "发现两条陌生记录", "evidence_quote": source}]
+        update["fact_updates"] = [{"operation": "add", "key": "NF1", "fact": fact, "evidence_quote": fact}]
+        update["long_term_events"] = [
+            {"event": first, "evidence_quote": first, "storage": {"lore_refs": ["file"], "fact_refs": ["NF1"]}},
+            {"event": second, "evidence_quote": second, "storage": {"lore_refs": ["L001"]}},
+        ]
+
+        def links(data, text=body):
+            result = _normalize_long_form_structural_refs(project, 0, data, text)
+            return [item["storage"]["object_keys"] for item in result["long_term_events"]]
+
+        self.assertEqual(links(update), [["OBJ1"], []])
+        normalized = _normalize_long_form_structural_refs(project, 0, update, body)
+        self.assertEqual(links(normalized), [["OBJ1"], []])
+        self.assertEqual(links(update, body + source), [[], []])
+        self.assertEqual(links(update, body.replace(source, "")), [[], []])
+        self.assertEqual(links(update, body.replace("，", "。")), [[], []])
+        update["long_term_events"][1]["storage"]["fact_refs"] = ["NF1"]
+        self.assertEqual(links(update), [[], []])
+        update["long_term_events"][1]["storage"]["object_keys"] = ["OBJ1"]
+        self.assertEqual(links(update), [[], ["OBJ1"]])
+        update["long_term_events"].pop()
+        self.assertEqual(links(update, body.replace("，", "。")), [["OBJ1"]])
+        project["long_form_memory"]["state_snapshot"]["object_states"].append(
+            {"key": "OBJ2", "lore_id": "file", "name": "资料副本", "state": "封存"})
+        self.assertEqual(links(update), [[]])
 
     def test_structural_refs_move_record_aliases_out_of_object_namespaces(self):
         chapter = _new_chapter(0)
@@ -9243,6 +9473,100 @@ class NovelLongFormContextTests(unittest.TestCase):
         self.assertEqual(existing["goal"], "已有目标")
         self.assertIn("本章处理月例争议", existing["notes"])
 
+    def test_explicit_identity_channels_share_evidence_only_for_the_same_id(self):
+        body = "那人转过身来。\n“许衡。”她念出了签名。"
+        for channel, field in [("", "name"), ("identity_patch", "name"), ("canon", "姓名"),
+                               ("fields", "real_name"), ("patch", "new_name")]:
+            with self.subTest(channel=channel):
+                project = self._project_with_current_chapter(_new_chapter(0))
+                project["characters"] = [{"id": "old", "name": "门口的下属",
+                                          "role": "随行人员，姓名及具体职务未知", "notes": "有旧伤；行为未证实。"}]
+                update = self._strict_update(project)
+                row = {"operation": "update", "ref": "C001", "state": "其身份已确认。",
+                       "evidence_quote": "那人转过身来"}
+                if channel:
+                    row["name"] = "门口的下属"
+                    row[channel] = {field: "许衡"}
+                else:
+                    row[field] = "许衡"
+                update["record_updates"]["characters"] = [row]
+                update["current_chapter_character_refs"] = ["old"]
+                update["state_patch"]["character_states"] = [{
+                    "ref": "old", "name": "门口的下属", "state": "姓名已确认。",
+                    "evidence_quote": "许衡。”她念出了签名",
+                }]
+                self.assertTrue(_apply_long_form_memory_update(project, 0, update, final_text=body))
+                person, = project["characters"]
+                self.assertEqual((person["id"], person["name"], person["role"]), ("old", "许衡", "随行人员，具体职务未知"))
+                self.assertEqual(person["notes"], "有旧伤；行为未证实。\n旧名：门口的下属")
+                snapshot, = project["long_form_memory"]["state_snapshot"]["character_states"]
+                self.assertEqual((snapshot["character_id"], snapshot["name"]), ("old", "许衡"))
+                self.assertEqual(project["chapters"][0]["actual_linked_character_ids"], ["old"])
+                self.assertEqual(project["chapters"][0]["linked_characters"], ["许衡"])
+
+    def test_identity_rejects_guessing_negation_and_conflicting_owners(self):
+        project = self._project_with_current_chapter(_new_chapter(0))
+        project["characters"] = [{"id": "one", "name": "内门弟子"}, {"id": "two", "name": "外门弟子"},
+                                 {"id": "three", "name": "李达"}]
+        for claim, quote, extra in [
+            ({}, "真名是许衡。", []),
+            ({"name": "许衡"}, "他否认自己的真名是许衡。", []),
+            ({"name": "许衡"}, "他可能就是许衡。", []),
+            ({"identity_patch": {"name": "许衡"}}, "他去找许衡。", []),
+            ({"name": "许衡"}, "他仍在等人。", []),
+            ({"name": "李达"}, "李达走了进来。", []),
+            ({"name": "许衡", "identity_patch": {"name": "李衡"}}, "许衡走了进来。", []),
+            ({"identity_patch": {"name": "许衡"}, "canon": {"name": "李衡"}}, "许衡走了进来。", []),
+            ({"name": "许衡"}, "许衡走了进来。", [{"operation": "update", "ref": "C002", "name": "许衡"}]),
+            ({"name": "许衡"}, "许衡走了进来。", [{"operation": "create", "key": "NC1", "name": "许衡"}]),
+        ]:
+            with self.subTest(claim=claim, quote=quote, extra=extra):
+                update = self._strict_update(project)
+                update["record_updates"]["characters"] = [{
+                    "operation": "update", "ref": "C001", "state": "姓名已知为许衡。",
+                    "evidence_quote": quote, **claim,
+                }, *extra]
+                update["state_patch"]["character_states"] = [{
+                    "ref": "C002", "state": "门外待命。", "evidence_quote": "许衡在门外等候。",
+                }]
+                normalized = _normalize_long_form_update_payload(project, 0, update)
+                normalized = _normalize_long_form_update_payload(project, 0, normalized)
+                self.assertEqual(_verified_character_promotions(project, normalized, quote + "许衡在门外等候。"), {})
+
+    def test_identity_missing_evidence_keeps_card_and_snapshot_without_repair(self):
+        project = self._project_with_current_chapter(_new_chapter(0))
+        project["characters"] = [{"id": "one", "name": "内门弟子"}]
+        update = self._strict_update(project)
+        update["record_updates"]["characters"] = [{
+            "operation": "update", "ref": "C001", "identity_patch": {"name": "许衡"},
+            "state": "仍在门外。", "evidence_quote": "他仍在门外等候。",
+        }]
+        update["state_patch"]["character_states"] = [{
+            "ref": "C001", "name": "许衡", "state": "门外待命。", "evidence_quote": "他仍在门外等候。",
+        }]
+        update["current_chapter_character_refs"] = ["C001"]
+        body = "他仍在门外等候。"
+        self.assertTrue(_apply_long_form_memory_update(project, 0, update, final_text=body))
+        self.assertEqual(project["characters"][0]["name"], "内门弟子")
+        snapshot, = project["long_form_memory"]["state_snapshot"]["character_states"]
+        self.assertEqual(snapshot["name"], "内门弟子")
+
+    def test_shared_character_state_is_not_individual_identity_evidence(self):
+        project = self._project_with_current_chapter(_new_chapter(0))
+        project["characters"] = [{"id": "one", "name": "内门弟子"}, {"id": "two", "name": "外门弟子"}]
+        update = self._strict_update(project)
+        body = "许衡递来登记表。二人一起签字。"
+        update["state_patch"]["character_states"] = [{
+            "character_refs": ["C001", "C002"], "state": "已签字", "evidence_quote": body,
+        }]
+        row = {"operation": "update", "ref": "C001", "evidence_quote": "二人一起签字"}
+        update["record_updates"]["characters"] = [dict(row, name="许衡")]
+        normalized = _normalize_long_form_update_payload(project, 0, update)
+        self.assertEqual(_verified_character_promotions(project, normalized, body), {})
+        update["record_updates"]["characters"] = [row]
+        errors = _validate_long_form_memory_update(project, 0, update, final_text=body, require_evidence=True)
+        self.assertTrue(any("运行态变化为空" in error for error in errors))
+
     def test_temporary_character_can_be_promoted_without_changing_record_id(self):
         chapter = _new_chapter(0)
         chapter["text"] = "顾沉舟认输后，转身离开擂台。"
@@ -9334,6 +9658,59 @@ class NovelLongFormContextTests(unittest.TestCase):
         self.assertTrue(any("只能把临时人物升级为正式姓名" in error for error in rename_errors))
         runtime = project["long_form_memory"]["record_runtime"]["characters"]
         self.assertIn(existing["id"], runtime)
+
+    def test_character_with_unknown_identity_in_role_can_be_promoted(self):
+        chapter = _new_chapter(0)
+        chapter["text"] = "周泰守在库房门口，没有让闲杂人等靠近。"
+        project = self._project_with_current_chapter(chapter)
+        existing = {
+            "id": "e07a6b9ab19d416d9eeec7a285ce7092",
+            "name": "秦少锋长期露面的下属",
+            "role": "姓名及具体职务未知",
+            "notes": "长期跟随秦少锋办事。",
+        }
+        project["characters"] = [existing]
+        update = self._strict_update(project)
+        update["record_updates"]["characters"] = [{
+            "operation": "update",
+            "ref": "C021",
+            "name": "周泰",
+            "state": "周泰守在库房门口。",
+            "changes": ["正文首次明确该人物姓名"],
+            "evidence_quote": "周泰守在库房门口",
+        }]
+        update["current_chapter_character_refs"] = ["C021"]
+
+        errors = _validate_long_form_memory_update(
+            project, 0, update, final_text=chapter["text"]
+        )
+        self.assertFalse(any("只能把临时人物升级为正式姓名" in error for error in errors))
+        self.assertEqual(_promote_character_identity(existing, "周泰")["name"], "周泰")
+        self.assertEqual(existing["id"], "e07a6b9ab19d416d9eeec7a285ce7092")
+        self.assertIn("旧名：秦少锋长期露面的下属", existing["notes"])
+
+    def test_promotion_removes_resolved_role_only_for_matching_principal(self):
+        person = {"id": "old", "name": "掌柜长期露面的下属", "role": "掌柜身边长期露面的下属，姓名及具体职务未知；负责送信",
+                  "notes": "腕部有伤，动机未明。"}
+        alternative = deepcopy(person)
+        _promote_character_identity(person, "周泰", {"role": "商行外勤，掌柜长期随从，商行法人代表。"})
+        self.assertEqual(person["role"], "负责送信；商行外勤，掌柜长期随从，商行法人代表。")
+        self.assertIn("动机未明", person["notes"])
+        self.assertIn("旧名：掌柜长期露面的下属", person["notes"])
+        _promote_character_identity(alternative, "周泰", {"role": "疑似东家的助理"})
+        self.assertIn("具体职务未知", alternative["role"])
+        self.assertIn("掌柜身边长期露面的下属", alternative["role"])
+
+    def test_promotion_replaces_same_owner_subordinate_with_specific_travel_role(self):
+        person = {"name": "秦少锋长期露面的下属", "role": "秦少锋身边长期露面的下属，姓名及具体职务未知；负责送信"}
+        role = "秦少锋长期随行的盛世医药外勤，盛世关联商贸公司法人代表。"
+        for other in ("秦少锋的朋友", "张三长期随行的盛世医药外勤", "秦少锋长期随行的疑似外勤"):
+            copy = deepcopy(person)
+            _promote_character_identity(copy, "周泰", {"role": other})
+            self.assertIn("秦少锋身边长期露面的下属", copy["role"])
+        _promote_character_identity(person, "周泰", {"role": role})
+        self.assertEqual(person["role"], "负责送信；" + role)
+        self.assertIn("旧名：秦少锋长期露面的下属", person["notes"])
 
     def test_character_identity_fields_accept_legacy_top_level_and_nested_shapes(self):
         self.assertEqual(
@@ -9592,7 +9969,7 @@ class NovelLongFormContextTests(unittest.TestCase):
             '{"base_revision":9,"corrections":{"fact_updates":[],"state_patch":{}}}'
         )
 
-        self.assertLessEqual(len(context), LONG_FORM_RECONCILIATION_CONTEXT_LIMIT)
+        self.assertIn("赵明确认资料来源仍然未知。", context)
         self.assertIn("只审查第十章边界的状态语义", context)
         self.assertIn("只返回能由最终正文逐字证实", context)
         self.assertIn('每项必须填写operation:"update"、ref和evidence_quote', context)
@@ -9706,6 +10083,82 @@ class NovelLongFormContextTests(unittest.TestCase):
             "任务已经完成并带走旧物",
         )
 
+    def test_reconciliation_matches_aliases_facts_and_local_event_keys_idempotently(self):
+        project = self._project_with_current_chapter(_new_chapter(0))
+        project.update(characters=[{"id": "one", "name": "甲"}, {"id": "two", "name": "乙"}],
+                       lore=[{"id": "log", "name": "账簿"}], foreshadow_items=[{"id": "thread", "name": "缺页"}])
+        old = {"operation": "update", "state": "已接通", "changes": ["已接通", "另有独立变化"]}
+        new = {"operation": "update", "state": "未接通", "evidence_quote": "电话始终无人接听"}
+        original = self._strict_update(project)
+        original.update({
+            "record_updates": {"characters": [dict(old, ref="C001", identity_patch={"voice": "沉稳"})],
+                               "lore": [dict(old, ref="log", story_known="旧记录")]},
+            "foreshadow_updates": [dict(old, ref="F001", remaining_secret="缺页去向")],
+            "fact_updates": [{"operation": "update", "id": "AF-0001", "scope": "phone", "fact": "已接通"},
+                             {"operation": "add", "key": "NF1", "fact": "已接通"}],
+            "state_patch": {"character_states": [dict(old, ref="one")],
+                            "relationship_states": [dict(old, refs=["one", "two"])]},
+            "long_term_events": [{"key": "NLE1", "event": "已接通", "storage": {"lore_refs": ["L001"]}},
+                                 {"key": "NLE2", "event": "另一次已接通"}],
+        })
+        corrections = {
+            "record_updates": {"characters": [dict(new, ref="one", identity_patch={"goal": "核实"})],
+                               "lore": [dict(new, ref="L001")]},
+            "foreshadow_updates": [dict(new, ref="thread")],
+            "fact_updates": [{"operation": "update", "ref": "AF-0001", "fact": "未接通"},
+                             {"operation": "update", "ref": "NF1", "fact": "未接通"}],
+            "state_patch": {"character_states": [dict(new, ref="C001")],
+                            "relationship_states": [dict(new, refs=["C002", "C001"])]},
+            "long_term_events": [{"key": "NLE1", "event": "未接通", "storage": {"fact_refs": ["NF1"]}}],
+        }
+        merged = _merge_long_form_memory_reconciliation_patch(original, corrections, project)
+        self.assertEqual(_merge_long_form_memory_reconciliation_patch(merged, corrections, project), merged)
+        self.assertEqual(original["record_updates"]["characters"][0]["state"], "已接通")
+        character, = merged["record_updates"]["characters"]
+        lore, = merged["record_updates"]["lore"]
+        thread, = merged["foreshadow_updates"]
+        self.assertEqual(character["identity_patch"], {"voice": "沉稳", "goal": "核实"})
+        self.assertEqual(lore["story_known"], "旧记录")
+        self.assertEqual(thread["remaining_secret"], "缺页去向")
+        for row in (character, lore, thread):
+            self.assertEqual(row["changes"], ["未接通", "另有独立变化"])
+        for key in ("character_states", "relationship_states"):
+            row, = merged["state_patch"][key]
+            self.assertEqual(row["state"], "未接通")
+        existing, added = merged["fact_updates"]
+        self.assertEqual((existing["id"], existing["scope"], existing["fact"]), ("AF-0001", "phone", "未接通"))
+        self.assertEqual((added["key"], added["operation"], added["fact"]), ("NF1", "add", "未接通"))
+        first, second = merged["long_term_events"]
+        self.assertEqual(first["event"], "未接通")
+        self.assertEqual(first["storage"], {"lore_refs": ["L001"], "fact_refs": ["NF1"]})
+        self.assertEqual(second, original["long_term_events"][1])
+        old_metadata = {"long_term_events": [{"event_key": "LTE-0090-01", "storage": {"object_keys": ["旧卷宗"]}}]}
+        amended = _merge_long_form_memory_reconciliation_patch(merged, old_metadata, project)
+        self.assertNotIn("event_key", amended["long_term_events"][0])
+        again = _merge_long_form_memory_reconciliation_patch(amended, corrections, project)
+        self.assertEqual(len(again["long_term_events"]), 2)
+        self.assertEqual(again["long_term_events"][0]["storage"]["object_keys"], ["旧卷宗"])
+
+    def test_reconciled_chapter_text_uses_atomic_evidence_bound_edits_only(self):
+        original = {"outline": "原规划", "summary": "他接通电话。随后离开。", "key_facts": "已找到本人。"}
+        body = "电话始终无人接听。他转身离开。"
+        edit = {"field": "summary", "before": "接通电话", "after": "未能打通电话", "evidence_quote": "电话始终无人接听"}
+        facts = dict(edit, field="key_facts", before="已找到本人", after="未能联系本人")
+        for invalid in [dict(facts, field="outline"), dict(facts, evidence_quote="仅出现在上章"),
+                        dict(edit, before="电话"), dict(facts, before="不存在"), dict(edit, after="")]:
+            bundle = deepcopy(original)
+            corrections = {"state_reconciliation": {"resolved_contradictions": [edit, invalid]}}
+            self.assertTrue(_apply_reconciled_chapter_text(bundle, corrections, body))
+            self.assertEqual(bundle, original)
+        bundle = deepcopy(original)
+        corrections = {"state_reconciliation": {"resolved_contradictions": ["旧格式说明", edit, facts]}}
+        self.assertEqual(_apply_reconciled_chapter_text(bundle, corrections, body), [])
+        self.assertEqual(bundle, {"outline": "原规划", "summary": "他未能打通电话。随后离开。", "key_facts": "未能联系本人。"})
+        for invalid in ({}, {"corrections": []}, {"corrections": {"fact_updates": {}}},
+                        {"base_revision": False, "corrections": {}}):
+            self.assertFalse(_parse_memory_reconciliation_result(json.dumps(invalid))["parsed"])
+        self.assertTrue(_parse_memory_reconciliation_result('{"corrections":{}}')["parsed"])
+
     def test_reconciliation_patch_preserves_original_delta_and_replaces_same_fact(self):
         original = {
             "schema_version": 2,
@@ -9809,6 +10262,15 @@ class NovelLongFormContextTests(unittest.TestCase):
             merged["long_term_events"][1]["storage"]["object_keys"],
             ["OBJ-002"],
         )
+
+    def test_reconciliation_supersede_accepts_both_references_without_losing_history(self):
+        old = {"operation": "supersede", "id": "AF-0001", "key": "NF1", "previous_fact": "钥匙仍在柜中",
+               "reason": "钥匙已经移交", "scope": "key:holder", "fact": "钥匙已交给管事"}
+        for ref in ("AF-0001", "NF1"):
+            with self.subTest(ref=ref):
+                change = {"operation": "update", "ref": ref, "fact": "钥匙已交给门房", "evidence_quote": "门房接过钥匙"}
+                merged = _merge_long_form_memory_reconciliation_patch({"fact_updates": [old]}, {"fact_updates": [change]})
+                self.assertEqual(merged["fact_updates"], [dict(old, fact=change["fact"], evidence_quote=change["evidence_quote"])])
 
     def test_reconciliation_patch_preserves_new_fact_lifecycle(self):
         original = {

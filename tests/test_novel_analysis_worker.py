@@ -7,6 +7,7 @@ from unittest.mock import patch
 import gpt_desktop.workers as workers_module
 from gpt_desktop.core import reasoning_effort_for_model
 from gpt_desktop.novel_utils import (
+    CHAPTER_PLAN_TITLE_LANGUAGE_GUIDANCE,
     CORE_STORY_QUALITY_GUIDANCE,
     _build_chapter_ai_context,
     _format_chapter_index_ranges,
@@ -683,7 +684,9 @@ class NovelAnalysisWorkerTests(unittest.TestCase):
         self.assertIn("不要重抄、改写、缩写、扩写或替换本地原文", prompt)
         self.assertIn("不要复述字段含义", prompt)
         self.assertIn("narrative_strategy_profile", prompt)
-        self.assertIn("用户已确认的只读规划基础", prompt)
+        self.assertIn("wizard_framework和planning_contract为只读规划基础", prompt)
+        self.assertIn("master_plan及原框架资料为只读规划基础", prompt)
+        self.assertIn("只读规划基础不得重新生成、改写、总结或返回", prompt)
 
     def test_missing_outline_uses_terminal_ending_guidance_only_in_last_three(self):
         ordinary = NovelChapterPlanWorker(
@@ -914,10 +917,6 @@ class NovelAnalysisWorkerTests(unittest.TestCase):
         self.assertIn("有题材气质的叙述", prompt)
         self.assertIn("自然的网络小说叙述语言", prompt)
         self.assertIn("不得出现策划术语、抽象形容、办案式表达、编辑式说明或编辑式总结", prompt)
-        self.assertIn("不是作者后台的策划标签", prompt)
-        self.assertIn("标题至少要让人能想象出一个正在发生的画面", prompt)
-        self.assertIn("规则写进别墅", prompt)
-        self.assertIn("实际写的是有人把遗嘱锁进别墅保险柜", prompt)
         self.assertIn("每两章至少要让主角", prompt)
         self.assertIn("和路人、配角、对手或反派发生一次有效碰撞", prompt)
         self.assertIn("核心动机与收尾窗口", prompt)
@@ -938,6 +937,15 @@ class NovelAnalysisWorkerTests(unittest.TestCase):
         self.assertNotIn('"chapter_function"', prompt)
         self.assertNotIn('"character_task"', prompt)
         self.assertNotIn('"mainline_task"', prompt)
+
+    def test_chapter_plan_prompt_uses_shared_title_rules_once(self):
+        worker = NovelChapterPlanWorker("http://example.test", "key", "model", "context", 200000, 3000, 67, 67)
+        prompt = worker._analysis_prompt()
+        self.assertEqual(prompt.count(CHAPTER_PLAN_TITLE_LANGUAGE_GUIDANCE), 1)
+        self.assertIn("长度不超过15个汉字", prompt)
+        self.assertIn("标题不要写成策划标签", prompt)
+        self.assertIn("检查单解释不了虚弱", prompt)
+        self.assertNotIn("标题至少要让人能想象出一个正在发生的画面", prompt)
 
     def test_chapter_plan_power_guidance_requires_explicit_power_lore(self):
         ordinary = NovelChapterPlanWorker(
@@ -2345,6 +2353,28 @@ class NovelAnalysisWorkerTests(unittest.TestCase):
         self.assertEqual(errors, [])
         self.assertEqual(results, [("draft", "正式正文。")])
         self.assertEqual(worker.diagnostics["ignored_reasoning_chars"], 11)
+
+    def test_final_provider_gate_counts_nested_text_after_request_construction(self):
+        self.assertEqual(workers_module.NOVEL_AI_CONTEXT_LIMIT, 300000)
+        worker = NovelAnalysisWorker("https://provider.example", "", "model", "context")
+        for protocol, model in (("openai", "model"), ("anthropic", "claude-opus-5-5"),
+                                ("gemini", "gemini-3.8-flash"), ("openai", "gemini-3.8-flash")):
+            with self.subTest(protocol=protocol, model=model):
+                text = "章" * 299998
+                _, _, payload, _ = workers_module._build_novel_generation_request(
+                    "https://provider.example", "", model, "系统", text, protocol=protocol,
+                    stream=True, reasoning_effort="high", max_tokens=16000, response_format=True,
+                )
+                stats = workers_module._enforce_novel_payload_before_request(payload, text)
+                self.assertEqual(stats["system_prompt_chars"], 2)
+                self.assertEqual(stats["user_context_chars"], len(text))
+                self.assertEqual(stats["total_context_chars"], 300000)
+                payload["extra"] = {"nested": [{"new_field": "尾"}]}
+                with self.assertRaises(workers_module.NovelRequestContextLimitError) as raised:
+                    workers_module._enforce_novel_payload_before_request(payload, text)
+                self.assertEqual(raised.exception.diagnostics["total_context_chars"], 300001)
+                self.assertIn("没有执行截断", str(raised.exception))
+                self.assertFalse(worker._is_retryable_analysis_error(raised.exception))
 
     def test_writing_worker_sends_exact_shared_novel_context_limit(self):
         worker = NovelWritingWorker("http://example.test", "key", "model", "outline", "")

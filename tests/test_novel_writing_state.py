@@ -103,7 +103,12 @@ class NovelWritingStateTests(unittest.TestCase):
         self.assertEqual(state["event_progress"]["S01-E01"]["status"], "consumed")
         self.assertEqual(state["event_progress"]["S01-E02"]["status"], "consumed")
         self.assertEqual([item["id"] for item in handoff["completed_events"]], ["S01-E01", "S01-E02"])
-        self.assertEqual([item["id"] for item in handoff["active_events"]], ["S01-E03"])
+        self.assertNotIn("active_events", handoff)
+        schedule = tab._chapter_plan_locked_node_schedule(state, 3, 4)
+        self.assertEqual(
+            [(node["id"], node["range"]) for node in schedule["nodes"]],
+            [("S01-E03", [3, 4])],
+        )
         self.assertNotIn("do_not_replay", handoff)
         self.assertNotIn("result", handoff["completed_events"][0])
         self.assertIn("实际已发生", handoff["usage"])
@@ -221,7 +226,9 @@ class NovelWritingStateTests(unittest.TestCase):
         self.assertEqual(transmitted["ordered_events"][0]["event"], event_text)
         self.assertEqual(transmitted["entry_state"], stage["entry_state"])
         self.assertEqual(context.count(event_text), 1)
-        self.assertNotIn("第二步节点无需作为第二份执行清单", context)
+        direction = project["creation_framework"]["stage_directions"][0]
+        self.assertEqual(transmitted["stage_direction"], direction)
+        self.assertEqual(context.count(direction["key_beats"][0]), 1)
         self.assertNotIn("event", payload["batch_continuity"]["locked_node_schedule"]["nodes"][0])
         self.assertNotIn("同一节点第一次发生时完成它的核心转折", context)
         self.assertIn('"i":1', context)
@@ -233,7 +240,9 @@ class NovelWritingStateTests(unittest.TestCase):
         state = {"chapters": [{"index": 1, "source_event_ids": ["S01-E01"], "outline": "实际对手仍在逃走。"}]}
         handoff = tab._chapter_plan_event_handoff(state, 2, 4)
         self.assertNotIn("计划中的对手死亡", json.dumps(handoff, ensure_ascii=False))
-        self.assertIn("previous_batch_tail", handoff["usage"])
+        self.assertIn("planned_chapter_ledger", handoff["usage"])
+        self.assertNotIn("previous_batch_tail", handoff["usage"])
+        self.assertEqual(handoff["completed_events"], [{"id": "S01-E01", "chapters": [1]}])
 
     def test_chapter_plan_preview_formats_realm_progress_marker(self):
         tab = NovelWritingTab.__new__(NovelWritingTab)
@@ -607,9 +616,7 @@ class NovelWritingStateTests(unittest.TestCase):
             }],
         }
 
-        compacted = tab._chapter_plan_compact_creation_framework_context(
-            framework, total_limit=1200
-        )
+        compacted = tab._chapter_plan_compact_creation_framework_context(framework)
 
         event = compacted["stage_plan"][0]["ordered_events"][0]
         self.assertEqual(event["state_delta"]["characters"][0]["after"], "引灵一重")
@@ -1174,8 +1181,9 @@ class NovelWritingStateTests(unittest.TestCase):
         read_aloud_stop = FakeEnabledWidget()
         read_aloud_scope = FakeEnabledWidget()
         read_aloud_rate = FakeEnabledWidget()
+        read_aloud_voice = FakeEnabledWidget()
         workspace = FakeWorkspace(
-            [editor, action, read_aloud, read_aloud_stop, read_aloud_scope, read_aloud_rate]
+            [editor, action, read_aloud, read_aloud_stop, read_aloud_scope, read_aloud_rate, read_aloud_voice]
         )
         project_panel = FakeWorkspace([FakeEnabledWidget()])
 
@@ -1187,6 +1195,7 @@ class NovelWritingStateTests(unittest.TestCase):
         tab.read_aloud_stop_btn = read_aloud_stop
         tab.read_aloud_scope_combo = read_aloud_scope
         tab.read_aloud_rate_combo = read_aloud_rate
+        tab.read_aloud_voice_combo = read_aloud_voice
 
         with patch("gpt_desktop.novel_writing_tab.QPlainTextEdit", FakeReadOnlyWidget), \
              patch("gpt_desktop.novel_writing_tab.QTextEdit", FakeReadOnlyWidget), \
@@ -1203,6 +1212,7 @@ class NovelWritingStateTests(unittest.TestCase):
             self.assertTrue(read_aloud_stop.enabled)
             self.assertTrue(read_aloud_scope.enabled)
             self.assertTrue(read_aloud_rate.enabled)
+            self.assertTrue(read_aloud_voice.enabled)
             self.assertTrue(project_panel.children[0].enabled)
 
             tab._set_detached_auto_source_read_only(False)
@@ -2849,6 +2859,11 @@ class NovelWritingStateTests(unittest.TestCase):
 
         self.assertEqual(worker.rate, "+20%")
 
+    def test_edge_tts_worker_accepts_voice_argument(self):
+        worker = EdgeTTSWorker("文本", "/tmp/test.mp3", voice="zh-CN-YunxiNeural")
+
+        self.assertEqual(worker.voice, "zh-CN-YunxiNeural")
+
     def test_edge_tts_worker_stop_marks_stop_requested(self):
         worker = EdgeTTSWorker("文本", "/tmp/test.mp3")
 
@@ -2868,6 +2883,32 @@ class NovelWritingStateTests(unittest.TestCase):
         tab.config = {"novel": {}}
 
         self.assertEqual(tab._read_aloud_rate_from_config(), "+0%")
+
+    def test_novel_default_read_aloud_voice_exists(self):
+        tab = NovelWritingTab.__new__(NovelWritingTab)
+        tab.config = {"novel": {}}
+
+        self.assertEqual(tab._read_aloud_voice_from_config(), "zh-CN-XiaoxiaoNeural")
+
+    def test_set_read_aloud_voice_updates_config(self):
+        tab = NovelWritingTab.__new__(NovelWritingTab)
+        tab.config = {"novel": {}}
+
+        with patch("gpt_desktop.novel_writing_tab.save_config"):
+            tab._set_read_aloud_voice("zh-CN-YunxiNeural")
+
+        self.assertEqual(tab.config["novel"]["read_aloud_voice"], "zh-CN-YunxiNeural")
+
+    def test_read_aloud_resume_requires_same_voice(self):
+        tab = NovelWritingTab.__new__(NovelWritingTab)
+        tab.config = {"novel": {"read_aloud_voice": "zh-CN-YunxiNeural"}}
+        tab.read_aloud_text_hash = "same-text"
+        tab.read_aloud_segments = [{"file": "/tmp/missing.mp3", "ready": True}]
+        tab.read_aloud_segment_index = 0
+        tab.read_aloud_resume_position = 100
+        tab.read_aloud_segment_voice = "zh-CN-XiaoxiaoNeural"
+
+        self.assertFalse(tab._can_resume_read_aloud("same-text"))
 
     def test_read_aloud_rate_is_generation_only(self):
         tab = NovelWritingTab.__new__(NovelWritingTab)
@@ -2959,9 +3000,10 @@ class NovelWritingStateTests(unittest.TestCase):
         class FakeWorker:
             instances = []
 
-            def __init__(self, text, output_path, rate="+0%"):
+            def __init__(self, text, output_path, voice="zh-CN-XiaoxiaoNeural", rate="+0%"):
                 self.text = text
                 self.output_path = output_path
+                self.voice = voice
                 self.rate = rate
                 self.started = False
                 self.progress = _FakeSignal()
@@ -7790,8 +7832,8 @@ class NovelWritingStateTests(unittest.TestCase):
 
         context = tab._chapter_ai_context_with_preview("draft")
 
-        self.assertIn("当前正文长度：约1000字", context)
-        self.assertIn("本次新增正文参考目标：约4000字", context)
+        self.assertIn("当前正文长度：约1000字符", context)
+        self.assertIn("本次新增正文参考目标：约4000字符", context)
         self.assertNotIn("乙" * 100, context)
         self.assertNotIn("私有备注锚点", context)
         self.assertEqual(tab.current_project["chapters"][0]["text"], "甲" * 1000)
@@ -9515,6 +9557,19 @@ class NovelWritingStateTests(unittest.TestCase):
         self.assertEqual(merged["outline"], "模型生成的约300字提纲。")
         self.assertNotIn("outline_source", merged)
 
+    def test_chapter_plan_preserves_whole_entity_fields_including_middle_and_tail(self):
+        tab = NovelWritingTab.__new__(NovelWritingTab)
+        full_text = "起点" + "原始资料" * 900 + "中间证据" + "延续状态" * 900 + "最后条件"
+        tab.current_project = {
+            "meta": {"title": "规划字段"}, "chapters": [],
+            "characters": [{"name": "陈序", "notes": "人物" + full_text}],
+            "lore": [{"name": "钟楼", "story_known": "设定" + full_text}],
+            "foreshadow_items": [{"name": "旧钟", "description": "伏笔" + full_text}],
+        }
+        context = tab._chapter_plan_project_context(200000, 3000, 67, 67)
+        for label in ("人物", "设定", "伏笔"):
+            self.assertIn(label + full_text, context)
+
     def test_chapter_plan_context_uses_remaining_chapter_count(self):
         chapter = _new_chapter(0)
         chapter["title"] = "雨后收束"
@@ -9576,7 +9631,7 @@ class NovelWritingStateTests(unittest.TestCase):
         self.assertIn("旧固定伏笔", context)
         self.assertNotIn("私有备注锚点", context)
 
-    def test_chapter_plan_batch_context_keeps_ledger_and_only_last_five_detailed_outlines(self):
+    def test_chapter_plan_batch_has_one_complete_ledger_for_titles_and_continuity(self):
         tab = NovelWritingTab.__new__(NovelWritingTab)
         tab.current_project = {
             "meta": {"title": "压力测试", "target_words": "50"},
@@ -9627,16 +9682,17 @@ class NovelWritingStateTests(unittest.TestCase):
             batch_payload["batch_continuity"]["required_absolute_range"],
             [9, 38],
         )
+        continuity = batch_payload["batch_continuity"]
+        self.assertNotIn("used_chapter_titles", batch_payload)
+        self.assertNotIn("previous_batch_tail", continuity)
         self.assertEqual(
-            batch_payload["used_chapter_titles"],
-            [{"index": index, "title": f"章节{index}"} for index in range(1, 9)],
+            [(row["index"], row["title"], row["outline"]) for row in continuity["planned_chapter_ledger"]],
+            [(row["index"], row["title"], row["outline"]) for row in generated],
         )
-        self.assertIn("新章节标题不得与其中任何标题重复", context)
-        self.assertIn('"existing_chapter_count": 8', context)
-        self.assertIn('"title": "章节1"', context)
-        self.assertNotIn("唯一详细提纲3", context)
-        self.assertIn("唯一详细提纲4", context)
-        self.assertIn("唯一详细提纲8", context)
+        for row in generated:
+            self.assertEqual(context.count(row["outline"]), 1)
+        self.assertIn("新标题不得重复", context)
+        self.assertEqual(batch_payload["target"]["existing_chapter_count"], 8)
         self.assertIn("全书总规划", context)
         self.assertIn("下一批第一章必须从新反应、新结果或新阻力开始", context)
         compact_master = batch_payload["batch_continuity"]["master_plan"]

@@ -5,6 +5,10 @@ import unittest
 from unittest.mock import patch
 
 from gpt_desktop.app import MainWindow
+from gpt_desktop.novel_cache_context import (
+    NovelRequestContextLimitError,
+    enforce_novel_request_payload_context_limit,
+)
 from gpt_desktop.novel_utils import (
     NOVEL_AI_CONTEXT_LIMIT,
     _build_chapter_ai_context,
@@ -17,13 +21,10 @@ from gpt_desktop.novel_utils import (
     _normalize_creative_intent_contract,
     _project_without_private_notes,
     _rebase_long_form_memory_for_volume_continuation,
-    VOLUME_FRAMEWORK_HANDOFF_CHAR_BUDGET,
-    VOLUME_HANDOFF_SOURCE_CHAR_BUDGET,
     _volume_two_framework_template_text,
 )
 from gpt_desktop.novel_writing_tab import (
     NovelWritingTab,
-    _CHAPTER_PLAN_CONTEXT_CHAR_BUDGET,
     _volume_handoff_display_text,
 )
 from gpt_desktop.workers import (
@@ -64,6 +65,13 @@ class NovelVolumeContinuationTests(unittest.TestCase):
         })
         self.assertEqual(contract["primary_line"], "感情线与关系推进")
         self.assertEqual(contract["source"], "volume_user_requirements")
+
+    def test_volume_intent_limits_model_output_only(self):
+        worker = NovelVolumeIntentWorker("", "", "model", {}, "要求", {})
+        lines = [f"支线{i}" for i in range(19)]
+        data = {"primary_line": "主线", "supporting_lines": lines}
+        self.assertEqual(worker._normalize_intent(data)["supporting_lines"], lines[:16])
+        self.assertEqual(_normalize_creative_intent_contract(data)["supporting_lines"], lines)
 
     def test_intent_worker_does_not_request_boundary_but_preserves_model_value(self):
         worker = NovelVolumeIntentWorker(
@@ -463,7 +471,7 @@ class NovelVolumeContinuationTests(unittest.TestCase):
         self.assertNotIn("录音来源未明", source["chapter_outlines"][0]["outline"])
         self.assertEqual(source["records"]["foreshadows"][0]["name"], "匿名录音")
 
-    def test_handoff_budget_filters_terminal_foreshadows_without_losing_their_index(self):
+    def test_handoff_filters_terminal_foreshadows_without_losing_their_index(self):
         project = self._source_project()
         project["foreshadow_items"].extend([
             {
@@ -491,10 +499,7 @@ class NovelVolumeContinuationTests(unittest.TestCase):
         self.assertIn("已回收线索", resolved_names)
         self.assertNotIn("废弃线索", active_names)
         self.assertIn("废弃线索", discarded_names)
-        self.assertLessEqual(
-            len(json.dumps(source, ensure_ascii=False, indent=2)),
-            VOLUME_HANDOFF_SOURCE_CHAR_BUDGET,
-        )
+        self.assertEqual(source["records"]["resolved_foreshadows"][-1]["description"], "已经揭示结果。")
 
         handoff_worker = NovelVolumeHandoffWorker("", "", "", source)
         self.assertLessEqual(
@@ -507,16 +512,13 @@ class NovelVolumeContinuationTests(unittest.TestCase):
         framework_worker = NovelVolumeFrameworkWorker(
             "", "", "", handoff, "继续未完成主线", _volume_two_framework_template_text()
         )
-        self.assertLessEqual(
-            len(framework_worker._framework_user_text()),
-            VOLUME_FRAMEWORK_HANDOFF_CHAR_BUDGET + 9000,
-        )
+        self.assertIn("继续未完成主线", framework_worker._framework_user_text())
         self.assertLessEqual(
             len(framework_worker._framework_user_text()) + len(framework_worker._analysis_prompt()),
             NOVEL_AI_CONTEXT_LIMIT,
         )
 
-    def test_handoff_and_framework_prompt_stay_bounded_for_large_project_data(self):
+    def test_large_handoff_preserves_records_until_provider_gate(self):
         project = self._source_project()
         project["bible"] = "核心设定。" * 5000
         project["world_rules"] = "世界规则。" * 5000
@@ -556,32 +558,29 @@ class NovelVolumeContinuationTests(unittest.TestCase):
             "remaining_secret": "尚未揭开的秘密。" * 80,
         } for index in range(260)]
 
+        project["lore"][-1]["story_known"] = "已公开。" * 1000 + "末尾证据。"
         source = _build_volume_handoff_source(project)
-        self.assertLessEqual(
-            len(json.dumps(source, ensure_ascii=False, indent=2)),
-            VOLUME_HANDOFF_SOURCE_CHAR_BUDGET,
-        )
-        self.assertLessEqual(len(source["last_chapter"]["text"]), 24000)
+        catalog = _build_volume_handoff_record_catalog(project)
+        self.assertEqual(source["last_chapter"]["text"], project["chapters"][-1]["text"])
+        for kind, key, field in (("characters", "characters", "notes"), ("lore", "lore", "story_known"),
+                                 ("foreshadows", "foreshadow_items", "remaining_secret")):
+            for records in (source["records"], catalog):
+                self.assertEqual(records[kind][-1][field], project[key][-1][field])
         self.assertEqual(len(source["records"]["characters"]), 120)
         self.assertEqual(len(source["records"]["lore"]), 420)
 
         handoff_worker = NovelVolumeHandoffWorker("", "", "", source)
-        self.assertLessEqual(
-            len(handoff_worker._chunk_user_text("", 1, 1)) + len(handoff_worker._analysis_prompt()),
-            NOVEL_AI_CONTEXT_LIMIT,
-        )
+        text = handoff_worker._chunk_user_text("", 1, 1)
+        self.assertIn(project["lore"][-1]["story_known"], text)
+        with self.assertRaises(NovelRequestContextLimitError):
+            enforce_novel_request_payload_context_limit(
+                {"messages": [{"role": "user", "content": text}]}, text, NOVEL_AI_CONTEXT_LIMIT
+            )
         handoff = handoff_worker._normalize_handoff({})
         framework_worker = NovelVolumeFrameworkWorker(
             "", "", "", handoff, "第二卷要求。" * 5000, _volume_two_framework_template_text()
         )
-        self.assertLessEqual(
-            len(framework_worker._framework_user_text()),
-            VOLUME_FRAMEWORK_HANDOFF_CHAR_BUDGET + 9000,
-        )
-        self.assertLessEqual(
-            len(framework_worker._framework_user_text()) + len(framework_worker._analysis_prompt()),
-            NOVEL_AI_CONTEXT_LIMIT,
-        )
+        self.assertIn("第二卷要求。" * 5000, framework_worker._framework_user_text())
 
     def test_rebased_memory_keeps_current_state_but_resets_volume_runtime(self):
         rebased = _rebase_long_form_memory_for_volume_continuation(self._source_project())
@@ -976,11 +975,11 @@ class NovelVolumeContinuationTests(unittest.TestCase):
 
         source = _build_volume_handoff_source(project)
 
-        self.assertLessEqual(len(source["last_chapter"]["text"]), 24000)
+        self.assertEqual(source["last_chapter"]["text"], project["chapters"][0]["text"])
         self.assertIn("开头场景", source["last_chapter"]["text"])
         self.assertIn("卷末最后动作：沈知夏按下播放键", source["last_chapter"]["text"])
 
-    def test_250_chapter_planning_batch_includes_continuity_inside_hard_context_cap(self):
+    def test_250_chapter_planning_batch_keeps_complete_ledger_until_provider_gate(self):
         tab = NovelWritingTab.__new__(NovelWritingTab)
         stages = []
         for stage_index in range(1, 11):
@@ -1078,22 +1077,21 @@ class NovelVolumeContinuationTests(unittest.TestCase):
             "", "", "", batch_context, 500000, 2000, 30, 250, 0, batch_number=8, total_batches=9
         )
 
-        self.assertLessEqual(len(master_context), _CHAPTER_PLAN_CONTEXT_CHAR_BUDGET)
-        self.assertLessEqual(len(batch_context), _CHAPTER_PLAN_CONTEXT_CHAR_BUDGET)
-        self.assertLessEqual(
-            len(batch_context) + len(batch_worker._analysis_prompt()),
-            NOVEL_AI_CONTEXT_LIMIT,
-        )
+        for context in (master_context, batch_context):
+            self.assertIn(tab.current_project["bible"], context)
+            self.assertIn("设定419", context)
+        self.assertEqual(batch_worker._chunk_user_text(batch_context, 1, 1), batch_context)
         batch_payload = json.loads(batch_context[batch_context.find("{"):])
         self.assertEqual(
             batch_payload["batch_continuity"]["required_absolute_range"],
             [211, 240],
         )
-        self.assertIn('"previous_batch_tail"', batch_context)
+        self.assertNotIn("previous_batch_tail", batch_payload["batch_continuity"])
         self.assertIn('"planned_chapter_ledger"', batch_context)
         self.assertIn("阶段9", batch_context)
         ledger = batch_payload["batch_continuity"]["planned_chapter_ledger"]
         self.assertEqual(len(ledger), 210)
+        self.assertEqual([row["outline"] for row in ledger], [row["outline"] for row in generated])
         self.assertEqual(ledger[0]["index"], 1)
         self.assertEqual(ledger[-1]["index"], 210)
         self.assertEqual(ledger[0]["title"], "已规划章节1")

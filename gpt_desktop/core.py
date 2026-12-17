@@ -669,6 +669,8 @@ def normalize_config(cfg):
         }
     cfg["novel"].setdefault("candidate_analysis_concurrency", 3)
     cfg["novel"].setdefault("read_aloud_rate", "+0%")
+    cfg["novel"].setdefault("read_aloud_voice", "zh-CN-XiaoxiaoNeural")
+    cfg["novel"].setdefault("read_aloud_dialogue_voice", "zh-CN-YunxiNeural")
     cfg["novel"]["zhuque_api_key"] = str(
         cfg["novel"].get("zhuque_api_key", "") or ""
     ).strip()

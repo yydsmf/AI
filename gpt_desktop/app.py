@@ -265,6 +265,9 @@ class MainWindow(QMainWindow):
             )
             for worker in list(getattr(self.novel_writing_tab, "read_aloud_retired_workers", [])):
                 self._stop_worker(worker)
+            read_aloud_pool = getattr(self.novel_writing_tab, "read_aloud_thread_pool", None)
+            if read_aloud_pool is not None and not read_aloud_pool.waitForDone(5000):
+                log_debug("退出时朗读合成任务未在 5 秒内停止")
             for worker in list(getattr(self.novel_writing_tab, "writing_retired_workers", [])):
                 self._stop_worker(worker)
             self.novel_writing_tab._save_current_work("退出前保存", refresh_project_list=False)

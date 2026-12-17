@@ -1,6 +1,7 @@
 import json
 import unittest
 from copy import deepcopy
+from unittest.mock import patch
 
 from gpt_desktop.novel_cache_context import split_cache_context
 from gpt_desktop.novel_utils import (
@@ -17,6 +18,8 @@ from gpt_desktop.novel_utils import (
     _apply_chapter_prose_repair_patches,
     _apply_reconciled_chapter_text,
     _collect_local_logic_hints,
+    _continuity_source_paragraphs,
+    _sync_completed_duties,
     _same_chapter_logic_issue,
     _verified_character_promotions,
     _build_chapter_ai_context,
@@ -30,6 +33,7 @@ from gpt_desktop.novel_utils import (
     _build_style_baseline_context,
     _build_style_cards_context,
     _build_style_execution_context,
+    _style_output_target_from_context,
     _build_legacy_style_execution_context,
     _build_foreshadow_notes_draft,
     _build_project_summary_draft,
@@ -52,6 +56,7 @@ from gpt_desktop.novel_utils import (
     _new_chapter,
     _promote_character_identity,
     _normalize_project,
+    _normalize_chapter_plan_foundation,
     _parse_style_cards_result,
     _parse_style_execution_result,
     _parse_long_form_memory_update,
@@ -84,6 +89,8 @@ from gpt_desktop.novel_utils import (
     _literalize_long_form_memory_evidence,
     _chapter_logic_audit_blocking_issues,
     _chapter_logic_audit_validation_errors,
+    _chapter_reference_score,
+    _sync_foreshadow_setup_from_body,
     _normalize_long_form_state_aliases,
     _long_form_memory_sections,
     _long_form_character_identity_gaps_text,
@@ -93,7 +100,7 @@ from gpt_desktop.novel_utils import (
     _normalize_long_form_structural_refs,
     _validate_long_form_memory_update,
     _strip_internal_foreshadow_status_words,
-    _select_style_reference_excerpts,
+    _strip_volume_handoff_outline_metadata,
     _select_style_execution_cards,
     _repair_literal_count_claims,
     _sanitize_prose_internal_references,
@@ -525,6 +532,15 @@ class NovelLongFormContextTests(unittest.TestCase):
         self.assertNotIn("AI推理", cleaned)
         self.assertIn("仍需保留正常剧情。", cleaned)
         self.assertTrue(any(item["reference"] == "NF-162-01" for item in changes))
+
+    def test_compound_object_key_is_never_partly_replaced(self):
+        project = self._project_with_current_chapter(_new_chapter(0))
+        project["lore"] = [{"id": "box", "name": "传承卷匣"}]
+        keys = "NOBJ-L001、NOBJ_L001、NOBJ-L001-02"
+        text, _ = _sanitize_prose_internal_references(project, keys + "对应L001。")
+        self.assertEqual(text, keys + "对应传承卷匣。")
+        text, _ = _sanitize_prose_internal_references(project, "他带走了NOBJ-L001卷匣。", strip_metadata=True)
+        self.assertEqual(text, "他带走了卷匣。")
 
     def test_internal_metadata_sanitizer_preserves_natural_thought_and_legitimate_foreign_text(self):
         project = self._project_with_current_chapter(_new_chapter(0))
@@ -2802,7 +2818,7 @@ class NovelLongFormContextTests(unittest.TestCase):
         )
         self.assertIn("全部未触及状态由程序原样继承，并按数量和SHA256核验", context)
 
-    def test_memory_finalize_compact_index_keeps_selected_details_and_global_record_names(self):
+    def test_memory_finalize_separates_selected_facts_from_global_record_names(self):
         project = self._large_250_chapter_state_project()
         project["chapters"][249]["memory_selection"] = {
             "character_ids": ["char-079"],
@@ -2823,8 +2839,7 @@ class NovelLongFormContextTests(unittest.TestCase):
         facts_section = self._context_section(context, "本章已选活跃事实详情")
         archive_section = self._context_section(context, "近期阶段档案")
 
-        self.assertLess(len(context), 50000)
-        self.assertIn("事实 AF-0935", index_section)
+        self.assertNotIn("AF-0935", index_section)
         self.assertIn("OBJ-0250", index_section)
         self.assertIn("CF-0100", index_section)
         self.assertIn("TASK-0130", index_section)
@@ -2840,7 +2855,10 @@ class NovelLongFormContextTests(unittest.TestCase):
         self.assertNotIn("last_reviewed_at", index_section)
         self.assertNotIn("source_chapter_id", facts_section)
         self.assertNotIn("catalog_integrity", archive_section)
-        self.assertIn("AF-0935｜", facts_section)
+        self.assertEqual(
+            json.loads(facts_section)["active_facts"],
+            [project["long_form_memory"]["active_facts"][-1]],
+        )
         self.assertIn("SA-0024", archive_section)
         self.assertNotIn("SA-0023", archive_section)
 
@@ -3081,10 +3099,15 @@ class NovelLongFormContextTests(unittest.TestCase):
         context = _build_chapter_ai_context(project, 0, "draft")
 
         self.assertIn("【本章写作长度】", context)
-        self.assertIn("本章扩写字数：3000字", context)
-        self.assertIn("本次新增正文参考目标：约3000字", context)
+        self.assertIn("本章正文目标长度：约3000字符", context)
+        self.assertIn("本次新增正文参考目标：约3000字符", context)
         self.assertIn("正文长度控制目标", context)
+        self.assertIn("目标长度和当前正文长度统一按程序口径计算", context)
+        self.assertIn("汉字、标点、正文内部空格和换行均计入", context)
         self.assertIn("目标的85%-115%", context)
+        self.assertIn("交付前在内部估算本章累计字符数", context)
+        self.assertIn("不得删改已有正文、关键事件、因果和必要场景", context)
+        self.assertIn("不新增剧情凑数，也不输出字符统计", context)
         self.assertIn("连续超出会破坏整书总字数和节奏", context)
         self.assertIn("不要为了贴字数牺牲完整场景", context)
         self.assertIn("正文风格：口语化、自然、有网文阅读感", context)
@@ -3191,12 +3214,15 @@ class NovelLongFormContextTests(unittest.TestCase):
         self.assertNotIn("旧样本文本，不应在最终上下文重复保留。", context)
         self.assertLess(context.find("【当前章节】"), context.rfind("【仿写使用说明】"))
 
-    def test_style_execution_dedup_keeps_rules_when_context_budget_clips_sources(self):
+    def test_style_execution_keeps_full_large_source_and_one_copy_of_rules(self):
         reference = "样本保留原段落。\n‘你先坐吧。’"
         original = "【当前章节】\n" + "待承接的人物状态。" * 2000
-        context = _build_style_execution_context(original, style_reference=reference, limit=6000)
-        self.assertLessEqual(len(context), 6000)
-        self.assertIn(_grounded_prose_contract(style_active=True).strip(), context)
+        context = _build_style_execution_context(original, style_reference=reference)
+        self.assertIn(original, context)
+        self.assertEqual(context.count(reference), 1)
+        for rule in _grounded_prose_contract(style_active=True).splitlines():
+            if rule.strip() and not rule.startswith("【"):
+                self.assertEqual(context.count(rule), 1, rule)
         self.assertEqual(context.count("不得出现策划术语、抽象形容、文学化意象、空泛比喻"), 1)
 
     def test_draft_style_guidance_stays_simple_for_different_samples(self):
@@ -3261,6 +3287,49 @@ class NovelLongFormContextTests(unittest.TestCase):
         self.assertIn("【叙述习惯词与句法声纹】", persona_context)
         self.assertIn("【功能角色说话方式】", persona_context)
         self.assertEqual(STYLE_SHEET_CACHE_VERSION, 3)
+
+    def test_saved_planning_lists_remain_complete_across_normalization(self):
+        values = [f"事件{i}" for i in range(85)]
+        foundation = {
+            "creative_intent_contract": {"supporting_lines": values},
+            "narrative_strategy_profile": {"chapter_variation_pool": values},
+            "terminal_contract": {"required_results": values},
+            "book_contract": {"hard_facts": values},
+            "structured_stages": [{
+                "start_chapter": 1, "end_chapter": 20, "carry_over": values,
+                "terminal_contract": {"relationship_results": values},
+                "ordered_events": [{"references": values, "preconditions": values,
+                                    "allowed_chapters": [1, 20]}],
+            }],
+        }
+        saved = _normalize_project({"chapter_plan_foundation": foundation})
+        for output, limits in ((False, [85] * 8), (True, [16, 24, 24, 80, 60, 24, 30, 30])):
+            plan = _normalize_chapter_plan_foundation(saved["chapter_plan_foundation"], model_output=output)
+            stage = plan["structured_stages"][0]
+            event = stage["ordered_events"][0]
+            self.assertEqual(event["allowed_chapters"], [1, 20])
+            self.assertEqual([
+                plan["creative_intent_contract"]["supporting_lines"],
+                plan["narrative_strategy_profile"]["chapter_variation_pool"],
+                plan["terminal_contract"]["required_results"], plan["book_contract"]["hard_facts"],
+                stage["carry_over"], stage["terminal_contract"]["relationship_results"],
+                event["references"], event["preconditions"],
+            ], [values[:limit] for limit in limits])
+
+    def test_style_cards_only_apply_field_and_count_limits_to_model_output(self):
+        cards = [{
+            "category": "章节收束", "title": "标题" * 50 + str(i),
+            "use_when": "适用" * 260 + str(i), "avoid_when": "避免" * 260 + str(i),
+            "voice_features": "声纹" * 410 + str(i), "source_excerpt": "原文片段" * 40 + str(i),
+        } for i in range(14)]
+        reference = "\n".join(item["source_excerpt"] for item in cards)
+        formatted = _format_style_cards(cards)
+        for field in ("title", "use_when", "avoid_when", "voice_features", "source_excerpt"):
+            self.assertIn(cards[-1][field], formatted)
+        parsed = _parse_style_cards_result(json.dumps({"cards": cards}, ensure_ascii=False), reference)
+        self.assertEqual(len(parsed), 12)
+        for field, length in (("title", 80), ("use_when", 500), ("avoid_when", 500), ("voice_features", 800)):
+            self.assertEqual(parsed[0][field], cards[0][field][:length])
 
     def test_style_cards_are_exact_sample_excerpts_and_have_build_context(self):
         first_excerpt = (
@@ -3425,6 +3494,21 @@ class NovelLongFormContextTests(unittest.TestCase):
 
         self.assertEqual([item["category"] for item in selected], ["异常逐步显形"])
 
+    def test_style_rankings_use_samples_but_preserve_reference_text(self):
+        reference = ("因为所以但不过而如今其实原来同时不仅虽然如果只要对于根本已经自然肯定当然。\n"
+                     "突然猛地骤然缓缓下意识径直死死用力逐渐立刻迅速微微轻轻缓慢不由得。\n") * 12
+        profile = _build_style_reference_profile(reference)
+        for label, count in (("高频连接/判断词", 12), ("动作修饰词", 10)):
+            row = next(line for line in profile.splitlines() if line.startswith(label))
+            self.assertEqual(row.count("每千字"), count)
+        self.assertIn(reference.strip(), _build_style_profile_request_context(reference))
+        phrases = [f"原词{i:03d}" for i in range(135)]
+        sample = "、".join(phrases)
+        with patch("gpt_desktop.novel_utils._style_profile_extracted_phrases", return_value=phrases):
+            self.assertIn("以下120项", _style_native_vocabulary_text("", sample))
+            recent = _style_recent_vocabulary_usage_text({"chapters": [{"text": sample}]}, 1, "", sample)
+            self.assertEqual(recent.count("单位字数密度"), 12)
+
     def test_local_style_fingerprint_reports_lexical_and_dialogue_voice(self):
         reference = (
             "就在这时，他猛地回头，瞳孔骤然收缩，随后沉声开口。\n"
@@ -3511,7 +3595,7 @@ class NovelLongFormContextTests(unittest.TestCase):
         self.assertIn("常见段落衔接", full_fingerprint)
         self.assertIn("段落节奏骨架", full_fingerprint)
 
-    def test_large_style_excerpt_selector_preserves_start_end_and_budget(self):
+    def test_large_style_profile_request_preserves_the_entire_sample(self):
         reference = "\n\n".join(
             ["开头标记。"]
             + [
@@ -3521,12 +3605,11 @@ class NovelLongFormContextTests(unittest.TestCase):
             + ["结尾标记。"]
         )
 
-        excerpt = _select_style_reference_excerpts(reference, "冲突、对白和规则", 6000)
+        request = _build_style_profile_request_context(reference)
         fingerprint = _build_style_reference_profile(reference, 3000)
 
-        self.assertLessEqual(len(excerpt), 6000)
-        self.assertIn("开头标记", excerpt)
-        self.assertIn("结尾标记", excerpt)
+        self.assertGreater(len(reference), 6000)
+        self.assertIn(reference, request)
         self.assertIn("段落功能分布", fingerprint)
         self.assertIn("高频连接/判断词", fingerprint)
 
@@ -3767,6 +3850,54 @@ class NovelLongFormContextTests(unittest.TestCase):
         self.assertEqual(fixed.count("写着撞人"), 6)
         audit["issues"] = issues
         self.assertIn("6项", _chapter_logic_audit_validation_errors(body, audit)[0])
+
+    def test_continuity_sources_reach_draft_and_review_with_literal_evidence(self):
+        old, previous, current = [_new_chapter(i) for i in range(3)]
+        history = "沈青崖看向冷秋白：“老夫行医五十余载。" + "他又说了一句。" * 800 + "末句仍是原文。”"
+        old.update(text=history, summary="他讲了旧事。", memory_sync_status="complete", actual_linked_character_ids=["shen"])
+        previous.update(text="上午八点半，检查开始。\n十来分钟后，结果出来了。", summary="检查结束。", memory_sync_status="complete")
+        current["memory_selection"] = {"character_ids": ["shen"]}
+        project = self._project_with_current_chapter(current)
+        project.update(chapters=[old, previous, current], characters=[{"id": "shen", "name": "沈青崖"}])
+        draft = _build_chapter_ai_context(project, 2, "draft")
+        body = "沈青崖说：“老夫行医六十年。”"
+        prior = []
+        review = _build_chapter_prose_review_context(project, 2, body, prior_evidence=prior)
+        self.assertEqual(prior, [history, *previous["text"].splitlines()])
+        for source in prior:
+            self.assertIn(source, draft)
+            self.assertIn(source, review)
+        self.assertEqual(draft.count("上午八点半，检查开始。"), 1)
+        self.assertIn("第1章原文：" + history, draft)
+        old["summary"] = previous["summary"] = ""
+        fallback = _build_chapter_ai_context(project, 2, "draft")
+        self.assertIn(history, fallback)
+        self.assertNotIn("第1章原文：" + history, fallback)
+        self.assertNotIn("第2章原文：上午八点半", fallback)
+        issue = {"severity": "major", "category": "numeric_consistency", "earlier_quote": "老夫行医五十余载",
+                 "later_quote": "老夫行医六十年", "explanation": "需核对年限。"}
+        audit = {"checked": True, "issues": [issue]}
+        self.assertFalse(_chapter_logic_audit_validation_errors(body, audit, prior))
+        issue["earlier_quote"] = "老夫行医四十余载"
+        self.assertTrue(_chapter_logic_audit_validation_errors(body, audit, prior))
+
+    def test_continuity_sources_exclude_uncommitted_unrelated_and_ambiguous_subjects(self):
+        old, pending, previous, current, future = [_new_chapter(i) for i in range(5)]
+        project = self._project_with_current_chapter(current)
+        project.update(chapters=[old, pending, previous, current, future], characters=[
+            {"id": "a", "name": "沈青崖"}, {"id": "b", "name": "陈景舟"},
+            {"id": "c", "name": "方明"}, {"id": "d", "name": "方明"}])
+        for ch in project["chapters"]:
+            ch.update(memory_sync_status="complete", actual_linked_character_ids=["a", "b", "c"],
+                      text="沈青崖行医七十载。", outline="沈青崖行医八十载。")
+        old["text"] = ("沈青崖沉下脸。他行医辨药五十多年。\n沈青崖今年七十岁。\n"
+                       "沈青崖听说陈景舟行医二十年。\n沈青崖看着十岁的孩子。\n方明从业七年。\n上午九点。")
+        pending["memory_sync_status"] = "pending"
+        previous["text"] = "他往前挪了一点，示意大家安静。\n下午一点，开始复查。\n还有半小时。"
+        self.assertEqual(_continuity_source_paragraphs(project, 3, {"character_ids": ["a", "c"]}), [
+            (1, "沈青崖沉下脸。他行医辨药五十多年。"), (1, "沈青崖今年七十岁。"),
+            (3, "下午一点，开始复查。"), (3, "还有半小时。")])
+        self.assertEqual(_continuity_source_paragraphs(project, 3, {}, already_visible=previous["text"]), [])
 
     def test_prior_evidence_is_limited_to_selected_active_literal_sources(self):
         old, current = _new_chapter(0), _new_chapter(1)
@@ -4068,6 +4199,105 @@ class NovelLongFormContextTests(unittest.TestCase):
         self.assertEqual(runtime["characters"]["char-a"]["state"], "本章受伤")
         self.assertEqual(runtime["lore"]["lore-a"]["state"], "本章施展第三式")
 
+    def _completed_duty_case(self):
+        chapter = _new_chapter(0)
+        project = self._project_with_current_chapter(chapter)
+        project["characters"] = [{"id": "doctor", "name": "陈景舟"}]
+        state = "右手仍有伤，负责现场复查。另负责保管病历。"
+        project["long_form_memory"] = {
+            "state_snapshot": {
+                "character_states": [{"character_id": "doctor", "state": state}],
+                "unresolved_tasks": [{"id": "TASK-0001", "task": "陈景舟负责复查两人。"},
+                                     {"id": "TASK-0002", "task": "陈景舟另行复查血象。"}],
+            },
+            "record_runtime": {"characters": {"doctor": {"state": state, "developments": []}}},
+        }
+        update = self._strict_update(project)
+        update["current_chapter_character_refs"] = ["C001"]
+        update["state_retirements"] = {"task_ids": ["TASK-0001"]}
+        update["state_reconciliation"]["notes"] = "陈景舟完成复测及公开报告，未新增职责。"
+        quote = "今日之约，老夫输了。"
+        update["long_term_events"] = [{"event": "陈景舟公开复测确认差距。", "evidence_quote": quote,
+            "storage": {"character_refs": [], "task_refs": ["TASK-0001"]}}]
+        return project, update, "“复测结果如下。”陈景舟念道，“未能引出反射。”\n" + quote
+
+    def test_completed_duty_sync_requires_prose_and_preserves_independent_state(self):
+        project, update, body = self._completed_duty_case()
+        project["long_form_memory"]["state_snapshot"]["character_states"][0]["state"] = (
+            "负责检查和持续监测，已确认部分应答，仍可随时复查两人。")
+        payload = _normalize_long_form_structural_refs(project, 0, update, body)
+        payload = _normalize_long_form_structural_refs(project, 0, payload, body)
+        self.assertEqual(payload["long_term_events"][0]["storage"]["character_refs"], ["C001"])
+        memory = project["long_form_memory"]
+        _sync_completed_duties(project, memory, project["chapters"][0], 0, payload, body)
+        runtime = memory["record_runtime"]["characters"]["doctor"]
+        snapshot = memory["state_snapshot"]["character_states"][0]["state"]
+        self.assertIn("此前负责检查和持续监测，已确认部分应答", snapshot)
+        self.assertNotIn("仍可随时复查", snapshot)
+        self.assertEqual(snapshot.count("陈景舟完成复测"), 1)
+        self.assertIn("右手仍有伤", runtime["state"])
+        self.assertIn("另负责保管病历", runtime["state"])
+        self.assertEqual(runtime["state"].count("陈景舟完成复测"), 1)
+        self.assertNotIn("公开报告", runtime["state"])
+        self.assertIn(runtime["developments"][0]["evidence"], body)
+
+    def test_completed_duty_skips_ambiguous_or_unperformed_action(self):
+        for case in ("同名", "计划", "未完成", "缺证据", "重复", "存疑", "未出场"):
+            with self.subTest(case=case):
+                project, update, body = self._completed_duty_case()
+                event = update["long_term_events"][0]
+                if case == "同名":
+                    project["characters"].append({"id": "other", "name": "陈景舟"})
+                elif case == "计划":
+                    body = "陈景舟复测计划已定。\n" + event["evidence_quote"]
+                elif case == "未完成":
+                    body = "陈景舟尚未完成复测。\n" + event["evidence_quote"]
+                elif case == "缺证据":
+                    event["evidence_quote"] = "原文中没有这句话。"
+                elif case == "重复":
+                    body = "陈景舟完成复测。\n" + body
+                elif case == "存疑":
+                    event["event"] = "陈景舟完成复测了吗？"
+                else:
+                    update["current_chapter_character_refs"] = []
+                payload = _normalize_long_form_structural_refs(project, 0, update, body)
+                self.assertFalse(payload["long_term_events"][0]["storage"]["character_refs"])
+
+    def test_completed_duty_never_overrides_explicit_or_uncertain_state(self):
+        for case in ("未退役", "多项退役", "未关联", "无完成说明", "显式快照", "显式动态", "退役人物"):
+            with self.subTest(case=case):
+                project, update, body = self._completed_duty_case()
+                if case == "未退役":
+                    update["state_retirements"] = {}
+                elif case == "多项退役":
+                    update["state_retirements"]["task_ids"].append("TASK-0002")
+                elif case == "未关联":
+                    update["long_term_events"][0]["storage"]["task_refs"] = []
+                elif case == "无完成说明":
+                    update["state_reconciliation"]["notes"] = "陈景舟仍需复查。"
+                elif case == "显式快照":
+                    update["state_patch"]["character_states"] = [{"ref": "C001", "state": "仍在现场。"}]
+                elif case == "显式动态":
+                    update["record_updates"]["characters"] = [{"ref": "C001", "state": "仍在现场。"}]
+                else:
+                    update["state_retirements"]["character_refs"] = ["C001"]
+                memory = project["long_form_memory"]
+                before = deepcopy(memory)
+                _sync_completed_duties(project, memory, project["chapters"][0], 0, update, body)
+                self.assertEqual(memory, before)
+
+    def test_reapplying_committed_delta_does_not_resolve_retired_tasks_again(self):
+        project, update, body = self._completed_duty_case()
+        update["state_lifecycle_review"]["reviewed_task_refs"] = ["TASK-0001"]
+        update["state_reconciliation"]["character_refs"] = ["C001"]
+        payload = _normalize_long_form_structural_refs(project, 0, update, body)
+        self.assertTrue(_apply_long_form_memory_update(project, 0, payload, body), project["chapters"][0]["memory_sync_error"])
+        before = deepcopy(project)
+        tasks = project["long_form_memory"]["state_snapshot"]["unresolved_tasks"]
+        self.assertEqual([row["id"] for row in tasks], ["TASK-0002"])
+        self.assertTrue(_apply_long_form_memory_update(project, 0, payload, body))
+        self.assertEqual(project, before)
+
     def test_memory_update_is_idempotent_for_same_chapter_hash(self):
         chapter = _new_chapter(0)
         project = self._project_with_current_chapter(chapter)
@@ -4357,6 +4587,21 @@ class NovelLongFormContextTests(unittest.TestCase):
 
         self.assertEqual(normalized["foreshadow_updates"][0]["ref"], "F002")
 
+    def test_memory_repair_feedback_keeps_all_unknown_references(self):
+        project = self._project_with_current_chapter(_new_chapter(0))
+        update = self._strict_update(project)
+        refs = [f"AF-{i:04d}" for i in range(101, 125)]
+        update["fact_lifecycle_review"]["reviewed_refs"] = refs
+        errors = _validate_long_form_memory_update(
+            project, 0, update, final_text="他点了头。", require_revision=True, require_evidence=True
+        )
+        message = "事实生命周期复核引用未知ID：" + "、".join(refs)
+        self.assertIn(message, errors)
+        context = _build_long_form_memory_repair_context(
+            project, 0, "他点了头。", memory_update=update, validation_errors=errors
+        )
+        self.assertIn(message, context)
+
     def test_known_reference_errors_use_compact_memory_patch_context(self):
         chapter = _new_chapter(0)
         chapter["title"] = "豪车堵门"
@@ -4559,6 +4804,122 @@ class NovelLongFormContextTests(unittest.TestCase):
         self.assertIn("未知ID", error)
         self.assertIn("退出任务ID不存在", error)
         self.assertEqual(project["long_form_memory"]["revision"], 0)
+
+    def test_finalize_can_reselect_old_archives_without_repeating_selected_details(self):
+        project = self._project_with_current_chapter(_new_chapter(0))
+        project["chapters"] = [_new_chapter(i) for i in range(23)]
+        archives = [{"id": f"SA-{i:04d}", "start_chapter_index": i * 10 - 9,
+                     "end_chapter_index": i * 10, "summary": f"档案原始摘要{i}。" + "详细经过" * 300,
+                     "next_stage_entry": f"独有承接点{i}"} for i in range(1, 4)]
+        project["long_form_memory"] = {"stage_archives": archives}
+        current = project["chapters"][21]
+        for refs in ([], ["SA-0002"], ["SA-0002", "SA-0003"]):
+            current["memory_selection"] = {"stage_archive_ids": refs, "character_ids": ["char-a"]}
+            context = _build_long_form_memory_finalize_context(project, 21, "本章最终正文。")
+            index = self._context_section(context, "AI资料更新与下一章选择索引")
+            self.assertIn("SA-0001=第1-10章", index)
+            self.assertIn("SA-0002=第11-20章", index)
+            self.assertIn("next_chapter_memory.stage_archive_refs", index)
+            for row in archives[:2]:
+                self.assertEqual(context.count(row["summary"]), 1)
+            self.assertNotIn("独有承接点1", context)
+            self.assertEqual(context.count("独有承接点2"), int(bool(refs)))
+            self.assertNotIn("SA-0003", context)
+            self.assertNotIn("档案原始摘要3", context)
+        update = self._strict_update(project, 21)
+        update["next_chapter_memory"]["stage_archive_refs"] = ["SA-0001"]
+        current["memory_selection"] = {"stage_archive_ids": []}
+        self.assertTrue(_apply_long_form_memory_update(project, 21, update))
+        draft = _build_chapter_ai_context(project, 22, "draft")
+        self.assertEqual(json.loads(self._context_section(draft, "近期阶段档案")), archives[:1])
+
+    def test_stale_facts_follow_only_unambiguous_successors_and_keep_history(self):
+        chapter = _new_chapter(0)
+        project = self._project_with_current_chapter(chapter)
+        active = [{"id": "AF-3", "fact": "替代后的事实", "supersedes_fact_id": "AF-2"},
+                  {"id": "AF-4", "fact": "仍然有效"}, {"id": "AF-5", "fact": "无关事实"}]
+        history = [{"id": "AF-1", "replacement_fact_id": "AF-2", "status": "superseded"},
+                   {"id": "AF-2", "fact": "旧版事实"}, {"id": "AF-3", "fact": "再修订前"},
+                   {"id": "AF-6", "status": "retired", "fact": "已退役"},
+                   {"id": "AF-5", "fact": "无关历史"}]
+        project["long_form_memory"] = {"active_facts": active, "fact_history": history}
+        chapter["memory_selection"] = {"fact_ids": ["AF-1", "AF-4", "AF-6", "AF-9999"]}
+        before = deepcopy(project)
+        expected = {"active_facts": active[:2], "fact_history": history[:4]}
+        with self.assertLogs("gpt_desktop.novel_utils", level="WARNING") as log:
+            draft = _build_chapter_ai_context(project, 0, "draft")
+            review = _build_chapter_prose_review_context(project, 0, "终稿")
+            finalize = _build_long_form_memory_finalize_context(project, 0, "终稿")
+            for context, title in ((draft, "活跃连续性事实"), (review, "相关连续性资料"),
+                                   (finalize, "本章已选活跃事实详情")):
+                self.assertEqual(json.loads(self._context_section(context, title)), expected)
+            self.assertIn('本章必须复核的已有事实为["AF-3","AF-4"]', finalize)
+            self.assertIn("AF-9999", log.output[0])
+        self.assertEqual(project, before)
+        history.extend([{"id": "AF-7", "replacement_fact_id": "AF-8"},
+                        {"id": "AF-8", "replacement_fact_id": "AF-7"},
+                        {"id": "AF-1", "replacement_fact_id": "AF-5"}])
+        with self.assertLogs("gpt_desktop.novel_utils", level="WARNING"):
+            sections = _long_form_memory_sections(project, {"fact_ids": ["AF-7", "AF-1", "AF-4"]})
+        self.assertEqual(json.loads(sections["活跃连续性事实"])["active_facts"], active[1:2])
+
+    def test_fact_selection_empty_missing_and_previous_commit_are_distinct(self):
+        first, second = _new_chapter(0), _new_chapter(1)
+        project = self._project_with_current_chapter(first)
+        project["chapters"].append(second)
+        active = [{"id": f"AF-{i}", "fact": f"事实{i}"} for i in range(4)]
+        active[2]["evidence_chapter_id"] = first["id"]
+        project["long_form_memory"] = {"active_facts": active}
+        first.update(memory_sync_status="complete", memory_selection={"fact_ids": ["AF-3"]},
+                     state_reconciliation={"fact_ids": ["AF-0"]},
+                     long_term_events=[{"storage": {"fact_ids": ["AF-1"]}}])
+        for selection, expected in (({}, active[:3]), ({"fact_ids": []}, []),
+                                    ({"fact_ids": ["AF-1"]}, active[1:2])):
+            second["memory_selection"] = selection
+            draft = _build_chapter_ai_context(project, 1, "draft")
+            facts = json.loads(self._context_section(draft, "活跃连续性事实"))
+            self.assertEqual(facts["active_facts"], expected)
+            context = _build_long_form_memory_finalize_context(project, 1, "本章终稿。")
+            self.assertEqual(json.loads(self._context_section(context, "本章已选活跃事实详情"))["active_facts"], expected)
+        self.assertEqual(json.loads(_long_form_memory_sections(project, {})["活跃连续性事实"])["active_facts"], active)
+
+    def test_fact_handoff_preserves_omitted_and_empty_selections_on_commit(self):
+        for values, expected in (({}, None), ({"fact_refs": []}, []), ({"fact_ids": []}, [])):
+            project = self._project_with_current_chapter(_new_chapter(0))
+            project["chapters"].append(_new_chapter(1))
+            update = self._strict_update(project)
+            update["next_chapter_memory"] = values
+            self.assertTrue(_apply_long_form_memory_update(project, 0, update))
+            selection = _normalize_project(project)["chapters"][1]["memory_selection"]
+            self.assertEqual(selection.get("fact_ids"), expected)
+            self.assertNotIn("_fact_history_ids", selection)
+
+    def test_archive_selection_distinguishes_omitted_empty_and_explicit_refs(self):
+        for selection, expected in (({}, ["SA-0001", "SA-0002"]),
+                                    ({"stage_archive_refs": []}, []),
+                                    ({"stage_archive_ids": []}, []),
+                                    ({"stage_archive_refs": ["SA-0002"]}, ["SA-0002"])):
+            with self.subTest(selection=selection):
+                project = self._project_with_current_chapter(_new_chapter(0))
+                project["chapters"].append(_new_chapter(1))
+                project["long_form_memory"] = {"stage_archives": [
+                    {"id": "SA-0001", "summary": "第一份档案。"},
+                    {"id": "SA-0002", "summary": "第二份档案。"},
+                ]}
+                update = {
+                    "schema_version": 2, "base_revision": 0, "state_patch": {},
+                    "state_retirements": {}, "fact_updates": [], "stage_archive": {},
+                    "record_updates": {"characters": [], "lore": []}, "foreshadow_updates": [],
+                    "current_chapter_character_refs": [],
+                    "next_chapter_memory": {"character_refs": [], "lore_refs": [],
+                                            "fact_refs": [], "foreshadow_refs": [], **selection},
+                }
+                self.assertTrue(_apply_long_form_memory_update(project, 0, update))
+                restored = _normalize_project(project)
+                context = _build_chapter_ai_context(restored, 1, "draft")
+                section = context.split("【近期阶段档案】", 1)[1].split("【续写承接点】", 1)[0]
+                self.assertEqual([row["id"] for row in json.loads(section)], expected)
+                self.assertEqual(len(restored["long_form_memory"]["stage_archives"]), 2)
 
     def test_tenth_chapter_archive_can_be_selected_for_next_chapter_by_temporary_ref(self):
         chapters = [_new_chapter(index) for index in range(11)]
@@ -5037,6 +5398,8 @@ class NovelLongFormContextTests(unittest.TestCase):
             "stage_archives": [],
         }
 
+        # Recency follows the last evidence chapter, not the position in the list.
+        project["long_form_memory"]["active_facts"][99]["evidence_chapter_index"] = 44
         context = _build_long_form_memory_repair_context(
             project,
             44,
@@ -5047,9 +5410,12 @@ class NovelLongFormContextTests(unittest.TestCase):
             validation_errors=["AF-0005需要补充逐字证据"],
         )
 
-        self.assertIn("长期事实内容第5条", context)
-        self.assertIn("长期事实内容第200条", context)
-        self.assertNotIn("长期事实内容第100条", context)
+        facts = json.loads(self._context_section(context, "当前活跃事实"))["active_facts"]
+        self.assertEqual(
+            {fact["id"]: fact["fact"] for fact in facts},
+            {"AF-0005": "长期事实内容第5条", "AF-0100": "长期事实内容第100条"},
+        )
+        self.assertNotIn("长期事实内容第200条", context)
         self.assertIn("相关人物状态：正在查案", context)
         selected_snapshot = self._context_section(context, "当前状态快照")
         self.assertNotIn("无关人物状态：仍在边城", selected_snapshot)
@@ -5985,6 +6351,80 @@ class NovelLongFormContextTests(unittest.TestCase):
         self.assertTrue(any("新增key缺失或重复" in error for error in errors))
         self.assertNotIn("state_reconciliation.task_refs遗漏：", errors)
 
+    def test_lore_identical_public_line_keeps_each_runtime_role_and_similar_records(self):
+        chapter = _new_chapter(2)
+        chapter["memory_selection"] = {"lore_ids": ["tower"]}
+        project = self._project_with_current_chapter(chapter)
+        project["chapters"] = [_new_chapter(0), _new_chapter(1), chapter]
+        text = "东门已经封锁。"
+        project["lore"] = [{"id": "tower", "name": "铜钟楼", "story_known": text}]
+        project["long_form_memory"] = {"record_runtime": {"lore": {"tower": {
+            "state": text, "developments": [{"chapter_index": 1, "changes": [text]},
+                                           {"chapter_index": 2, "changes": ["东门尚未解封。"]}],
+        }}}}
+        before = deepcopy(project)
+        for context, title in ((_build_chapter_ai_context(project, 2, "draft"), "本章相关设定"),
+                               (_build_long_form_memory_finalize_context(project, 2, "终稿"), "AI资料更新与下一章选择索引")):
+            section = self._context_section(context, title)
+            self.assertEqual(section.count(text), 1)
+            self.assertIn("当前动态", section)
+            self.assertIn("第1章变化", section)
+            self.assertIn("第2章变化：东门尚未解封。", section)
+        self.assertEqual(project, before)
+
+    def test_lore_uses_chapter_index_and_keeps_distinct_state_and_previous_facts(self):
+        chapters = [_new_chapter(i) for i in range(6)]
+        chapters[0].update(summary="钟楼封锁。", key_facts="旧钥匙不在门卫手上。")
+        chapters[1].update(text="赵明看见铜钟楼倒影。")
+        chapters[2].update(outline="钟楼尚未开放。")
+        chapters[3].update(summary="铜钟楼的侧门打开了。")
+        chapters[4].update(outline="铜钟楼交接。", memory_selection={"lore_ids": ["tower"]})
+        chapters[5].update(summary="铜钟楼未来记录。")
+        project = self._project_with_current_chapter(chapters[0])
+        project["chapters"] = chapters
+        project["lore"] = [{"id": "tower", "name": "铜钟楼",
+                            "story_known": "简称：钟楼。楼梯有九级。", "description": "作者保密。"}]
+        project["long_form_memory"] = {"record_runtime": {"lore": {"tower": {
+            "state": "由门卫看管。", "developments": [{"chapter_index": 4, "changes": ["交接尚未完成。"]}],
+        }}}}
+        for action in ("draft", "outline", "summary"):
+            context = _build_chapter_ai_context(project, 4, action)
+            lore = self._context_section(context, "本章相关设定")
+            previous = self._context_section(context, "前文继承摘要")
+            self.assertIn("关联章节（含被提及）：1-2、4章", lore)
+            for text in ("楼梯有九级。", "由门卫看管。", "交接尚未完成。"):
+                self.assertIn(text, lore)
+            for text in ("钟楼封锁。", "旧钥匙不在门卫手上。", "赵明看见铜钟楼倒影。", "铜钟楼的侧门打开了。"):
+                self.assertIn(text, previous)
+                self.assertNotIn(text, lore)
+            self.assertNotIn("作者保密。", lore)
+
+    def test_chapter_request_preserves_long_selected_fields_and_visibility(self):
+        chapter = _new_chapter(0)
+        chapter["outline"] = "赵明追查旧钟。"
+        chapter["memory_selection"] = {"character_ids": ["a"], "lore_ids": ["b"]}
+        project = self._project_with_current_chapter(chapter)
+        fields = {key: key + "原始记录" * 130 + "独有尾句" for key in (
+            "role", "goal", "personality", "voice", "notes", "secret", "story_known",
+            "description", "remaining_secret", "revealed",
+        )}
+        project["characters"] = [{"id": "a", "name": "赵明", **{
+            key: fields[key] for key in ("role", "goal", "personality", "voice", "notes", "secret")
+        }}]
+        project["lore"] = [{"id": "b", "name": "钟楼", "story_known": fields["story_known"],
+                            "description": "作者设定不公开"}]
+        project["foreshadow_items"] = [{"id": "c", "name": "旧钟", "status": "已埋",
+            "setup_chapter": "第1章", "description": fields["description"],
+            "remaining_secret": fields["remaining_secret"], "revealed": fields["revealed"]}]
+        draft = _build_chapter_ai_context(project, 0, "draft")
+        for key in ("role", "goal", "personality", "voice", "notes", "story_known", "description"):
+            self.assertIn(fields[key], draft)
+        self.assertNotIn(fields["secret"], draft)
+        self.assertNotIn("作者设定不公开", draft)
+        self.assertNotIn(fields["remaining_secret"], draft)
+        summary = _build_chapter_ai_context(project, 0, "summary")
+        self.assertIn(fields["revealed"], summary)
+
     def test_draft_context_hides_author_secrets_but_exposes_story_known_and_due_reveal(self):
         chapter = _new_chapter(0)
         chapter["title"] = "第一章 旧钟"
@@ -6084,6 +6524,23 @@ class NovelLongFormContextTests(unittest.TestCase):
         self.assertIn("第 1 章", item["payoff_chapter"])
         self.assertEqual(item["revealed"], "虎符一直藏在井底石匣")
         self.assertEqual(item["remaining_secret"], "")
+
+    def test_foreshadow_chapter_numbers_cannot_match_numeric_substrings(self):
+        for ref, wrong, right in (("第93章", 3, 93), ("第99章", 9, 99),
+                                  ("第226—250章", 50, 250), ("第 41 章「钟声」", 1, 41),
+                                  ("章节30", 3, 30), ("第九十三章", 3, 93)):
+            with self.subTest(ref=ref):
+                self.assertEqual(_chapter_reference_score(ref, wrong - 1, "钟声"), 0)
+                self.assertGreater(_chapter_reference_score(ref, right - 1, "钟声"), 0)
+        self.assertGreater(_chapter_reference_score("「钟声」", 2, "钟声"), 0)
+        project = {"chapters": [{"title": "钟声"}] * 93, "foreshadow_items": [{
+            "id": "clock", "name": "午夜钟声", "setup_chapter": "第93章", "status": "未埋",
+        }]}
+        body = "他听见午夜钟声从远处传来。"
+        for index in (2, 92):
+            result = _sync_foreshadow_setup_from_body(project, index, body, {"foreshadow_updates": []})
+            self.assertEqual([item["ref"] for item in result["foreshadow_updates"]],
+                             [] if index == 2 else ["clock"])
 
     def test_planted_foreshadow_atomically_records_setup_and_revealed_clue(self):
         chapter = _new_chapter(0)
@@ -6267,6 +6724,47 @@ class NovelLongFormContextTests(unittest.TestCase):
         self.assertNotIn("动态伏笔调度参考", context)
         self.assertNotIn("伏笔任务：埋下风雨信号", context)
 
+    def test_legacy_draft_keeps_only_current_hook_and_boundary(self):
+        current = _new_chapter(0)
+        current["outline"] = (
+            "本章目标：医者接受挑战。\n结尾钩子：两名患者抵达会诊现场。\n"
+            "禁止/边界：不得提前公布治疗结果。\n伏笔任务：旧排期不应传入。"
+        )
+        project = self._project_with_current_chapter(current)
+        future = _new_chapter(1)
+        future["outline"] = "本章目标：展开会诊。\n结尾钩子：患者抬腿。\n禁止/边界：不公布胜负。"
+        project["chapters"].append(future)
+
+        for body in ("", "医者打开门。"):
+            with self.subTest(body=body):
+                current["text"] = body
+                context = _build_chapter_ai_context(project, 0, "draft")
+                section = self._context_section(context, "当前章节")
+                for line in current["outline"].splitlines()[1:3]:
+                    self.assertIn(line, section)
+                    self.assertEqual(context.count(line), 1)
+                self.assertNotIn("旧排期不应传入", context)
+                self.assertNotIn("患者抬腿。", context)
+                self.assertNotIn("不公布胜负。", context)
+        self.assertEqual(_strip_volume_handoff_outline_metadata(future["outline"]), "展开会诊。")
+
+    def test_legacy_draft_accepts_single_boundary_with_list(self):
+        current = _new_chapter(0)
+        current["outline"] = "本章目标：到达现场。\n禁止/边界:\n- 不得跳过抽签。\n- 不得省略检查。"
+        project = self._project_with_current_chapter(current)
+        context = _build_chapter_ai_context(project, 0, "draft")
+        self.assertIn("禁止/边界:\n- 不得跳过抽签。\n- 不得省略检查。", context)
+
+    def test_structured_draft_ignores_stale_legacy_labels(self):
+        current = _new_chapter(0)
+        current["outline"] = "主角来到会诊现场。"
+        current["chapter_plan_structured"] = {"ending_change": {"fact": "患者完成抽签。"}}
+        project = self._project_with_current_chapter(current)
+        expected = _build_chapter_ai_context(project, 0, "draft")
+        self.assertIn("章末变化：患者完成抽签。", expected)
+        current["outline"] += "\n结尾钩子：会诊取消。\n禁止/边界：不安排抽签。"
+        self.assertEqual(_build_chapter_ai_context(project, 0, "draft"), expected)
+
     def test_global_note_is_private_and_not_in_chapter_ai_context(self):
         current = _new_chapter(0)
         current["title"] = "第一章 入城"
@@ -6288,8 +6786,8 @@ class NovelLongFormContextTests(unittest.TestCase):
 
         context = _build_chapter_ai_context(project, 0, "draft")
 
-        self.assertIn("本章扩写字数：1000字", context)
-        self.assertIn("本次新增正文参考目标：约1000字", context)
+        self.assertIn("本章正文目标长度：约1000字符", context)
+        self.assertIn("本次新增正文参考目标：约1000字符", context)
         self.assertIn("项目总目标字数只用于整本小说规模规划", context)
         self.assertIn("项目总目标字数：1万字", context)
 
@@ -6303,12 +6801,40 @@ class NovelLongFormContextTests(unittest.TestCase):
 
         context = _build_chapter_ai_context(project, 0, "draft")
 
-        self.assertIn("本章扩写字数：5000字", context)
-        self.assertIn("当前正文长度：约2000字", context)
-        self.assertIn("本次新增正文参考目标：约3000字", context)
+        self.assertIn("本章正文目标长度：约5000字符", context)
+        self.assertIn("当前正文长度：约2000字符", context)
+        self.assertIn("本次新增正文参考目标：约3000字符", context)
         self.assertIn("正文长度控制目标", context)
         self.assertIn("目标的85%-115%", context)
         self.assertNotIn("2970-3150字", context)
+
+    def test_chapter_length_prompt_counts_punctuation_and_internal_whitespace(self):
+        current = _new_chapter(0)
+        current["title"] = "第一章 入城"
+        current["outline"] = "主角入城调查旧案。"
+        current["draft_words"] = "1000"
+        current["text"] = "甲， \n乙"
+        project = self._project_with_current_chapter(current)
+
+        context = _build_chapter_ai_context(project, 0, "draft")
+
+        self.assertIn("当前正文长度：约5字符", context)
+        self.assertIn("本次新增正文参考目标：约995字符", context)
+        self.assertIn("汉字、标点、正文内部空格和换行均计入", context)
+
+    def test_style_output_target_accepts_character_and_legacy_units(self):
+        self.assertEqual(
+            _style_output_target_from_context("本章正文目标长度：约3000字符"),
+            3000,
+        )
+        self.assertEqual(
+            _style_output_target_from_context("本次新增正文参考目标：约1800字符"),
+            1800,
+        )
+        self.assertEqual(
+            _style_output_target_from_context("本章扩写字数：5000字"),
+            5000,
+        )
 
     def test_draft_prompt_uses_natural_word_count_for_dialogue_claims(self):
         current = _new_chapter(0)
@@ -6318,9 +6844,10 @@ class NovelLongFormContextTests(unittest.TestCase):
 
         context = _build_chapter_ai_context(project, 0, "draft")
 
-        self.assertIn("‘“辛苦了。”’引号内只有‘辛苦了’三个字", context)
-        self.assertIn("不能写‘四个字落下’", context)
-        self.assertIn("不要把“字数”按字符数计算", context)
+        self.assertIn("‘“辛苦了。”’引号内是‘辛苦了’三个汉字", context)
+        self.assertIn("可写‘三个字落下’，不要写‘四个字落下’", context)
+        self.assertIn("只规范正文内部的字数说法", context)
+        self.assertIn("本章目标长度一律按【本章写作长度】中的程序字符口径统计", context)
 
     def test_chapter_context_ignores_core_role_words_without_exact_character_name(self):
         current = _new_chapter(0)
@@ -6810,12 +7337,12 @@ class NovelLongFormContextTests(unittest.TestCase):
 
         context = _build_chapter_ai_context(project, 80, "draft")
 
-        self.assertIn("【前文继承摘要】", context)
-        self.assertIn("虎符真相揭晓", context)
-        self.assertIn("近期章节（优先继承）", context)
-        self.assertIn("第80章 章节80", context)
+        inherited = self._context_section(context, "前文继承摘要")
+        self.assertIn(chapters[34]["summary"], inherited)
+        self.assertIn(chapters[34]["key_facts"], inherited)
+        self.assertLess(inherited.index("虎符真相揭晓"), inherited.index("第80章 章节80"))
 
-    def test_chapter_context_inherits_unsummarized_body_excerpt(self):
+    def test_chapter_context_inherits_unsummarized_body(self):
         previous = _new_chapter(0)
         previous["title"] = "第十章 油纸包"
         previous["text"] = "赵明打开油纸包，发现半枚虎符和旧案缺页藏在一起。"
@@ -6827,9 +7354,7 @@ class NovelLongFormContextTests(unittest.TestCase):
 
         context = _build_chapter_ai_context(project, 1, "draft")
 
-        self.assertIn("【前文继承摘要】", context)
-        self.assertIn("正文摘录", context)
-        self.assertIn("半枚虎符和旧案缺页", context)
+        self.assertIn(previous["text"], self._context_section(context, "前文继承摘要"))
 
     def test_chapter_context_uses_chapter_memory_without_hidden_project_materials(self):
         first = _new_chapter(0)
@@ -6927,7 +7452,10 @@ class NovelLongFormContextTests(unittest.TestCase):
 
         context = _build_chapter_ai_context(project, 1, "draft")
 
-        self.assertIn("最近状态", context)
+        lore = self._context_section(context, "本章相关设定")
+        self.assertIn("关联章节（含被提及）：1章", lore)
+        self.assertNotIn(previous["key_facts"], lore)
+        self.assertIn(previous["key_facts"], self._context_section(context, "前文继承摘要"))
         self.assertIn("迟到主角暴露旧案证人身份", context)
         self.assertIn("琉璃塔地底暗门已开启", context)
 
@@ -6951,9 +7479,10 @@ class NovelLongFormContextTests(unittest.TestCase):
         context = _build_chapter_ai_context(project, 1, "draft")
 
         self.assertIn("关联人物：赵明, 迟到主角", context)
-        self.assertIn("最近状态", context)
-        self.assertIn("迟到主角暴露旧案证人身份", context)
-        self.assertIn("交出缺页卷宗", context)
+        characters = self._context_section(context, "本章相关人物")
+        self.assertRegex(characters, r"迟到主角｜[^\n]*关联章节（含被提及）：1章")
+        self.assertNotIn(previous["key_facts"], characters)
+        self.assertIn(previous["key_facts"], self._context_section(context, "前文继承摘要"))
 
     def test_chapter_context_infers_current_character_without_manual_links(self):
         current = _new_chapter(0)
@@ -7007,7 +7536,7 @@ class NovelLongFormContextTests(unittest.TestCase):
         self.assertIn("禁止原样或同义重写", context)
         self.assertIn("从动作造成的新结果或新阻力开始", context)
 
-    def test_chapter_context_includes_next_chapter_head_when_rewriting_empty_middle_chapter(self):
+    def test_empty_middle_chapter_uses_next_chapter_plan_without_leaking_future_prose(self):
         previous = _new_chapter(0)
         previous["title"] = "第一章 任务开启"
         previous["text"] = "系统面板弹出，赵明看见第一个任务。"
@@ -7026,13 +7555,19 @@ class NovelLongFormContextTests(unittest.TestCase):
         ]
         project["chapter_plan_foundation"] = {"total_chapter_count": 10}
 
-        context = _build_chapter_ai_context(project, 1, "draft")
-        anchor = self._context_section(context, "后章衔接点")
-
-        self.assertIn("下一章「第三章 校花刷好感」开头原文", anchor)
-        self.assertIn("校花林雪站在人群外", anchor)
-        self.assertIn("只用于当前章结尾对齐", anchor)
-        self.assertIn("本章结尾必须自然接到下一章开头", context)
+        for field in (None, "outline", "summary", "key_facts"):
+            with self.subTest(field=field):
+                chapter = deepcopy(next_chapter)
+                if field:
+                    chapter[field] = "次晨校门口开始排队。"
+                project["chapters"][2] = chapter
+                context = _build_chapter_ai_context(project, 1, "draft")
+                self.assertIn(previous["text"], self._context_section(context, "续写承接点"))
+                self.assertNotIn("校花林雪站在人群外", context)
+                if field:
+                    future = self._context_section(context, "后续规划参考")
+                    self.assertIn(chapter[field], future)
+                    self.assertNotIn(chapter[field], self._context_section(context, "前文继承摘要"))
 
     def test_chapter_context_skips_next_chapter_head_when_current_body_exists(self):
         current = _new_chapter(0)
@@ -7161,12 +7696,10 @@ class NovelLongFormContextTests(unittest.TestCase):
 
         context = _build_chapter_ai_context(project, 1, "draft")
 
-        self.assertLessEqual(len(context), 56000)
-        self.assertIn("【当前章节】", context)
-        self.assertIn("必须保留的当前章提纲", context)
-        self.assertIn("必须保留的当前正文尾巴", context)
-        self.assertIn("【续写承接点】", context)
-        self.assertIn("纸包里露出半枚虎符", context)
+        section = self._context_section(context, "当前章节")
+        self.assertIn(current["outline"], section)
+        self.assertIn(current["text"], section)
+        self.assertIn(previous["text"], self._context_section(context, "续写承接点"))
 
     def test_chapter_context_excludes_hidden_timeline_and_summary(self):
         current = _new_chapter(0)
@@ -7205,7 +7738,7 @@ class NovelLongFormContextTests(unittest.TestCase):
         self.assertNotIn("管家承认寄出匿名信", previous_section)
         self.assertNotIn("匿名信寄件人已经确认是管家", previous_section)
 
-    def test_long_project_draft_caps_duplicate_previous_summary_at_five_thousand_chars(self):
+    def test_long_project_draft_preserves_all_previous_summaries_and_facts_in_order(self):
         chapters = []
         for index in range(120):
             chapter = _new_chapter(index)
@@ -7224,9 +7757,11 @@ class NovelLongFormContextTests(unittest.TestCase):
         context = _build_chapter_ai_context(project, 120, "draft")
         previous_section = self._context_section(context, "前文继承摘要")
 
-        self.assertLessEqual(len(previous_section), 5000)
-        self.assertIn("第120章摘要", previous_section)
-        self.assertNotIn("第1章摘要", previous_section)
+        lines = previous_section.splitlines()
+        self.assertEqual(len(lines), 120)
+        for chapter, line in zip(chapters[:120], lines):
+            self.assertIn(chapter["summary"], line)
+            self.assertIn(chapter["key_facts"], line)
 
     def test_draft_context_keeps_long_current_body_head_and_tail_after_budget_increase(self):
         chapter = _new_chapter(0)
@@ -8026,7 +8561,7 @@ class NovelLongFormContextTests(unittest.TestCase):
         self.assertNotIn("单条事实过长", text)
         self.assertNotIn("已裁剪", text)
 
-    def test_project_summary_draft_uses_body_excerpt_when_summary_missing(self):
+    def test_project_summary_draft_uses_body_when_summary_missing(self):
         chapter = _new_chapter(0)
         chapter["title"] = "第一章 油纸包"
         chapter["text"] = "赵明打开油纸包，发现半枚虎符和旧案缺页藏在一起。"
@@ -8038,8 +8573,7 @@ class NovelLongFormContextTests(unittest.TestCase):
         text = _build_project_summary_draft(project)
 
         self.assertIn("阶段摘要草稿", text)
-        self.assertIn("正文摘录", text)
-        self.assertIn("半枚虎符和旧案缺页", text)
+        self.assertIn(chapter["text"], text)
 
     def test_project_summary_draft_prioritizes_actionable_late_foreshadow(self):
         chapter = _new_chapter(0)
@@ -8094,7 +8628,7 @@ class NovelLongFormContextTests(unittest.TestCase):
         self.assertNotIn("第二章 入城", text)
         self.assertNotIn("提纲：主角入城", text)
 
-    def test_project_timeline_draft_uses_body_excerpt_when_summary_missing(self):
+    def test_project_timeline_draft_uses_body_when_summary_missing(self):
         first = _new_chapter(0)
         first["title"] = "第一章 油纸包"
         first["text"] = "赵明打开油纸包，发现半枚虎符和旧案缺页藏在一起。"
@@ -8103,8 +8637,7 @@ class NovelLongFormContextTests(unittest.TestCase):
         text = _build_project_timeline_draft(project)
 
         self.assertIn("时间线草稿", text)
-        self.assertIn("正文摘录", text)
-        self.assertIn("半枚虎符和旧案缺页", text)
+        self.assertIn(first["text"], text)
 
     def test_project_timeline_draft_uses_auto_detected_characters(self):
         first = _new_chapter(0)
@@ -8679,8 +9212,10 @@ class NovelLongFormContextTests(unittest.TestCase):
             project,
             {"fact_ids": ["AF-0001"], "_restrict_facts": True, "_compact_facts": True},
         )
-        self.assertIn("同主题既有证据细节", sections["活跃连续性事实"])
-        self.assertIn("衣物材质不属于已知现代生产体系", sections["活跃连续性事实"])
+        facts = json.loads(sections["活跃连续性事实"])
+        self.assertEqual(facts["active_facts"], [active])
+        self.assertIn("衣物材质不属于已知现代生产体系", active["continuity_details"][0]["fact"])
+        self.assertEqual(facts["fact_history"][0]["id"], active["id"])
 
     def test_legacy_fact_history_restores_prior_details_in_active_context(self):
         chapter = _new_chapter(1)
@@ -8708,10 +9243,9 @@ class NovelLongFormContextTests(unittest.TestCase):
             {"fact_ids": ["AF-0001"], "_restrict_facts": True, "_compact_facts": True},
         )
 
-        self.assertIn("病人身份数据库无记录", sections["活跃连续性事实"])
-        self.assertIn("同主题既有证据细节", sections["活跃连续性事实"])
-        self.assertIn("四类身份数据库全空", sections["活跃连续性事实"])
-        self.assertIn("衣物材质不属于已知现代生产体系", sections["活跃连续性事实"])
+        facts = json.loads(sections["活跃连续性事实"])
+        self.assertEqual(facts["active_facts"], project["long_form_memory"]["active_facts"])
+        self.assertEqual(facts["fact_history"], project["long_form_memory"]["fact_history"])
 
     def test_outline_named_lore_gets_runtime_review_outcome_before_validation(self):
         chapter = _new_chapter(0)

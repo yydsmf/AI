@@ -1528,9 +1528,7 @@ def _validate_stage_batch_events(stage, stage_index, spec):
         )
 
     if problems:
-        detail = "；".join(problems[:4])
-        if len(problems) > 4:
-            detail += f"；另有{len(problems) - 4}处问题"
+        detail = "；".join(problems)
         raise ValueError(
             f"第{stage_index + 1}阶段返回内容不完整：{detail}。"
             "本次未保存当前阶段，请重新生成。"
@@ -7640,7 +7638,7 @@ class NovelCreationWizardDialog(QDialog):
                 note,
             )
         if errors and strict:
-            raise ValueError("阶段规划返回了不属于当前伏笔阶段的章位：" + "；".join(errors[:6]))
+            raise ValueError("阶段规划返回了不属于当前伏笔阶段的章位：" + "；".join(errors))
         return schedule, errors
 
     def _sync_stage_generation_state(self, result):
@@ -8506,7 +8504,7 @@ class NovelCreationWizardDialog(QDialog):
             stage_count = _expected_stage_count(self.target_words_spin.value())
             return (
                 "伏笔阶段位置无效或超出本书阶段范围："
-                + "、".join(stage_shortfalls[:12])
+                + "、".join(stage_shortfalls)
                 + f"。本书只有第1至第{stage_count}阶段，请重新生成故事底盘。"
             )
         scale_shortfalls = _creation_scale_shortfalls(
@@ -9012,7 +9010,7 @@ class NovelCreationWizardDialog(QDialog):
                             str(indices) for indices in valid_climax_indices
                         ) or "当前节点数下不存在有效索引"
                         beat_outline = "；".join(
-                            f"{beat_index}. {_as_text(beat)[:80]}"
+                            f"{beat_index}. {_as_text(beat)}"
                             for beat_index, beat in enumerate(
                                 item.get("key_beats", []), 1
                             )
@@ -9362,7 +9360,7 @@ class NovelCreationWizardDialog(QDialog):
         if schedule_errors or current_missing:
             endpoint_warnings.append({
                 "stage_index": stage_index,
-                "errors": list(schedule_errors[:8]),
+                "errors": list(schedule_errors),
                 "missing": [
                     {
                         "code": item.get("code"),
@@ -9493,7 +9491,7 @@ class NovelCreationWizardDialog(QDialog):
         if schedule_errors:
             raise ValueError(
                 "伏笔定位补充结果与第二步阶段位置不一致："
-                + "；".join(schedule_errors[:6])
+                + "；".join(schedule_errors)
                 + "。本次未保存。"
             )
 
@@ -9920,7 +9918,7 @@ class NovelCreationWizardDialog(QDialog):
             if _schedule_errors:
                 raise ValueError(
                     "阶段规划中的伏笔章位与第二步底盘不一致："
-                    + "；".join(_schedule_errors[:6])
+                    + "；".join(_schedule_errors)
                     + "。请重新生成对应阶段。"
                 )
             normalized["foreshadow_schedule"] = canonical_schedule
@@ -9944,7 +9942,7 @@ class NovelCreationWizardDialog(QDialog):
                 ]
                 raise ValueError(
                     "阶段规划没有为全部伏笔确定具体章位："
-                    + "、".join(missing_labels[:12])
+                    + "、".join(missing_labels)
                     + "。请重新生成阶段规划。"
                 )
         self.step_results[step] = normalized

@@ -1241,7 +1241,7 @@ def _mainline_pressure_memory_guidance(project, chapter_index):
     )
 
 
-def _normalize_creative_intent_contract(value):
+def _normalize_creative_intent_contract(value, *, model_output=False):
     """Normalize the user-confirmed story priority used by planning only."""
     if not isinstance(value, dict):
         return {}
@@ -1281,7 +1281,7 @@ def _normalize_creative_intent_contract(value):
             break
     supporting_lines = _normalize_name_list(supporting_value)
     if supporting_lines:
-        result["supporting_lines"] = supporting_lines[:16]
+        result["supporting_lines"] = supporting_lines[:16] if model_output else supporting_lines
 
     pressure_curve = _normalize_mainline_pressure_curve(
         value.get("mainline_pressure_curve", value.get("pressure_curve", {}))
@@ -1498,7 +1498,7 @@ def _default_project():
     }
 
 
-def _normalize_narrative_strategy_profile(value):
+def _normalize_narrative_strategy_profile(value, *, model_output=False):
     if not isinstance(value, dict):
         return {}
     text_fields = (
@@ -1526,7 +1526,7 @@ def _normalize_narrative_strategy_profile(value):
     for key in list_fields:
         items = _normalize_name_list(value.get(key, []))
         if items:
-            result[key] = items[:24]
+            result[key] = items[:24] if model_output else items
     version = str(value.get("version", "") or "").strip()
     if version:
         result["version"] = version
@@ -1642,7 +1642,7 @@ def _normalize_terminal_closure_plan(value):
     return result
 
 
-def _normalize_terminal_contract(value):
+def _normalize_terminal_contract(value, *, model_output=False):
     """Normalize the result obligations shared by planning and prose stages."""
     if not isinstance(value, dict):
         return {}
@@ -1662,7 +1662,7 @@ def _normalize_terminal_contract(value):
     ):
         items = _normalize_name_list(value.get(key, []))
         if items:
-            result[key] = items[:24]
+            result[key] = items[:24] if model_output else items
     # Older projects may still contain a per-chapter role list.  Do not carry
     # it into the active contract: assigning one fixed role to each of the
     # final five chapters creates a reusable ending template and makes the
@@ -1686,7 +1686,7 @@ def _merge_terminal_contracts(*values):
     return _normalize_terminal_contract(merged)
 
 
-def _normalize_structured_stage_plan(value):
+def _normalize_structured_stage_plan(value, *, model_output=False):
     """Keep the wizard's ordered event graph available to chapter planning."""
     if not isinstance(value, list):
         return []
@@ -1726,7 +1726,7 @@ def _normalize_structured_stage_plan(value):
         ):
             values = _normalize_name_list(stage.get(key, []))
             if values:
-                row[key] = values[:60]
+                row[key] = values[:60] if model_output else values
         for key in ("entry_state", "exit_state"):
             state = stage.get(key, {})
             if isinstance(state, dict):
@@ -1736,7 +1736,9 @@ def _normalize_structured_stage_plan(value):
         )
         if closure_plan:
             row["closure_plan"] = closure_plan
-        terminal_contract = _normalize_terminal_contract(stage.get("terminal_contract", {}))
+        terminal_contract = _normalize_terminal_contract(
+            stage.get("terminal_contract", {}), model_output=model_output
+        )
         if terminal_contract:
             row["terminal_contract"] = terminal_contract
         events = []
@@ -1749,11 +1751,14 @@ def _normalize_structured_stage_plan(value):
                     int(item) for item in event.get("allowed_chapters", [])[:2]
                     if str(item).strip().isdigit()
                 ],
-                "references": _normalize_name_list(event.get("references", []))[:30],
-                "preconditions": _normalize_name_list(event.get("preconditions", []))[:30],
+                "references": _normalize_name_list(event.get("references", [])),
+                "preconditions": _normalize_name_list(event.get("preconditions", [])),
                 "event": str(event.get("event", "") or "").strip(),
                 "result": str(event.get("result", "") or "").strip(),
             }
+            if model_output:
+                for key in ("references", "preconditions"):
+                    event_row[key] = event_row[key][:30]
             delta = event.get("state_delta", {})
             if isinstance(delta, dict):
                 event_row["state_delta"] = deepcopy(delta)
@@ -1769,7 +1774,8 @@ def _normalize_structured_stage_plan(value):
     return stages
 
 
-def _normalize_chapter_plan_foundation(value):
+def _normalize_chapter_plan_foundation(value, *, model_output=False):
+    """Apply response limits only on initial parsing, never on saved planning inputs."""
     if not isinstance(value, dict):
         return {}
     result = {}
@@ -1815,13 +1821,19 @@ def _normalize_chapter_plan_foundation(value):
         result["core_motive"] = result["core_mainline"]
     if not result.get("core_mainline") and result.get("core_motive"):
         result["core_mainline"] = result["core_motive"]
-    profile = _normalize_narrative_strategy_profile(value.get("narrative_strategy_profile", {}))
+    profile = _normalize_narrative_strategy_profile(
+        value.get("narrative_strategy_profile", {}), model_output=model_output
+    )
     if profile:
         result["narrative_strategy_profile"] = profile
-    contract = _normalize_creative_intent_contract(value.get("creative_intent_contract", {}))
+    contract = _normalize_creative_intent_contract(
+        value.get("creative_intent_contract", {}), model_output=model_output
+    )
     if contract:
         result["creative_intent_contract"] = contract
-    terminal_contract = _normalize_terminal_contract(value.get("terminal_contract", {}))
+    terminal_contract = _normalize_terminal_contract(
+        value.get("terminal_contract", {}), model_output=model_output
+    )
     if terminal_contract:
         result["terminal_contract"] = terminal_contract
     book_contract = value.get("book_contract", {})
@@ -1833,11 +1845,11 @@ def _normalize_chapter_plan_foundation(value):
         ):
             items = _normalize_name_list(book_contract.get(key, []))
             if items:
-                normalized_contract[key] = items[:80]
+                normalized_contract[key] = items[:80] if model_output else items
         if normalized_contract:
             result["book_contract"] = normalized_contract
     structured_stages = _normalize_structured_stage_plan(
-        value.get("structured_stages", value.get("stage_plan", []))
+        value.get("structured_stages", value.get("stage_plan", [])), model_output=model_output
     )
     if structured_stages:
         result["structured_stages"] = structured_stages
@@ -1960,70 +1972,6 @@ def _normalize_long_form_memory(value):
     return base
 
 
-def _fact_with_continuity_context(item):
-    if not isinstance(item, dict):
-        return ""
-    fact = str(item.get("fact", "") or "").strip()
-    details = item.get("continuity_details", [])
-    details = details if isinstance(details, list) else []
-    detail_texts = []
-    seen = {_compact_text(fact)} if fact else set()
-    for detail in details:
-        text = str(
-            detail.get("fact", "") if isinstance(detail, dict) else detail
-            or ""
-        ).strip()
-        compact = _compact_text(text)
-        if not compact or compact in seen:
-            continue
-        seen.add(compact)
-        detail_texts.append(text)
-    if not detail_texts:
-        return fact
-    retained = "；".join(detail_texts)
-    if not retained:
-        return fact
-    return (
-        f"{fact}｜同主题既有证据细节（仅用于继承；与当前状态冲突时以当前事实为准）："
-        f"{retained}"
-    )
-
-
-def _fact_with_memory_history_context(item, memory):
-    if not isinstance(item, dict):
-        return ""
-    item_id = str(item.get("id", "") or "").strip()
-    enriched = deepcopy(item)
-    details = (
-        deepcopy(enriched.get("continuity_details", []))
-        if isinstance(enriched.get("continuity_details"), list) else []
-    )
-    if item_id and isinstance(memory, dict):
-        for historical in reversed(memory.get("fact_history", [])):
-            if not isinstance(historical, dict):
-                continue
-            if str(historical.get("id", "") or "").strip() != item_id:
-                continue
-            fact = str(historical.get("fact", "") or "").strip()
-            if not fact:
-                continue
-            details.append({
-                "fact": fact,
-                "source_chapter_index": int(
-                    historical.get(
-                        "evidence_chapter_index",
-                        historical.get("source_chapter_index", 0),
-                    ) or 0
-                ),
-                "evidence": str(
-                    historical.get("evidence", historical.get("history_evidence", ""))
-                    or ""
-                ).strip(),
-            })
-    enriched["continuity_details"] = details
-    return _fact_with_continuity_context(enriched)
-
-
 _PRIVATE_PROJECT_NOTE_KEYS = {
     "imported_framework_analysis",
     "draft_note",
@@ -2049,7 +1997,7 @@ _PRIVATE_FORESHADOW_NOTE_COLLECTION_KEYS = {
 }
 
 
-def _normalize_framework_analysis(value, source_text=""):
+def _normalize_framework_analysis(value, source_text="", *, model_output=False):
     """Persist an AI decision; code checks schema/provenance, not story adequacy."""
     if not isinstance(value, dict) or not value:
         return {}
@@ -2068,7 +2016,9 @@ def _normalize_framework_analysis(value, source_text=""):
             number = 0
         if number > 0:
             parameters[key] = number
-    foundation = _normalize_chapter_plan_foundation(value.get("foundation", {}))
+    foundation = _normalize_chapter_plan_foundation(
+        value.get("foundation", {}), model_output=model_output
+    )
     # The compact import classifier is allowed to omit repeated numeric
     # fields because ``planning_parameters`` is the canonical small payload.
     # Keep the persisted foundation internally consistent so later UI/state
@@ -3334,8 +3284,8 @@ def _normalize_project(data):
     return base
 
 
-def _volume_handoff_record(item, fields, field_limit=None):
-    """Project selected handoff fields, preserving established entity caps."""
+def _volume_handoff_record(item, fields):
+    """Keep each selected field intact for both handoff and local enrichment."""
     item = item if isinstance(item, dict) else {}
     result = {}
     for key in fields:
@@ -3354,8 +3304,6 @@ def _volume_handoff_record(item, fields, field_limit=None):
                 result[key] = deepcopy(value)
             continue
         text = str(value or "").strip()
-        if field_limit is not None:
-            text = _clip_context_text(text, field_limit, preserve_lines=True).strip()
         if text:
             result[key] = text
     return result
@@ -3573,7 +3521,6 @@ def _build_volume_handoff_source(project):
         _volume_handoff_record(
             item,
             ("name", "role", "goal", "secret", "personality", "voice", "notes"),
-            field_limit=180,
         )
         for item in project.get("characters", []) if isinstance(item, dict) and str(item.get("name", "") or "").strip()
     ]
@@ -3581,7 +3528,6 @@ def _build_volume_handoff_source(project):
         _volume_handoff_record(
             item,
             ("name", "type", "description", "story_known"),
-            field_limit=180,
         )
         for item in project.get("lore", []) if isinstance(item, dict) and str(item.get("name", "") or "").strip()
     ]
@@ -3597,7 +3543,7 @@ def _build_volume_handoff_source(project):
     for item in raw_foreshadows:
         if not isinstance(item, dict) or not str(item.get("name", "") or "").strip():
             continue
-        record = _volume_handoff_record(item, foreshadow_fields, field_limit=220)
+        record = _volume_handoff_record(item, foreshadow_fields)
         status = _infer_foreshadow_status(record, preserve_manual=False) or str(record.get("status", "") or "").strip()
         record["status"] = status
         if status == "已回收":
@@ -3706,7 +3652,6 @@ def _build_volume_handoff_record_catalog(project):
         _volume_handoff_record(
             item,
             ("id", "name", "role", "goal", "secret", "personality", "voice", "notes"),
-            field_limit=1800,
         )
         for item in project.get("characters", [])
         if isinstance(item, dict) and str(item.get("name", "") or "").strip()
@@ -3715,7 +3660,6 @@ def _build_volume_handoff_record_catalog(project):
         _volume_handoff_record(
             item,
             ("id", "name", "type", "description", "story_known"),
-            field_limit=1800,
         )
         for item in project.get("lore", [])
         if isinstance(item, dict) and str(item.get("name", "") or "").strip()
@@ -3730,7 +3674,6 @@ def _build_volume_handoff_record_catalog(project):
                 "id", "code", "name", "status", "setup_chapter", "payoff_chapter",
                 "description", "revealed", "remaining_secret",
             ),
-            field_limit=1800,
         )
         record["status"] = _infer_foreshadow_status(record, preserve_manual=False)
         foreshadows.append(record)
@@ -4529,7 +4472,7 @@ def _record_alias_keys(item, name_key="name"):
     }
 
 
-def _prioritize_named_records(records, context_text, linked_names=None, name_key="name", limit=24, score_func=None, min_score=1):
+def _prioritize_named_records(records, context_text, linked_names=None, name_key="name", score_func=None, min_score=1):
     records = records if isinstance(records, list) else []
     linked_keys = {_compact_text(name) for name in _normalize_name_list(linked_names or [])}
     ranked = []
@@ -4554,9 +4497,7 @@ def _prioritize_named_records(records, context_text, linked_names=None, name_key
             continue
         ranked.append((-score, index, item))
     ranked.sort()
-    if limit is None or int(limit or 0) <= 0:
-        return [item for _score, _index, item in ranked]
-    return [item for _score, _index, item in ranked[: int(limit or 0)]]
+    return [item for _score, _index, item in ranked]
 
 
 def _infer_linked_character_names(project, chapter, extra_text=""):
@@ -6840,7 +6781,7 @@ _VOLUME_HANDOFF_OUTLINE_DROP_LABELS = (
 )
 
 
-def _strip_volume_handoff_outline_metadata(value):
+def _strip_volume_handoff_outline_metadata(value, *, keep_legacy_draft_fields=False):
     """Keep chapter-story prose while dropping planning-only outline labels."""
     text = str(value or "").strip()
     if not text:
@@ -6864,6 +6805,10 @@ def _strip_volume_handoff_outline_metadata(value):
             ),
             "",
         )
+        if keep_legacy_draft_fields and label in {"结尾钩子", "禁止/边界"}:
+            lines.append(stripped)
+            skip_list = False
+            continue
         if label:
             separator_match = re.search(r"[:：]", stripped)
             tail = stripped[separator_match.end():].strip() if separator_match else ""
@@ -7155,7 +7100,7 @@ def _open_foreshadow_queue_score(item, index, current_order=None):
     return score, index
 
 
-def _open_foreshadow_line(item, index, route_style="route", desc_limit=160, include_desc=True):
+def _open_foreshadow_line(item, index, route_style="route", include_desc=True):
     item = item if isinstance(item, dict) else {}
     name = str(item.get("name", "") or "").strip() or f"伏笔 {index}"
     code = _normalize_foreshadow_code(item.get("code", ""))
@@ -7164,7 +7109,7 @@ def _open_foreshadow_line(item, index, route_style="route", desc_limit=160, incl
     setup = str(item.get("setup_chapter", "") or "").strip()
     payoff = str(item.get("payoff_chapter", "") or "").strip()
     desc = _stable_foreshadow_description_context(item.get("description", ""))
-    desc_text = _clip_complete_text(desc, desc_limit) if include_desc else ""
+    desc_text = desc if include_desc else ""
     if route_style == "fields":
         return f"- {head}｜{status}｜埋设：{setup}｜回收：{payoff}" + (f"｜{desc_text}" if desc_text else "")
     route = " -> ".join(x for x in (setup, payoff) if x) or "未填写章节"
@@ -7347,10 +7292,101 @@ def _planned_foreshadow_ids(project, chapter_index, chapter_title=""):
     return result
 
 
+def _resolve_fact_selection(memory, selection, chapter_index=None):
+    """Follow recorded replacements only. Historical IDs are never review targets."""
+    requested = selection.get("fact_ids")
+    if not isinstance(requested, list) or not requested or not isinstance(memory, dict):
+        return selection
+    active_rows = memory.get("active_facts") or []
+    history_rows = memory.get("fact_history") or []
+    active = {str(row.get("id") or "").strip() for row in active_rows if isinstance(row, dict)}
+    requested = _long_form_ref_values(requested)
+    if all(ref in active for ref in requested):
+        return selection
+    successors = {}
+    retired = set()
+    for row in (*history_rows, *active_rows):
+        if not isinstance(row, dict):
+            continue
+        if chapter_index is not None and not _history_visible_before_chapter(row, chapter_index):
+            continue
+        ref = str(row.get("id") or "").strip()
+        if not ref:
+            continue
+        if row.get("status") == "retired":
+            retired.add(ref)
+        for source, target in ((ref, row.get("replacement_fact_id")),
+                               (row.get("supersedes_fact_id"), ref)):
+            source, target = str(source or "").strip(), str(target or "").strip()
+            if source and target:
+                successors.setdefault(source, set()).add(target)
+
+    resolved = []
+    history = set(selection.get("_fact_history_ids", []))
+    unresolved = []
+    for original in requested:
+        ref = original
+        seen = set()
+        while ref not in active:
+            history.add(ref)
+            if ref in retired:
+                break
+            targets = successors.get(ref, set())
+            if ref in seen or len(targets) != 1:
+                if original.startswith("AF-"):
+                    unresolved.append(original)
+                break
+            seen.add(ref)
+            ref = next(iter(targets))
+        else:
+            if ref not in resolved:
+                resolved.append(ref)
+    if unresolved:
+        logging.getLogger(__name__).warning(
+            "[Memory Selection] unresolved fact IDs at chapter index %s: %s", chapter_index, unresolved
+        )
+    return {**selection, "fact_ids": resolved, "_fact_history_ids": sorted(history)}
+
+
+def _chapter_fact_selection(project, chapter_index, selection):
+    memory = project.get("long_form_memory") or project.get("long_form") or {}
+    if not isinstance(memory, dict):
+        return selection
+    chapters = project.get("chapters") or []
+    # Legacy handoffs may lack the field altogether. Reconstruct the committed
+    # predecessor's explicit references, never override an intentional [].
+    if (selection.get("fact_ids") is None and 0 < chapter_index <= len(chapters)
+            and isinstance(chapters[chapter_index - 1], dict)):
+        previous = chapters[chapter_index - 1]
+        if previous.get("memory_sync_status") == "complete":
+            refs = []
+            records = [previous.get("state_reconciliation")]
+            records.extend(event.get("storage") for event in previous.get("long_term_events") or []
+                           if isinstance(event, dict))
+            for record in records:
+                if isinstance(record, dict) and isinstance(record.get("fact_ids"), list):
+                    refs.extend(record["fact_ids"])
+            for item in memory.get("active_facts") or []:
+                if not isinstance(item, dict):
+                    continue
+                evidence_id = item.get("evidence_chapter_id") or item.get("updated_chapter_id")
+                evidence_index = item.get("evidence_chapter_index") or item.get("updated_chapter_index")
+                if not evidence_id and not evidence_index:
+                    evidence_id = item.get("source_chapter_id")
+                    evidence_index = item.get("source_chapter_index")
+                if (evidence_id and evidence_id == previous.get("id")) or (
+                        not evidence_id and str(evidence_index) == str(chapter_index)):
+                    refs.append(item.get("id"))
+            refs = _long_form_ref_values(refs)
+            if refs:
+                selection = {**selection, "fact_ids": refs}
+    return _resolve_fact_selection(memory, selection, chapter_index)
+
+
 def _active_foreshadow_selection(
     project, chapter_index, selection=None, extra_foreshadow_ids=None
 ):
-    """Build current-chapter foreshadow context without legacy handoff data."""
+    """Resolve the in-memory chapter selection and rebuild its foreshadow route."""
     project = project if isinstance(project, dict) else {}
     effective = deepcopy(selection) if isinstance(selection, dict) else {}
     effective.pop("foreshadow_ids", None)
@@ -7386,7 +7422,7 @@ def _active_foreshadow_selection(
     for item_id in route_ids + touched_ids:
         if item_id and item_id not in effective["foreshadow_ids"]:
             effective["foreshadow_ids"].append(item_id)
-    return effective, routes
+    return _chapter_fact_selection(project, chapter_index, effective), routes
 
 
 def _foreshadow_ids_from_update(project, update):
@@ -7510,6 +7546,7 @@ def _record_recent_context_map(
     limit_per_record=2,
     index_only=False,
     legacy_context_out=None,
+    lore_index=False,
 ):
     project = project if isinstance(project, dict) else {}
     chapters = project.get("chapters", [])
@@ -7542,6 +7579,8 @@ def _record_recent_context_map(
             # A title or short form alone cannot identify its bearer across scenes.
             distinct_aliases = [alias for alias in aliases if not _is_temporary_character_name(alias)
                                 and not _AMBIGUOUS_CHARACTER_TITLE.fullmatch(alias)]
+        elif lore_index:
+            key = str(record.get("id") or "").strip() or key
         alias_keys = {_compact_text(alias) for alias in aliases if _compact_text(alias)}
         lines = []
         matched_indices = []
@@ -7569,6 +7608,10 @@ def _record_recent_context_map(
                 matched_indices.append(index + 1)
             elif not ((alias_keys & linked_keys) or any(_name_in_text(alias, text) for alias in aliases)):
                 continue
+            if lore_index:
+                # Every occurred chapter is already rendered by _build_previous_inheritance_text.
+                matched_indices.append(index + 1)
+                continue
             line = _chapter_reference_line(
                 index + 1,
                 chap,
@@ -7582,7 +7625,7 @@ def _record_recent_context_map(
             else:
                 title = str(chap.get("title", "") or f"章节 {index + 1}").strip()
                 lines.append(f"第{index + 1}章 {title}｜出现/被提及")
-        if index_only and matched_indices:
+        if matched_indices:
             index_text = _format_chapter_index_ranges(matched_indices)
             if index_text:
                 out[key] = f"关联章节（含被提及）：{index_text}章"
@@ -7723,30 +7766,20 @@ def _chapter_reference_score(value, chapter_index, chapter_title):
     if not text:
         return 0
     title = _compact_text(chapter_title)
-    markers = []
-    has_explicit_title_marker = False
-    if title:
-        markers.append((title, 420))
-        title_prefix = re.match(r"^(第[一二三四五六七八九十百千万零〇\d]+[章节回卷部集场])", title)
-        if title_prefix:
-            markers.append((title_prefix.group(1), 380))
-            has_explicit_title_marker = True
-    if not has_explicit_title_marker:
-        number = chapter_index + 1
-        markers.extend(
-            (marker, 360)
-            for marker in (
-                f"第{number}章",
-                f"{number}章",
-                f"章节{number}",
-                f"第{number}节",
-                f"{number}节",
-            )
-        )
-    for marker, score in markers:
-        if marker and marker in text:
-            return score
-    return 0
+    title_prefix = re.match(r"^第([一二两三四五六七八九十百千万零〇\d]+)[章节回卷部集场]", title)
+    number = _chinese_numeral_to_int(title_prefix.group(1)) if title_prefix else chapter_index + 1
+    # A suffix such as 3章 in 第93章 must never authorize an early setup or payoff.
+    references = re.findall(
+        r"([一二两三四五六七八九十百千万零〇\d]+)[章节]|章节([一二两三四五六七八九十百千万零〇\d]+)",
+        text,
+    )
+    if references and not any(_chinese_numeral_to_int(a or b) == number for a, b in references):
+        return 0
+    if title and title in text:
+        return 420
+    if title_prefix and title_prefix.group(0) in text:
+        return 380
+    return 360 if references else 0
 
 
 _CONTINUITY_KEYWORDS = (
@@ -7885,6 +7918,13 @@ def _build_targeted_continuity_context(project, chapter_index, chapter_match_tex
     )
 
 
+def _archive_before_chapter(item, chapter_index):
+    try:
+        return int(item.get("end_chapter_index") or 0) <= chapter_index
+    except (TypeError, ValueError):
+        return False
+
+
 def _chapter_memory_view(project, chapter_index):
     """Return a read-only memory view with facts/state not yet known removed."""
     view = deepcopy(project if isinstance(project, dict) else {})
@@ -7928,6 +7968,10 @@ def _chapter_memory_view(project, chapter_index):
             copied["continuity_details"] = details
         facts.append(copied)
     memory["active_facts"] = facts
+    memory["fact_history"] = [
+        row for row in memory.get("fact_history", []) if isinstance(row, dict)
+        and _history_visible_before_chapter(row, current)
+    ]
     snapshot = memory.get("state_snapshot")
     if isinstance(snapshot, dict):
         try:
@@ -7940,11 +7984,7 @@ def _chapter_memory_view(project, chapter_index):
     for archive in memory.get("stage_archives", []) if isinstance(memory.get("stage_archives"), list) else []:
         if not isinstance(archive, dict):
             continue
-        try:
-            end_index = int(archive.get("end_chapter_index", 0) or 0)
-        except Exception:
-            end_index = 0
-        if not end_index or end_index <= current:
+        if _archive_before_chapter(archive, current):
             archives.append(archive)
     memory["stage_archives"] = archives
     runtime = memory.get("record_runtime")
@@ -8086,9 +8126,12 @@ def _style_centered_structure_bands(reference, target_chars=0):
 
 def _style_output_target_from_context(context):
     text = str(context or "")
-    match = re.search(r"本次新增正文(?:参考)?目标：\s*约?\s*(\d{1,7})\s*字", text)
+    match = re.search(r"本次新增正文(?:参考)?目标：\s*约?\s*(\d{1,7})\s*(?:字符|字)", text)
     if not match:
-        match = re.search(r"本章扩写字数：\s*(\d{2,7})\s*字", text)
+        match = re.search(
+            r"(?:本章扩写字数|本章正文目标长度)：\s*约?\s*(\d{2,7})\s*(?:字符|字)",
+            text,
+        )
     try:
         return max(0, int(match.group(1))) if match else 0
     except Exception:
@@ -8264,109 +8307,6 @@ def _style_paragraph_kind(paragraph):
     return "叙述"
 
 
-def _style_reference_blocks(style_reference, target_chars=900):
-    paragraphs = _style_text_structure(style_reference)["paragraphs"]
-    blocks = []
-    current = []
-    current_chars = 0
-    target = max(400, int(target_chars or 900))
-    for paragraph in paragraphs:
-        length = len(_compact_text(paragraph))
-        if current and current_chars >= target:
-            blocks.append("\n\n".join(current))
-            current = []
-            current_chars = 0
-        current.append(paragraph)
-        current_chars += length
-    if current:
-        blocks.append("\n\n".join(current))
-    return blocks
-
-
-def _select_style_reference_excerpts(style_reference, query_text="", limit=6000):
-    reference = str(style_reference or "").strip()
-    max_chars = max(1000, int(limit or 6000))
-    if len(reference) <= max_chars:
-        return reference
-    blocks = _style_reference_blocks(reference, 850)
-    if not blocks:
-        return reference[:max_chars]
-
-    def block_features(block):
-        structure = _style_text_structure(block)
-        compact = structure["text"]
-        paragraphs = structure["paragraphs"]
-        kinds = [_style_paragraph_kind(paragraph) for paragraph in paragraphs]
-        return {
-            "dialogue": structure["dialogue_paragraph_pct"],
-            "long": structure["long_paragraph_pct"],
-            "action": sum(kind == "动作" for kind in kinds) * 100 / max(1, len(kinds)),
-            "emotion": sum(kind == "情绪" for kind in kinds) * 100 / max(1, len(kinds)),
-            "exposition": sum(kind == "说明" for kind in kinds) * 100 / max(1, len(kinds)),
-            "chars": len(_compact_text(compact)),
-        }
-
-    features = [block_features(block) for block in blocks]
-    query = str(query_text or "")
-    requested = []
-    if re.search(r"对白|质问|争执|谈判|询问|开口|说道|回答", query):
-        requested.append("dialogue")
-    if re.search(r"冲突|战斗|追杀|逃|闯|救|杀|打|攻击|反杀", query):
-        requested.append("action")
-    if re.search(r"规则|设定|身份|身世|真相|解释|契约|神|债|制度", query):
-        requested.append("exposition")
-    if re.search(r"情绪|关系|回忆|悲|怒|怕|爱|绝望|希望|牵挂", query):
-        requested.append("emotion")
-
-    selected = {0, len(blocks) - 1}
-    priority = [0]
-    if len(blocks) > 1:
-        priority.append(len(blocks) - 1)
-    criteria = requested + ["long", "dialogue", "exposition", "action", "emotion"]
-    for criterion in criteria:
-        candidates = [index for index in range(len(blocks)) if index not in selected]
-        if not candidates:
-            break
-        chosen_index = max(candidates, key=lambda index: features[index].get(criterion, 0))
-        selected.add(chosen_index)
-        priority.append(chosen_index)
-
-    average_dialogue = sum(item["dialogue"] for item in features) / len(features)
-    average_long = sum(item["long"] for item in features) / len(features)
-    remaining = [index for index in range(len(blocks)) if index not in selected]
-    if remaining:
-        chosen_index = min(
-            remaining,
-            key=lambda index: abs(features[index]["dialogue"] - average_dialogue)
-            + abs(features[index]["long"] - average_long),
-        )
-        selected.add(chosen_index)
-        priority.append(chosen_index)
-
-    accepted = []
-    used = 0
-    for index in priority:
-        label = f"【代表片段｜原样本位置{index + 1}/{len(blocks)}】\n"
-        block = blocks[index].strip()
-        addition = len(label) + len(block) + 2
-        if accepted and used + addition > max_chars:
-            continue
-        if not accepted and addition > max_chars:
-            block = _clip_context_text(
-                block,
-                max(1, max_chars - len(label)),
-                keep_tail=False,
-                preserve_lines=True,
-            )
-            addition = len(label) + len(block)
-        accepted.append((index, block))
-        used += addition
-    chosen = [
-        f"【代表片段{number}｜原样本位置{index + 1}/{len(blocks)}】\n{block}"
-        for number, (index, block) in enumerate(sorted(accepted), 1)
-    ]
-    return "\n\n".join(chosen)[:max_chars]
-
 def _build_style_profile_request_context(style_reference):
     reference = str(style_reference or "").strip()
     numeric_profile = _build_style_reference_profile(reference, 0)
@@ -8465,12 +8405,16 @@ def _style_exact_source_excerpt(style_reference, excerpt):
     return ""
 
 
-def _normalize_style_cards(value, style_reference="", max_cards=12):
+def _normalize_style_cards(value, style_reference="", *, model_output=False):
     items = value if isinstance(value, list) else []
     cards = []
     seen_excerpts = set()
     used_ids = set()
-    limit = max(1, min(20, int(max_cards or 12)))
+
+    def field(item, key, output_limit):
+        text = str(item.get(key, "") or "").strip()
+        return text[:output_limit] if model_output else text
+
     for item in items:
         if not isinstance(item, dict):
             continue
@@ -8501,13 +8445,13 @@ def _normalize_style_cards(value, style_reference="", max_cards=12):
         cards.append({
             "id": card_id,
             "category": category,
-            "title": str(item.get("title", "") or category).strip()[:80] or category,
-            "use_when": str(item.get("use_when", "") or "").strip()[:500],
-            "avoid_when": str(item.get("avoid_when", "") or "").strip()[:500],
-            "voice_features": str(item.get("voice_features", "") or "").strip()[:800],
+            "title": field(item, "title", 80) or category,
+            "use_when": field(item, "use_when", 500),
+            "avoid_when": field(item, "avoid_when", 500),
+            "voice_features": field(item, "voice_features", 800),
             "source_excerpt": excerpt,
         })
-        if len(cards) >= limit:
+        if model_output and len(cards) >= 12:
             break
     return cards
 
@@ -8595,7 +8539,7 @@ def _parse_style_cards_result(value, style_reference):
             break
     if not isinstance(data, dict):
         return []
-    return _normalize_style_cards(data.get("cards", []), style_reference)
+    return _normalize_style_cards(data.get("cards", []), style_reference, model_output=True)
 
 
 def _build_style_cards_context(style_reference, combined_sheet="", persona=""):
@@ -8625,7 +8569,7 @@ def _build_style_cards_context(style_reference, combined_sheet="", persona=""):
     return "\n\n".join(part for part in parts if part)
 
 
-def _format_style_cards(cards, limit=6500):
+def _format_style_cards(cards):
     normalized = _normalize_style_cards(cards)
     parts = []
     for card in normalized:
@@ -9336,7 +9280,7 @@ def _style_recent_vocabulary_usage_text(
         "它不是禁词表，不设置单词使用上限、连续章节限制、冷却、轮换或最低使用数量。"
         "任何词在人物、语义和情绪最贴切时仍可自然使用；若某词近期密度明显高于完整样本，"
         "只在存在同样自然的作者原词或普通表达时优先减少重复，不能机械替换，也不能为降密度改坏人物口吻。"
-        "未列出的词只是最近这些章节没有出现，不代表必须补用。\n"
+        "这里只列近期相对密度靠前的词，未列出的词不代表必须补用。\n"
         + "\n".join(item[3] for item in selected)
     )
 
@@ -9377,7 +9321,7 @@ def _build_legacy_style_execution_context(
     mandatory_voice_contract = _mandatory_style_voice_contract(style_cards)
     narrative_mode_contract = _style_narrative_mode_contract(output_target)
     short_noun_limit = max(2, round(max(2000, output_target or 2000) / 1000))
-    cards_text = _format_style_cards(style_cards, limit=6500)
+    cards_text = _format_style_cards(style_cards)
     structure_contract = _style_execution_structure_contract(style_reference, original)
     native_vocabulary = _style_native_vocabulary_text(
         vocabulary_profile_text or profile_text,
@@ -9706,16 +9650,14 @@ def _chapter_mainline_focus(project, chapter_index, limit=None):
     return "\n".join(parts)
 
 
-def _entity_naming_guidance(project=None, limit=2600):
+def _entity_naming_guidance(project=None):
     """Keep natural aliases from creating unsupported entity relationships."""
     lines = [
         "【实体称谓与关系边界】",
         "资料中已有的简称可以自然使用，但简称不改变人物、人物集合、所属势力、联盟和婚约对象的实体类型。",
         "只有资料明确写出的家族、势力、联盟、隶属或联姻关系才能作为事实；遇到含义不清的简称，优先使用已有正式名称或人物集合称呼，不要自行补出新的关系。",
     ]
-    return _clip_context_text(
-        "\n".join(lines), max(800, int(limit or 2600)), preserve_lines=True
-    )
+    return "\n".join(lines)
 
 
 def _prose_scene_grounding_guidance(compact=False):
@@ -10365,7 +10307,7 @@ def _extract_prose_delivery_result(value, require_marker=False):
     }
 
 
-def _build_chapter_execution_hard_constraints(project, chapter_index):
+def _build_chapter_execution_hard_constraints(project, chapter_index, selection=None):
     """Expose selected continuity facts without turning them into a boundary checklist."""
     project = project if isinstance(project, dict) else {}
     chapters = project.get("chapters", []) if isinstance(project.get("chapters"), list) else []
@@ -10374,8 +10316,7 @@ def _build_chapter_execution_hard_constraints(project, chapter_index):
         if 0 <= chapter_index < len(chapters) and isinstance(chapters[chapter_index], dict)
         else {}
     )
-    memory = _normalize_long_form_memory(project.get("long_form_memory", {}))
-    selected = chapter.get("memory_selection", {}) if isinstance(chapter, dict) else {}
+    selected = selection if isinstance(selection, dict) else chapter.get("memory_selection", {})
     selected = selected if isinstance(selected, dict) else {}
     constraint_selection = deepcopy(selected)
     constraint_selection["_restrict_state"] = True
@@ -10393,19 +10334,9 @@ def _build_chapter_execution_hard_constraints(project, chapter_index):
         "上一章结尾的时间、地点、人物位置、身体状态、持有物和未完成动作必须自然承接，但不能复播已经发布的末句、动作或结论。",
         "提纲与已发生事实冲突时保留更具体、更新、更接近正文的记录；前两章已经完成的解释和冲突只继承结果，不重新演一遍。",
     ]
-    selected_facts = set(str(value or "").strip() for value in selected.get("fact_ids", []) if str(value or "").strip())
-    fact_lines = []
-    for item in memory.get("active_facts", []) if selected_facts else []:
-        if not isinstance(item, dict):
-            continue
-        item_id = str(item.get("id", "") or "").strip()
-        if selected_facts and item_id not in selected_facts:
-            continue
-        fact = _fact_with_memory_history_context(item, memory)
-        if fact:
-            fact_lines.append(f"- {item_id}｜{fact}")
-    if fact_lines:
-        lines.append("已选长期事实（只能按原确定性继承）：\n" + "\n".join(fact_lines))
+    if selected.get("fact_ids") or selected.get("_fact_history_ids"):
+        lines.append("已选长期事实及既有证据详见下方活跃连续性事实区，只能按原确定性继承。"
+                     "历史版本与当前状态冲突时以当前事实为准，已退役或被替代的事实不得恢复为现状。")
     for label, key, formatter in (
         ("当前人物状态", "character_states", lambda item: f"{item.get('name', '')}：{item.get('state', '')}"),
         ("当前关系状态", "relationship_states", lambda item: f"{'、'.join(_normalize_name_list(item.get('characters', [])))}：{item.get('state', '')}"),
@@ -10487,7 +10418,7 @@ def _build_style_reference_profile(style_reference, output_target=0, include_str
         "啊", "吧", "呢", "吗", "呀", "哦", "嗯", "喂", "嘿", "呵", "啧", "妈的", "卧槽",
         "怎么", "为什么", "凭什么", "不对", "等等", "算了",
     )
-    dialogue_particle_counts = ranked_terms(dialogue_particles, dialogue_compact, minimum=2, limit=10)
+    dialogue_particle_counts = ranked_terms(dialogue_particles, dialogue_compact, minimum=2)
 
     if not include_structure:
         language_lines = [
@@ -11108,39 +11039,37 @@ def _long_form_boundary_integrity(project, chapter_index, before_memory, after_m
     }
 
 
+def _history_visible_before_chapter(row, chapter_index):
+    for key in ("source_chapter_index", "evidence_chapter_index", "history_chapter_index",
+                "retired_chapter_index", "superseded_chapter_index", "revised_chapter_index"):
+        try:
+            if int(row.get(key) or 0) > chapter_index:
+                return False
+        except (TypeError, ValueError):
+            continue
+    return True
+
+
 def _long_form_memory_sections(project, selection=None):
     memory = _normalize_long_form_memory(
         (project if isinstance(project, dict) else {}).get("long_form_memory", {})
     )
-    selection = selection if isinstance(selection, dict) else {}
-    fact_ids = {str(item or "").strip() for item in selection.get("fact_ids", []) if str(item or "").strip()}
-    archive_ids = {str(item or "").strip() for item in selection.get("stage_archive_ids", []) if str(item or "").strip()}
+    selection = _resolve_fact_selection(memory, selection if isinstance(selection, dict) else {})
+    fact_ids = set(_long_form_ref_values(selection.get("fact_ids")))
+    archive_selection = selection.get("stage_archive_ids")
+    archive_ids = set(_normalize_name_list(archive_selection))
     active_facts = [item for item in memory.get("active_facts", []) if isinstance(item, (dict, str))]
 
-    active_fact_ids = {
-        str(item.get("id", "") or "").strip()
-        for item in active_facts
-        if isinstance(item, dict) and str(item.get("id", "") or "").strip()
-    }
-    invalid_fact_ids = fact_ids - active_fact_ids
-    # A selected fact set is safe to project only when every requested ID is
-    # still present.  A partially stale set is widened to all active facts so
-    # an old chapter selection cannot silently hide a newly revised fact.
-    restrict_selected_facts = bool(fact_ids) and not invalid_fact_ids
-    if invalid_fact_ids:
-        import logging
-        logging.getLogger(__name__).warning(
-            "[Memory Selection Safety] stale fact_ids detected; "
-            "projecting all active facts instead of silently dropping records: %s",
-            sorted(invalid_fact_ids),
-        )
+    restrict_selected_facts = isinstance(selection.get("fact_ids"), list) or bool(fact_ids)
     if restrict_selected_facts:
         active_facts = [
             item for item in active_facts
             if isinstance(item, dict) and str(item.get("id", "") or "").strip() in fact_ids
         ]
     archives = [item for item in memory.get("stage_archives", []) if isinstance(item, dict)]
-    if archive_ids or selection.get("_restrict_archives"):
+    # An explicit [] selects no archives. Legacy handoffs without this field
+    # still inherit the available history unless a repair scoped it explicitly.
+    if archive_selection == [] or archive_ids or selection.get("_restrict_archives"):
         archives = [item for item in archives if str(item.get("id", "") or "").strip() in archive_ids]
     snapshot = deepcopy(memory.get("state_snapshot", {}))
     if not isinstance(snapshot, dict):
@@ -11215,9 +11144,10 @@ def _long_form_memory_sections(project, selection=None):
         if isinstance(item, dict)
     ]
     if restrict_selected_facts:
+        history_ids = fact_ids.union(selection.get("_fact_history_ids", []))
         fact_history = [
             item for item in fact_history
-            if str(item.get("id", "") or "").strip() in fact_ids
+            if str(item.get("id", "") or "").strip() in history_ids
         ]
 
     active_facts_text = json.dumps(
@@ -11353,7 +11283,7 @@ def _long_form_record_reference_maps(project):
 
 
 _INTERNAL_PROSE_REFERENCE_RE = re.compile(
-    r"(?<![A-Za-z0-9])(?:C|L|F)\d{3,}(?![A-Za-z0-9])"
+    r"(?<![A-Za-z0-9_])(?<![A-Za-z0-9]-)(?:C|L|F)\d{3,}(?![A-Za-z0-9_]|-[A-Za-z0-9])"
 )
 _INTERNAL_PROSE_METADATA_REFERENCE_RE = re.compile(
     r"(?<![A-Za-z0-9_])(?:AF|NF|CF|NCF|TASK|NTASK|NOBJ|NC|NL|NT)"
@@ -11847,7 +11777,7 @@ def _chapter_outline_named_lore_refs(project, chapter_index):
     return result
 
 
-def _record_runtime_context(project, kind, item_id):
+def _record_runtime_context(project, kind, item_id, *, known_lines=None):
     memory = _normalize_long_form_memory(
         (project if isinstance(project, dict) else {}).get("long_form_memory", {})
     )
@@ -11856,8 +11786,18 @@ def _record_runtime_context(project, kind, item_id):
         return ""
     parts = []
     state = str(entry.get("state", "") or "").strip()
+    # Attach the role and chapter to the exact public line, never to a
+    # substring or a similar statement with different qualifications.
+    positions = {line.strip(): i for i, line in enumerate(known_lines or []) if line.strip()}
+
+    def append_record(label, text):
+        if text in positions:
+            known_lines[positions[text]] += f"（{label}）"
+        else:
+            parts.append(f"{label}：{text}")
+
     if state:
-        parts.append("当前动态：" + state)
+        append_record("当前动态", state)
     developments = entry.get("developments", [])
     if isinstance(developments, list):
         # Keep the complete selected runtime history. Final request sizing is
@@ -11871,7 +11811,7 @@ def _record_runtime_context(project, kind, item_id):
             else:
                 change_text = str(changes or "").strip()
             if change_text:
-                parts.append(f"第{item.get('chapter_index', '')}章变化：{change_text}")
+                append_record(f"第{item.get('chapter_index', '')}章变化", change_text)
     return "｜".join(parts)
 
 
@@ -11928,7 +11868,8 @@ def _build_long_form_record_identity_index(project):
 
 
 def _build_long_form_selection_index(
-    project, chapter_index, selection=None, include_fact_details=True
+    project, chapter_index, selection=None, include_fact_details=True, *,
+    separate_archives=False, archive_catalog=False,
 ):
     project = project if isinstance(project, dict) else {}
     chapters = project.get("chapters", []) if isinstance(project.get("chapters"), list) else []
@@ -11944,6 +11885,8 @@ def _build_long_form_selection_index(
             chapter_index,
             chapter_selection if isinstance(chapter_selection, dict) else {},
         )
+    else:
+        selection = _resolve_fact_selection(memory, selection, chapter_index)
     restrict_records = bool(selection.get("_restrict_records"))
     finalize_compact_index = bool(selection.get("_finalize_compact_index"))
     selected_record_id_lists = {
@@ -11998,14 +11941,13 @@ def _build_long_form_selection_index(
                 ) if part)
             elif kind == "lore":
                 story_layer = _record_story_layer_context(project, kind, item_id)
+                known_lines = str(item.get("story_known") or story_layer.get("story_known") or "").strip().splitlines()
+                runtime = _record_runtime_context(project, kind, item_id, known_lines=known_lines)
                 stable = "｜".join(part for part in (
                     str(item.get("name", "") or "").strip(),
                     str(item.get("type", "") or "").strip(),
-                    "已公开：" + str(
-                        item.get("story_known", "") or story_layer.get("story_known", "") or ""
-                    ).strip()
-                    if str(item.get("story_known", "") or story_layer.get("story_known", "")).strip() else "",
-                    _record_runtime_context(project, kind, item_id),
+                    "已公开：" + "\n".join(known_lines) if known_lines else "",
+                    runtime,
                 ) if part)
             else:
                 story_layer = _record_story_layer_context(project, kind, item_id)
@@ -12060,7 +12002,7 @@ def _build_long_form_selection_index(
         for item in memory.get("stage_archives", [])
         if isinstance(item, dict) and str(item.get("id", "") or "").strip()
     }
-    for item_id in selected_archive_id_list:
+    for item_id in (() if separate_archives else selected_archive_id_list):
         item = archive_by_id.get(item_id)
         if not isinstance(item, dict):
             continue
@@ -12118,13 +12060,15 @@ def _build_long_form_selection_index(
             ))
     archive_directory_rows = []
     for item in memory.get("stage_archives", []):
-        if isinstance(item, dict):
-            if selection.get("_restrict_archives") and str(item.get("id", "") or "").strip() not in selected_archive_ids:
+        ref = str(item.get("id") or "").strip()
+        if not archive_catalog and selection.get("_restrict_archives") and ref not in selected_archive_ids:
+            continue
+        span = f"第{item.get('start_chapter_index', '')}-{item.get('end_chapter_index', '')}章"
+        if archive_catalog:
+            if not _archive_before_chapter(item, chapter_index):
                 continue
-            archive_directory_rows.append((
-                str(item.get("id", "") or "").strip(),
-                f"第{item.get('start_chapter_index', '')}-{item.get('end_chapter_index', '')}章",
-            ))
+            span += "｜" + ("详见近期阶段档案" if ref in selected_archive_ids else str(item.get("summary") or ""))
+        archive_directory_rows.append((ref, span))
 
     header_text = "\n".join(header_lines)
     detail_text = "\n".join(detail_lines)
@@ -12159,6 +12103,9 @@ def _build_long_form_selection_index(
         f"未决任务{state_counts[4]}项。"
     )
     if finalize_compact_index:
+        archive_directory = _render_complete_compact_directory(
+            "", [("阶段档案", archive_directory_rows)]
+        ) if archive_catalog and archive_directory_rows else ""
         state_directory_text = _render_complete_compact_directory(
             state_directory_heading, state_directory_sections
         )
@@ -12168,7 +12115,7 @@ def _build_long_form_selection_index(
             separators=(",", ":"),
         )
         return "\n\n".join(
-            part for part in (fixed, state_directory_text, selected_state_text) if part
+            part for part in (fixed, archive_directory, state_directory_text, selected_state_text) if part
         )
     directory_heading = (
         "全量紧凑引用目录："
@@ -15023,6 +14970,126 @@ def _link_derived_object_event(project, payload, lore_id, object_key, source, fi
         matches[0].setdefault("object_keys", []).append(object_key)
 
 
+def _unambiguous_character_names(project, ids):
+    people = [p for p in project.get("characters") or [] if isinstance(p, dict)]
+    counts = Counter(alias for p in people for alias in set(_record_aliases(p)))
+    return {
+        p["id"]: name for p in people if p.get("id") in ids
+        for name in [str(p.get("name") or "").strip()]
+        if len(name) >= 2 and counts[name] == 1 and not _AMBIGUOUS_CHARACTER_TITLE.fullmatch(name)
+        and not _is_temporary_character_name(name)
+    }
+
+
+_DUTY_ACTION = re.compile(r"复测|复查|核验|鉴定|核对|交付|交接|送达|验收|宣读|公布|签发|移交|提交|汇报")
+_UNCERTAIN_DUTY = re.compile(r"未能|尚未|没有|失败|取消|待定|否认|并非|疑似|可能|假如|如果|是否|计划|拟于|预计|打算|[？?]")
+
+
+def _completed_duty_links(project, payload, final_text):
+    """Match a named actor to the same completed action in the event and prose."""
+    if not final_text or not isinstance(payload.get("long_term_events"), list):
+        return
+    refs = {_resolve_long_form_record_ref(project, "characters", ref): ref
+            for ref in _long_form_ref_values(payload.get("current_chapter_character_refs"))}
+    actors = _unambiguous_character_names(project, refs)
+    if not actors:
+        return
+    lines = str(final_text).splitlines()
+    for event in payload["long_term_events"]:
+        storage = event.get("storage") if isinstance(event, dict) else None
+        if not isinstance(storage, dict) or not isinstance(storage.get("character_refs"), list):
+            continue
+        evidence = str(event.get("evidence_quote") or event.get("evidence") or "").strip()
+        if len(evidence) < _EVIDENCE_MIN_LITERAL_CHARS or final_text.count(evidence) != 1:
+            continue
+        for clause in re.split(r"[。！；，\n]", str(event.get("event") or "")):
+            for actor_id, name in actors.items():
+                if not clause.startswith(name):
+                    continue
+                action = _DUTY_ACTION.match(re.sub(r"^(?:已|当众|公开|亲自|正式|完成)+", "", clause[len(name):]))
+                if not action or _UNCERTAIN_DUTY.search(clause):
+                    continue
+                verb = action.group()
+                pattern = re.compile(
+                    r"^(?:" + re.escape(name) + r"(?:(?:已完成|完成|已)" + verb
+                    + r"|(?:当众|公开|亲自|正式)*" + verb + r"(?:了|完毕|确认))"
+                    + r"[^，。！？；\n]*[，。！；]|“[^”]*" + verb + r"结果如下[。！]”" + re.escape(name) + r")"
+                )
+                matches = [m.group() for line in lines if (m := pattern.match(line.strip()))]
+                if len(matches) != 1 or _UNCERTAIN_DUTY.search(matches[0]):
+                    continue
+                yield actor_id, refs[actor_id], name, verb, matches[0], storage
+
+
+def _link_completed_duties(project, payload, final_text):
+    for actor_id, ref, _, _, _, storage in _completed_duty_links(project, payload, final_text):
+        refs = storage["character_refs"]
+        if not any(_resolve_long_form_record_ref(project, "characters", value) == actor_id for value in refs):
+            refs.append(ref)
+
+
+def _sync_completed_duties(project, memory, chapter, chapter_index, payload, final_text):
+    """Mirror an explicit completion note only for its own retired assignment."""
+    retired = payload.get("state_retirements") or {}
+    if not isinstance(retired, dict) or not retired.get("task_ids"):
+        return
+    snapshot = memory["state_snapshot"]
+    tasks = {row["id"]: str(row.get("task") or "") for row in snapshot.get("unresolved_tasks", [])
+             if isinstance(row, dict) and row.get("id") in retired["task_ids"]}
+    states = {row.get("character_id"): row for row in snapshot.get("character_states", []) if isinstance(row, dict)}
+    explicit = {_resolve_long_form_record_ref(project, "characters", ref)
+                for ref in _long_form_ref_values(retired.get("character_refs"))}
+    for row in payload["state_patch"].get("character_states", []):
+        if isinstance(row, dict):
+            explicit.add(_resolve_long_form_record_ref(project, "characters", row.get("ref") or row.get("character_id")))
+    for row in payload["record_updates"].get("characters", []):
+        if isinstance(row, dict):
+            explicit.add(_resolve_long_form_record_ref(project, "characters", row.get("ref") or row.get("id")))
+    notes = str(payload["state_reconciliation"].get("notes") or "")
+    links = list(_completed_duty_links(project, payload, final_text))
+    counts = Counter(link[0] for link in links)
+    for actor_id, _, name, verb, line, storage in links:
+        if actor_id in explicit or counts[actor_id] != 1 or actor_id not in states:
+            continue
+        duty = r"复测|复查" if verb in ("复测", "复查") else verb
+        task_action = duty + r"|监测" if verb in ("复测", "复查") else verb
+        matched = [key for key, text in tasks.items() if re.search(re.escape(name) + rf"[^，。；]*(?:{task_action})", text)]
+        if len(matched) != 1 or matched[0] not in storage.get("task_refs", []):
+            continue
+        runtime = memory["record_runtime"]["characters"].get(actor_id)
+        if not isinstance(runtime, dict):
+            continue
+        old_states = [str(row.get("state") or "") for row in (runtime, states[actor_id])]
+        assignment = re.compile(r"(?:负责|承担|受命|奉命|待办)(?=[^。；\n]*?(?:" + duty + "))")
+        if not all(len(assignment.findall(text)) == 1 and len(re.findall(duty, text)) == 1 for text in old_states):
+            continue
+        # Do not infer an outcome from a name or from the task retirement alone.
+        completions = [s for s in re.split(r"[。；，\n]", notes)
+                       if re.match(re.escape(name) + r"(?:已)?完成" + verb, s)]
+        if len(completions) != 1 or _UNCERTAIN_DUTY.search(completions[0]):
+            continue
+        change = f"{name}完成{verb}。"
+
+        def completed_state(text):
+            # Preserve concurrent responsibilities. Only mark a distinct assignment as past.
+            parts = re.split(r"([，。；\n])", text)
+            for i, part in enumerate(parts):
+                monitoring = verb in ("复测", "复查") and re.search(r"(?:负责|承担)(?:检查和)?(?:持续|现场)?监测$", part)
+                if not (monitoring or assignment.search(part) or re.search(rf"仍可随时(?:{duty})", part)):
+                    continue
+                if re.search(r"此前|曾经|不再|无需|不负责|兼任|同时负责|另需|并继续|仍须", part):
+                    return None
+                parts[i] = "此前" + re.sub(r"仍可随时", "可随时", part)
+            return "".join(parts).rstrip("。") + "。" + change
+
+        new_runtime, new_snapshot = map(completed_state, old_states)
+        if not new_runtime or not new_snapshot:
+            continue
+        states[actor_id]["state"] = new_snapshot
+        _append_record_runtime(memory, "characters", actor_id, chapter, chapter_index,
+                               new_runtime, [change], line)
+
+
 def _normalize_long_form_structural_refs(project, chapter_index, update, final_text=""):
     payload = _normalize_long_form_event_storage_refs(project, chapter_index, update)
     payload = _bind_first_seen_long_form_object_aliases(
@@ -15362,6 +15429,7 @@ def _normalize_long_form_structural_refs(project, chapter_index, update, final_t
             normalize_object_references(event["storage"], "object_keys")
     for lore_id, object_key, source in derived_objects:
         _link_derived_object_event(project, payload, lore_id, object_key, source, final_text)
+    _link_completed_duties(project, payload, final_text)
     return _normalize_long_form_runtime_review_refs(project, chapter_index, payload)
 
 
@@ -15942,6 +16010,7 @@ def _validate_long_form_memory_update(
     previous_chapter = chapters[chapter_index - 1] if chapter_index > 0 else {}
     missing_committed_handoff = (
         not selection_has_refs
+        and not isinstance(chapter_selection.get("fact_ids"), list)
         and isinstance(previous_chapter, dict)
         and str(previous_chapter.get("memory_sync_status", "") or "") == "complete"
         and int(previous_chapter.get("memory_revision", 0) or 0) > 0
@@ -16250,17 +16319,17 @@ def _validate_long_form_memory_update(
             if _compact_text(value) not in reviewable_object_keys
         )
         if unknown_reviewed_objects:
-            errors.append("状态生命周期复核引用未知物件：" + "、".join(unknown_reviewed_objects[:8]))
+            errors.append("状态生命周期复核引用未知物件：" + "、".join(unknown_reviewed_objects))
         unknown_reviewed_conflicts = sorted(
             reviewed["conflict_refs"] - existing_state_refs["conflict_ids"]
         )
         if unknown_reviewed_conflicts:
-            errors.append("状态生命周期复核引用未知冲突：" + "、".join(unknown_reviewed_conflicts[:8]))
+            errors.append("状态生命周期复核引用未知冲突：" + "、".join(unknown_reviewed_conflicts))
         unknown_reviewed_tasks = sorted(
             reviewed["task_refs"] - existing_state_refs["task_ids"]
         )
         if unknown_reviewed_tasks:
-            errors.append("状态生命周期复核引用未知任务：" + "、".join(unknown_reviewed_tasks[:8]))
+            errors.append("状态生命周期复核引用未知任务：" + "、".join(unknown_reviewed_tasks))
 
         selected_object_values = chapter_selection.get("object_keys", [])
         selected_object_values = selected_object_values if isinstance(selected_object_values, list) else []
@@ -16343,15 +16412,15 @@ def _validate_long_form_memory_update(
             if _compact_text(value) not in reviewed_object_compacts
         )
         if missing_objects:
-            errors.append("状态生命周期复核遗漏物件：" + "、".join(missing_objects[:12]))
+            errors.append("状态生命周期复核遗漏物件：" + "、".join(missing_objects))
         missing_conflicts = sorted(
             required_state_review["conflict_refs"] - reviewed["conflict_refs"]
         )
         if missing_conflicts:
-            errors.append("状态生命周期复核遗漏冲突：" + "、".join(missing_conflicts[:12]))
+            errors.append("状态生命周期复核遗漏冲突：" + "、".join(missing_conflicts))
         missing_tasks = sorted(required_state_review["task_refs"] - reviewed["task_refs"])
         if missing_tasks:
-            errors.append("状态生命周期复核遗漏任务：" + "、".join(missing_tasks[:12]))
+            errors.append("状态生命周期复核遗漏任务：" + "、".join(missing_tasks))
 
     fact_updates = payload.get("fact_updates", [])
     if not isinstance(fact_updates, list):
@@ -16449,7 +16518,7 @@ def _validate_long_form_memory_update(
         reviewed_ids = {str(value or "").strip() for value in reviewed_refs if str(value or "").strip()}
         unknown_reviewed = sorted(reviewed_ids - existing_fact_ids)
         if unknown_reviewed:
-            errors.append("事实生命周期复核引用未知ID：" + "、".join(unknown_reviewed[:8]))
+            errors.append("事实生命周期复核引用未知ID：" + "、".join(unknown_reviewed))
         required_selected_fact_ids = {
             str(value or "").strip()
             for value in chapter_selection.get("fact_ids", [])
@@ -16459,7 +16528,7 @@ def _validate_long_form_memory_update(
         required_review_ids.update(touched_existing_fact_ids)
         missing_reviewed = sorted(required_review_ids - reviewed_ids)
         if missing_reviewed:
-            errors.append("事实生命周期复核遗漏：" + "、".join(missing_reviewed[:12]))
+            errors.append("事实生命周期复核遗漏：" + "、".join(missing_reviewed))
 
     reference_maps = _long_form_record_reference_maps(project)
     temp_record_keys = {"characters": set(), "lore": set(), "foreshadows": set()}
@@ -16814,7 +16883,7 @@ def _validate_long_form_memory_update(
             checked_sets[key] = {str(value or "").strip() for value in values if str(value or "").strip()}
         unknown_checked_facts = checked_sets["fact_refs"] - (existing_fact_ids | temp_fact_keys)
         if unknown_checked_facts:
-            errors.append("state_reconciliation.fact_refs引用未知事实：" + "、".join(sorted(unknown_checked_facts)[:8]))
+            errors.append("state_reconciliation.fact_refs引用未知事实：" + "、".join(sorted(unknown_checked_facts)))
         for key, kind in (
             ("character_refs", "characters"),
             ("lore_refs", "lore"),
@@ -16822,18 +16891,18 @@ def _validate_long_form_memory_update(
         ):
             unknown = sorted(ref for ref in checked_sets[key] if not valid_record_ref(kind, ref))
             if unknown:
-                errors.append(f"state_reconciliation.{key}引用未知记录：" + "、".join(unknown[:8]))
+                errors.append(f"state_reconciliation.{key}引用未知记录：" + "、".join(unknown))
         unknown_objects = sorted(
             ref for ref in checked_sets["object_keys"] if _compact_text(ref) not in valid_object_keys
         )
         if unknown_objects:
-            errors.append("state_reconciliation.object_keys引用未知物件：" + "、".join(unknown_objects[:8]))
+            errors.append("state_reconciliation.object_keys引用未知物件：" + "、".join(unknown_objects))
         unknown_conflicts = checked_sets["conflict_refs"] - valid_conflict_refs
         if unknown_conflicts:
-            errors.append("state_reconciliation.conflict_refs引用未知冲突：" + "、".join(sorted(unknown_conflicts)[:8]))
+            errors.append("state_reconciliation.conflict_refs引用未知冲突：" + "、".join(sorted(unknown_conflicts)))
         unknown_tasks = checked_sets["task_refs"] - valid_task_refs
         if unknown_tasks:
-            errors.append("state_reconciliation.task_refs引用未知任务：" + "、".join(sorted(unknown_tasks)[:8]))
+            errors.append("state_reconciliation.task_refs引用未知任务：" + "、".join(sorted(unknown_tasks)))
         relationship_values = reconciliation.get("relationship_refs", [])
         if "relationship_refs" not in reconciliation:
             errors.append("state_reconciliation缺少relationship_refs")
@@ -16948,18 +17017,18 @@ def _validate_long_form_memory_update(
             if missing_review:
                 errors.append(
                     f"本章提纲或长期事件{label}运行态未复核："
-                    + "、".join(missing_review[:8])
+                    + "、".join(missing_review)
                 )
             invalid_unchanged = sorted(unchanged - reviewed)
             if invalid_unchanged:
-                errors.append(f"{label}运行态unchanged未进入reviewed：" + "、".join(invalid_unchanged[:8]))
+                errors.append(f"{label}运行态unchanged未进入reviewed：" + "、".join(invalid_unchanged))
             missing_outcome = sorted(
                 reviewed - changed_runtime_refs[kind] - unchanged
             )
             if missing_outcome:
                 errors.append(
                     f"{label}运行态复核没有更新或unchanged结论："
-                    + "、".join(missing_outcome[:8])
+                    + "、".join(missing_outcome)
                 )
             for value in reviewed:
                 if not valid_record_ref(kind, value):
@@ -16972,7 +17041,7 @@ def _validate_long_form_memory_update(
             if missing_checked:
                 errors.append(
                     f"state_reconciliation.{checked_key}遗漏提纲或长期事件引用："
-                    + "、".join(missing_checked[:8])
+                    + "、".join(missing_checked)
                 )
         required_character_refs.update(
             str(item.get("ref", item.get("character_id", "")) or "").strip()
@@ -17066,7 +17135,7 @@ def _validate_long_form_memory_update(
             if missing:
                 errors.append(
                     f"long_term_events.storage.{key}遗漏本章长期更新："
-                    + "、".join(missing[:10])
+                    + "、".join(missing)
                 )
         for key, required in (
             ("fact_refs", required_fact_refs),
@@ -17098,10 +17167,10 @@ def _validate_long_form_memory_update(
             else:
                 missing = sorted(required - checked)
             if missing:
-                errors.append(f"state_reconciliation.{key}遗漏：" + "、".join(missing[:10]))
+                errors.append(f"state_reconciliation.{key}遗漏：" + "、".join(missing))
         missing_relationships = sorted(required_relationships - checked_relationships)
         if missing_relationships:
-            errors.append("state_reconciliation.relationship_refs遗漏：" + "、".join(missing_relationships[:8]))
+            errors.append("state_reconciliation.relationship_refs遗漏：" + "、".join(missing_relationships))
 
     stage_boundary = (chapter_index + 1) % 10 == 0
     archive = payload.get("stage_archive")
@@ -17690,7 +17759,7 @@ def _chapter_logic_audit_validation_errors(final_text, audit, prior_evidence=())
         if len(_compact_text(earlier_quote)) < 4 or not (
             earlier_quote in body or any(earlier_quote in source for source in prior_evidence)
         ):
-            errors.append(f"logic_audit第{index}项earlier_quote须逐字引用本章正文或所给活跃事实的前章evidence，至少4字")
+            errors.append(f"logic_audit第{index}项earlier_quote须逐字引用本章正文、所给活跃事实的前章evidence或跨章核对原文，至少4字")
         if len(_compact_text(later_quote)) < 4 or later_quote not in body:
             errors.append(f"logic_audit第{index}项later_quote不是正文中4字以上逐字原文")
         if len(_compact_text(explanation)) < 6:
@@ -17909,6 +17978,8 @@ def _build_memory_repair_selection(
         chapter_index,
         current_selection if isinstance(current_selection, dict) else {},
     )
+    if current_selection.get("_fact_history_ids"):
+        selection["_fact_history_ids"] = current_selection["_fact_history_ids"]
     for key in (
         "character_ids", "lore_ids", "foreshadow_ids", "fact_ids", "stage_archive_ids",
         "object_keys", "conflict_ids", "task_ids",
@@ -18133,7 +18204,9 @@ def _memory_repair_reference_manifest(project, chapter_index, memory_update):
         and str(item.get("id", "") or "").strip() in existing_fact_records
     }
     chapter_selection = chapter.get("memory_selection", {})
-    chapter_selection = chapter_selection if isinstance(chapter_selection, dict) else {}
+    chapter_selection = _chapter_fact_selection(
+        project, chapter_index, chapter_selection if isinstance(chapter_selection, dict) else {}
+    )
     selected_fact_ids = {
         str(value or "").strip()
         for value in chapter_selection.get("fact_ids", [])
@@ -18733,7 +18806,7 @@ def _build_long_form_memory_repair_context(
         (
             "AI资料更新与下一章选择索引",
             _build_long_form_selection_index(
-                project, chapter_index, repair_selection, include_fact_details=False
+                project, chapter_index, repair_selection, include_fact_details=False, separate_archives=True
             ),
             40000,
             False,
@@ -18791,7 +18864,6 @@ def _build_long_form_memory_finalize_context(project, chapter_index, final_text)
         finalize_selection.update({
             "_restrict_records": True,
             "_restrict_facts": True,
-            "_restrict_archives": True,
             "_restrict_state": True,
             "_restrict_state_directory": True,
             "_compact_facts": True,
@@ -18801,6 +18873,16 @@ def _build_long_form_memory_finalize_context(project, chapter_index, final_text)
             "_finalize_compact_index": True,
             "_relationships_within_selection": True,
         })
+    # Archive summaries are for routing only. Selected originals occur once in
+    # their dedicated section, including when the previous handoff was empty.
+    memory = project.get("long_form_memory") or {}
+    visible_archives = [str(item.get("id") or "").strip() for item in memory.get("stage_archives", [])
+                        if isinstance(item, dict) and _archive_before_chapter(item, chapter_index)]
+    archive_refs = finalize_selection.get("stage_archive_ids", [] if has_scoped_selection else visible_archives)
+    finalize_selection["stage_archive_ids"] = [
+        ref for ref in _normalize_name_list(archive_refs)
+        if ref in visible_archives
+    ]
     selected_memory = _long_form_memory_sections(project, finalize_selection)
     contract = _long_form_update_contract_instructions(project, chapter_index, compact=True)
     stage_boundary = (chapter_index + 1) % 10 == 0
@@ -18831,13 +18913,17 @@ def _build_long_form_memory_finalize_context(project, chapter_index, final_text)
         "普通章和十章边界都只提交本章选择、触及、新增、修订或退出的状态。十章边界的其他全部状态由程序原样继承并核验哈希。"
         "章首已经存在且章末没有变化的伤势、能力、关系、位置、规则和限制，即使正文再次表现，也不得重复进入fact_updates、"
         "record_updates、state_patch或long_term_events；只把实际出场人物放入current_chapter_character_refs，并在必要的"
-        "unchanged复核项中确认。角色只完成一次检测、汇报、送达或普通执行动作，也不构成人物运行态更新。"
+        "unchanged复核项中确认。角色只完成一次检测、汇报、送达或普通执行动作，且未改变原有状态时，无需更新人物运行态。"
+        "若原快照或人物动态仍记载该人承担的职责，正文已完成或改变该职责，须同步更新该人的character_states和"
+        "record_updates.characters，保留其他有效状态。长期事件的storage.character_refs须列全实际执行关键行动的人物，"
+        "任务结束时把原任务ID同时写入对应事件的task_refs和state_retirements.task_ids。"
+        "影响后续的人物年龄、从业年限、相识时长及事件起算点须保留主体、原数值及约数、转述等限定。"
     )
     compact_target = (
         "本章不是十章边界。完整性优先，但只返回本章真正新增、改变、明确结束或被正文直接核对且后文必须继承的最小增量；"
         "不得为了接近上限填满数组。建议fact_updates 1-4项、long_term_events 1-3项、"
         "record_updates的人物与设定各0-3项、伏笔0-2项、state_patch各列表0-5项。"
-        "人物仅行动、说话或提供信息时只进入current_chapter_character_refs；对应核对索引由程序生成；"
+        "人物仅作普通行动、说话或提供信息且未参与长期事件时只进入current_chapter_character_refs；对应核对索引由程序生成；"
         "只有章末持续状态、公开层或关系确有变化才写record_updates或state_patch。"
         "相同语义不得同时拆成多条事实、事件和状态；可以交叉引用，但每个分区只承担自己的存储职责。"
         "stage_archive必须为null。目标JSON总长度不超过8000字；确有彼此独立且后文必须继承的关键变化时可以突破建议数量，但不得省略。"
@@ -18869,7 +18955,12 @@ def _build_long_form_memory_finalize_context(project, chapter_index, final_text)
             chapter_index,
             selection=finalize_selection,
             include_fact_details=False,
+            separate_archives=True,
+            archive_catalog=True,
         ),
+        ("下一章重启旧线时，按阶段档案目录和近期阶段档案选择需继承的真实编号，填写"
+         "next_chapter_memory.stage_archive_refs，无需继承时填[]。档案只供承接，不能作为本章正文证据。"
+         if visible_archives else ""),
     ) if part)
     source_sections = [
         ("任务", task, 3600, False),
@@ -18911,6 +19002,58 @@ def _build_long_form_memory_finalize_context(project, chapter_index, final_text)
     )
 
 
+_STORY_NUMBER = r"[零〇一二两三四五六七八九十百千万半\d]+(?:余|多|来|几)?"
+_BIOGRAPHICAL_NUMBER = re.compile(
+    rf"(?:行医|从医|从业|执业|任职|入职|入行|入门|执教|从教|习武|修行|从军|相识|认识|结婚|共事|拜师)"
+    rf"[^，。！？；\n]*?{_STORY_NUMBER}(?:年|载|个月)"
+)
+_SCENE_TIME = re.compile(
+    rf"{_STORY_NUMBER}(?:点(?:钟|半|整|[零一二三四五六七八九十\d]+分|左右|以前|以后)|分钟|小时|钟头|时辰|刻钟)"
+    rf"|(?:凌晨|早上|上午|中午|下午|傍晚|晚上|夜里|夜间|深夜|正好|已是|到了){_STORY_NUMBER}点"
+    r"|(?:[01]?\d|2[0-3])[:：][0-5]\d"
+)
+
+
+def _continuity_source_paragraphs(project, chapter_index, selection, *, already_visible=""):
+    """Keep the speaker and qualifications with each literal, committed source."""
+    chapters = project.get("chapters") or []
+    selected = set(_long_form_ref_values(selection.get("character_ids")))
+    names = _unambiguous_character_names(project, selected)
+    sources = []
+    for number, chapter in enumerate(chapters[:max(0, chapter_index)], 1):
+        if not isinstance(chapter, dict) or chapter.get("memory_sync_status") != "complete":
+            continue
+        relevant = names.keys() & _chapter_character_evidence_ids(chapter)
+        if not relevant and number != chapter_index:
+            continue
+        actors = "|".join(re.escape(names[key]) for key in sorted(relevant))
+        age = re.compile(rf"(?:{actors})(?:[，、：]|今年|当年|年仅|时年|刚满|才|已满|已经)*{_STORY_NUMBER}周?岁"
+                         rf"|{_STORY_NUMBER}周?岁的(?:{actors})") if actors else None
+        speaker = re.compile(rf"(?:{actors})(?:已经|曾经|已|自称|说自己|自述|当年|开始)*$"
+                             rf"|(?:^|[，。])(?:{actors})[^。！？：]*[：:]“(?:老夫|我|本人|在下)(?:已经|已)?$"
+                             rf"|(?:{actors})[^，。！？]*[，。][他她](?:已经|已)?$") if actors else None
+        for line in str(chapter.get("text") or "").splitlines():
+            paragraph = line.strip()
+            scene_time = number == chapter_index and _SCENE_TIME.search(paragraph)
+            if not scene_time and not (age and age.search(paragraph)) and not (
+                speaker and any(speaker.search(paragraph[:m.start()]) for m in _BIOGRAPHICAL_NUMBER.finditer(paragraph))
+            ):
+                continue
+            if paragraph not in already_visible:
+                sources.append((number, paragraph))
+    return sources
+
+
+def _continuity_source_text(sources):
+    if not sources:
+        return ""
+    return "\n".join([
+        "核对人物履历与时间先后。按原文辨认说话人、对象、约数和转述，不把旁人估时当成准确计时。"
+        "同一场景先核对起点、已用时间、后续步骤和时限，依据不足时避免新增精确时刻。",
+        *(f"第{number}章原文：{paragraph}" for number, paragraph in sources),
+    ])
+
+
 def _review_prior_evidence(chapters, chapter_index, selected_facts):
     """Only prior chapter text quoted in this request's active facts."""
     previous = {ch.get("id"): ch for ch in chapters[:chapter_index] if isinstance(ch, dict) and ch.get("id")}
@@ -18950,9 +19093,11 @@ def _build_chapter_prose_review_context(project, chapter_index, final_text, *, p
         selection if isinstance(selection, dict) else {},
     )
     selected_memory = _long_form_memory_sections(project, selection)
+    sources = _continuity_source_paragraphs(project, chapter_index, selection)
     if prior_evidence is not None:
         selected_facts = json.loads(selected_memory["活跃连续性事实"])["active_facts"]
         prior_evidence.extend(_review_prior_evidence(chapters, chapter_index, selected_facts))
+        prior_evidence.extend(quote for _, quote in sources if quote not in prior_evidence)
     task = (
         f"对第{chapter_index + 1}章《{chapter.get('title', '')}》进行一次独立的正文审读。"
         "审读覆盖全章语义、词义搭配、施事与动作对象、对白回应关系、局部逻辑和明确的正文元信息泄漏；"
@@ -18969,7 +19114,8 @@ def _build_chapter_prose_review_context(project, chapter_index, final_text, *, p
         '"replacement_text":"最小修复后的正文"}]}。'
         "logic_audit与prose_review必须明确返回checked:true；无问题时issues返回空数组，repair_patches没有必要时返回空数组。"
         f"logic_audit最多报告{CHAPTER_LOGIC_ISSUE_LIMIT}项有前后逐字证据的硬矛盾。每项硬矛盾必须在logic_repair_patches中有且仅有一个对应补丁；"
-        "优先从本章按先后顺序逐字引用；跨章时earlier_quote只可引用相关连续性资料中active_facts的前章evidence原文，"
+        "优先从本章按先后顺序逐字引用。跨章时earlier_quote只可引用相关连续性资料中active_facts的前章evidence原文"
+        "或【跨章核对原文】中的正文原句。核对同一人物的履历数字和同场事件的时间顺序，区分估计与确切值，只有明确冲突才修补。"
         "不得引用提纲、事实概述或已被替代的历史。later_quote始终来自本章正文，跨章冲突只可修补本章later_quote所在位置。"
         "没有硬矛盾时logic_repair_patches必须为空数组，不得增加审计之外的问题。"
         "逻辑补丁只修复审计已确认的矛盾，不重新审稿，不扩写、删减或重组其他段落；每项只选择解除矛盾的最小连续原文范围，"
@@ -19026,6 +19172,8 @@ def _build_chapter_prose_review_context(project, chapter_index, final_text, *, p
             "正文审读规则与真实例句",
             "实体称谓与关系边界",
         }
+    if sources:
+        source_sections.insert(-1, ("跨章核对原文", _continuity_source_text(sources), None, False))
     return _assemble_bounded_long_form_context(
         source_sections,
         output_requirements,
@@ -21239,6 +21387,7 @@ def _apply_long_form_memory_update_unchecked(project, chapter_index, payload, up
         item for item in memory.get("fact_history", []) if isinstance(item, dict)
     ]
 
+    _sync_completed_duties(project, memory, chapter, chapter_index, payload, final_text)
     _merge_long_form_state_patch(
         project, memory, chapter, chapter_index,
         payload.get("state_patch", {}), payload.get("state_retirements", {}),
@@ -21465,7 +21614,7 @@ def _apply_long_form_memory_update_unchecked(project, chapter_index, payload, up
         # Foreshadows are intentionally excluded from durable next-chapter
         # selections. The current chapter route and explicit transaction refs
         # are assembled in memory when a context is built.
-        fact_values = next_memory.get("fact_refs", next_memory.get("fact_ids", []))
+        fact_values = next_memory.get("fact_refs", next_memory.get("fact_ids"))
         valid_fact_ids = {str(item.get("id", "") or "") for item in memory.get("active_facts", []) if isinstance(item, dict)}
         selection["fact_ids"] = []
         for ref in fact_values if isinstance(fact_values, list) else []:
@@ -21478,16 +21627,20 @@ def _apply_long_form_memory_update_unchecked(project, chapter_index, payload, up
         for item_id in event_selection_refs["fact_ids"]:
             if item_id in valid_fact_ids and item_id not in selection["fact_ids"]:
                 selection["fact_ids"].append(item_id)
-        archive_values = next_memory.get("stage_archive_refs", next_memory.get("stage_archive_ids", []))
+        if not isinstance(fact_values, list) and not selection["fact_ids"]:
+            selection.pop("fact_ids")
+        archive_values = next_memory.get("stage_archive_refs", next_memory.get("stage_archive_ids"))
         valid_archive_ids = {str(item.get("id", "") or "") for item in memory.get("stage_archives", []) if isinstance(item, dict)}
-        selection["stage_archive_ids"] = []
+        archive_ids = []
         for ref in archive_values if isinstance(archive_values, list) else []:
             item_id = str(ref or "") if str(ref or "") in valid_archive_ids else _resolve_long_form_temp_ref(temp_refs, "archives", ref)
-            if item_id and item_id not in selection["stage_archive_ids"]:
-                selection["stage_archive_ids"].append(item_id)
+            if item_id and item_id not in archive_ids:
+                archive_ids.append(item_id)
         current_archive_id = _resolve_long_form_temp_ref(temp_refs, "archives", "CURRENT_STAGE")
-        if current_archive_id and current_archive_id not in selection["stage_archive_ids"]:
-            selection["stage_archive_ids"].append(current_archive_id)
+        if current_archive_id and current_archive_id not in archive_ids:
+            archive_ids.append(current_archive_id)
+        if isinstance(archive_values, list) or archive_ids:
+            selection["stage_archive_ids"] = archive_ids
         active_state_refs = _long_form_existing_state_refs(project, memory)
         object_key_by_compact = active_state_refs["object_key_by_compact"]
         selection["object_keys"] = []
@@ -21572,22 +21725,29 @@ def _apply_long_form_memory_update_unchecked(project, chapter_index, payload, up
     return True
 
 
+def _long_form_update_hash(payload):
+    return hashlib.sha256(
+        json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+
+
 def _apply_long_form_memory_update(project, chapter_index, update, final_text=""):
     if not isinstance(project, dict) or not isinstance(update, dict) or not update:
         return False
     chapters = project.get("chapters", []) if isinstance(project.get("chapters"), list) else []
     if chapter_index < 0 or chapter_index >= len(chapters) or not isinstance(chapters[chapter_index], dict):
         return False
+    chapter = chapters[chapter_index]
+    # A committed delta can retire the very references needed to normalize it.
+    if chapter.get("memory_sync_status") == "complete" and chapter.get("memory_update_hash") == _long_form_update_hash(update):
+        return True
     payload = _normalize_long_form_structural_refs(project, chapter_index, update, final_text)
     if str(final_text or "").strip():
         payload = _sync_foreshadow_setup_from_body(
             project, chapter_index, final_text, payload
         )
         payload = _normalize_long_form_structural_refs(project, chapter_index, payload, final_text)
-    update_hash = hashlib.sha256(
-        json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    ).hexdigest()
-    chapter = chapters[chapter_index]
+    update_hash = _long_form_update_hash(payload)
     if (
         str(chapter.get("memory_sync_status", "") or "") == "complete"
         and str(chapter.get("memory_update_hash", "") or "") == update_hash
@@ -21666,11 +21826,10 @@ def _build_chapter_ai_context(project, chapter_index, action):
         ensure_ascii=False,
         separators=(",", ":"),
     ) if structured_chapter_plan else ""
-    chapter_outline_for_context = (
-        _strip_volume_handoff_outline_metadata(
-            _strip_static_foreshadow_outline_fields(raw_chapter_outline)
-        ) if action in {"draft", "outline", "script_to_novel"} else raw_chapter_outline
-    )
+    chapter_outline_for_context = raw_chapter_outline
+    if action in {"draft", "outline", "script_to_novel"}:
+        story_outline = _strip_static_foreshadow_outline_fields(raw_chapter_outline)
+        chapter_outline_for_context = _strip_volume_handoff_outline_metadata(story_outline)
     linked_characters = chap.get("linked_characters", [])
     if not isinstance(linked_characters, list):
         linked_characters = []
@@ -21687,7 +21846,10 @@ def _build_chapter_ai_context(project, chapter_index, action):
         if isinstance(prev_chap, dict):
             prev_selection = prev_chap.get("memory_selection", {})
             if isinstance(prev_selection, dict):
-                current_memory_selection = prev_selection
+                # The previous selection describes its opening. Prefer its
+                # committed outcome for facts when the new handoff is missing.
+                recovered = _chapter_fact_selection(project, chapter_index, {})
+                current_memory_selection = {**prev_selection, **recovered}
 
     memory_selection, _planned_routes = _active_foreshadow_selection(
         project,
@@ -21731,12 +21893,6 @@ def _build_chapter_ai_context(project, chapter_index, action):
         str(value or "").strip() for value in memory_selection.get("foreshadow_ids", []) if str(value or "").strip()
     }
 
-    def clean_context_text(value, limit=None, keep_tail=False, dedupe=True):
-        text = _dedupe_text_lines(value) if dedupe else str(value or "").strip()
-        if limit is None:
-            return text
-        return _clip_complete_text(text, limit, keep_tail=keep_tail)
-
     story_layer_actions = {
         "draft", "outline", "summary", "script_to_novel", "novel_to_script",
         "novel_to_storyboard", "script_to_storyboard",
@@ -21760,7 +21916,6 @@ def _build_chapter_ai_context(project, chapter_index, action):
             project.get("characters", []),
             chapter_match_text,
             linked_names=inherited_linked_characters,
-            limit=None,
         )
     # Older chapter links may contain a title/alias (for example “当年杂役”)
     # instead of the canonical record ID.  Add only records that match the
@@ -21803,27 +21958,27 @@ def _build_chapter_ai_context(project, chapter_index, action):
         if not name:
             continue
         fields = [
-            ("身份", "role", 120),
-            ("目标", "goal", 180),
-            ("性格/特点", "personality", 180),
-            ("语言", "voice", 180),
-            ("长期备注", "notes", 220),
+            ("身份", "role"),
+            ("目标", "goal"),
+            ("性格/特点", "personality"),
+            ("语言", "voice"),
+            ("长期备注", "notes"),
         ]
         if expose_author_secrets:
-            fields.insert(2, ("秘密", "secret", 160))
+            fields.insert(2, ("秘密", "secret"))
         detail_parts = []
-        for label, field, limit in fields:
+        for label, field in fields:
             value = char.get(field, "")
             if field == "notes":
                 value = _stable_character_notes_context(value)
-            value = clean_context_text(value, limit)
+            value = _dedupe_text_lines(value)
             if value:
                 detail_parts.append(f"{label}：{value}")
         detail = "｜".join(detail_parts)
         history_key = str(char.get("id") or "").strip() or _compact_text(name)
         recent_state = character_recent_map.get(history_key, "")
         if recent_state:
-            recent_state = clean_context_text(recent_state)
+            recent_state = _dedupe_text_lines(recent_state)
             detail = f"{detail}｜{recent_state}" if detail else recent_state
         runtime_state = _record_runtime_context(runtime_project, "characters", char.get("id", ""))
         if runtime_state:
@@ -21833,7 +21988,7 @@ def _build_chapter_ai_context(project, chapter_index, action):
         dedupe_detail = "｜".join(detail_parts)
         dedupe_recent_state = character_dedupe_map.get(history_key, "")
         if dedupe_recent_state:
-            dedupe_recent_state = "最近状态：" + clean_context_text(dedupe_recent_state)
+            dedupe_recent_state = "最近状态：" + _dedupe_text_lines(dedupe_recent_state)
             dedupe_detail = (
                 f"{dedupe_detail}｜{dedupe_recent_state}"
                 if dedupe_detail else dedupe_recent_state
@@ -21857,7 +22012,6 @@ def _build_chapter_ai_context(project, chapter_index, action):
             project.get("lore", []),
             chapter_match_text,
             name_key="name",
-            limit=None,
         )
     # Imported settings often keep their evidence in story_known.  Pull in a
     # matching setting by name or concrete scene keyword without loading the
@@ -21882,21 +22036,24 @@ def _build_chapter_ai_context(project, chapter_index, action):
         if matched and item_id and item_id not in selected_lore_ids_found:
             selected_lore.insert(0, item)
             selected_lore_ids_found.add(item_id)
-    lore_recent_map = _record_recent_context_map(project, selected_lore, chapter_index, name_key="name")
+    lore_recent_map = _record_recent_context_map(project, selected_lore, chapter_index, lore_index=True)
     lore_lines = []
     for item in selected_lore:
         name = str(item.get("name", "") or "").strip()
         if name:
-            recent_state = lore_recent_map.get(_compact_text(name), "")
-            recent_tail = f"｜最近状态：{clean_context_text(recent_state)}" if recent_state else ""
+            history_key = str(item.get("id") or "").strip() or _compact_text(name)
+            chapter_refs = lore_recent_map.get(history_key, "")
+            recent_tail = f"｜{chapter_refs}" if chapter_refs else ""
             story_layer = _record_story_layer_context(project, "lore", item.get("id", ""))
             story_known = str(
                 item.get("story_known", "") or story_layer.get("story_known", "") or ""
             ).strip()
             desc_source = item.get("description", "") if expose_author_secrets else story_known
-            desc = clean_context_text(_stable_lore_description_context(desc_source), 300)
-            desc_tail = f"｜{desc}" if desc else ""
-            runtime_state = _record_runtime_context(runtime_project, "lore", item.get("id", ""))
+            known_lines = _stable_lore_description_context(desc_source).splitlines()
+            runtime_state = _record_runtime_context(
+                runtime_project, "lore", item.get("id", ""), known_lines=known_lines
+            )
+            desc_tail = "｜" + "\n".join(known_lines) if known_lines else ""
             runtime_tail = f"｜{runtime_state}" if runtime_state else ""
             lore_lines.append(f"- {name}｜{item.get('type','其他')}{desc_tail}{recent_tail}{runtime_tail}")
 
@@ -21944,7 +22101,6 @@ def _build_chapter_ai_context(project, chapter_index, action):
             project.get("foreshadow_items", []),
             chapter_match_text,
             name_key="name",
-            limit=None,
             score_func=foreshadow_score,
             min_score=100,
         )
@@ -21995,10 +22151,10 @@ def _build_chapter_ai_context(project, chapter_index, action):
             item.get("remaining_secret", "") or story_layer.get("remaining_secret", "") or ""
         ).strip()
         desc_source = item.get("description", "") if allow_author_plan else revealed
-        desc = clean_context_text(_stable_foreshadow_description_context(desc_source), 300)
+        desc = _stable_foreshadow_description_context(desc_source)
         desc_tail = f"｜{desc}" if desc else ""
         remaining_tail = (
-            f"｜仍未揭示边界：{clean_context_text(remaining_secret, 180)}"
+            f"｜仍未揭示边界：{_dedupe_text_lines(remaining_secret)}"
             if expose_author_secrets and remaining_secret else ""
         )
         runtime_state = _record_runtime_context(runtime_project, "foreshadows", item.get("id", ""))
@@ -22079,7 +22235,7 @@ def _build_chapter_ai_context(project, chapter_index, action):
         0,
         draft_words_target - current_body_len,
     ) if draft_words_target else _draft_words_remaining(raw_draft_words, chap.get("text", ""))
-    draft_words_remaining_label = f"{draft_words_remaining}字" if draft_words_remaining else ""
+    draft_words_remaining_label = f"{draft_words_remaining}字符" if draft_words_remaining else ""
     style_reference = str(project.get("style_reference", "") or "").strip()
     stage_boundary = (chapter_index + 1) % 10 == 0
     is_final_chapter = _is_project_final_chapter(project, chapter_index)
@@ -22119,9 +22275,9 @@ def _build_chapter_ai_context(project, chapter_index, action):
         "如果有【后章衔接点】，本章结尾必须自然接到下一章开头的时间、地点、人物状态、动作和悬念；"
     )
     no_text_count_rule = (
-        "能不用“几个字/几个词/几个音节”就不用；真要写字数，只按自然语言中的汉字、字母和数字计数，"
-        "标点符号、引号、括号、空格和换行都不计入。特别注意：‘“辛苦了。”’引号内只有‘辛苦了’三个字，"
-        "句号和引号是符号，所以后文必须写‘三个字落下’，不能写‘四个字落下’；不要把“字数”按字符数计算。"
+        "能不用“几个字/几个词/几个音节”就不用；若在正文中描述一句话有几个字，按自然语言中的实际汉字数表达，"
+        "不要把标点、引号或括号算作汉字。比如‘“辛苦了。”’引号内是‘辛苦了’三个汉字，"
+        "可写‘三个字落下’，不要写‘四个字落下’。这条只规范正文内部的字数说法；本章目标长度一律按【本章写作长度】中的程序字符口径统计。"
     )
     draft_task = (
         "请根据当前章节的章节提纲和已有正文草稿续写正文。正文草稿已有内容时，只输出可以直接接在草稿末尾的新正文，"
@@ -22289,10 +22445,17 @@ def _build_chapter_ai_context(project, chapter_index, action):
     inheritance_rules = "\n".join(inheritance_rule_lines)
 
     draft_words_line = draft_words_label if draft_words_label else "未填写"
+    if action == "draft":
+        chapter_target_context_line = (
+            f"本章正文目标长度：约{draft_words_target}字符"
+            if draft_words_target else "本章正文目标长度：未填写"
+        )
+    else:
+        chapter_target_context_line = f"本章扩写字数：{draft_words_line}"
     current_lines = [
         f"章节标题：{chap.get('title', '')}",
         f"章节状态：{chap.get('status', '')}",
-        f"本章扩写字数：{draft_words_line}",
+        chapter_target_context_line,
         f"本章有效关联人物：{', '.join(inherited_linked_characters)}",
     ]
     if structured_chapter_plan:
@@ -22380,7 +22543,13 @@ def _build_chapter_ai_context(project, chapter_index, action):
     if reverse_from_body:
         current_lines.append("章节提纲：已省略；本次必须仅根据正文草稿反向整理，避免旧提纲或后续规划影响结果。")
     else:
-        current_lines.append(f"章节提纲：{clean_context_text(chapter_outline_for_context)}")
+        # Legacy constraints belong only in the current draft, not in record matching.
+        visible_outline = chapter_outline_for_context
+        if action == "draft" and not structured_chapter_plan:
+            visible_outline = _strip_volume_handoff_outline_metadata(
+                story_outline, keep_legacy_draft_fields=True
+            )
+        current_lines.append(f"章节提纲：{_dedupe_text_lines(visible_outline)}")
         current_lines.append(
             "明确事实锁定：章节提纲、已有正文、状态快照与连续性资料中已明确写出的专名、日期、时刻、地点、"
             "房间号、物件编号、金额、关系称谓和条件，正文涉及到时必须逐字继承；未明确具体值的内容才可自然补足。"
@@ -22396,29 +22565,31 @@ def _build_chapter_ai_context(project, chapter_index, action):
         ])
     else:
         current_lines.extend([
-            f"本章摘要：{clean_context_text(chap.get('summary', ''))}",
-            f"本章需继承的关键事实：{clean_context_text(chap.get('key_facts', ''))}",
+            f"本章摘要：{_dedupe_text_lines(chap.get('summary', ''))}",
+            f"本章需继承的关键事实：{_dedupe_text_lines(chap.get('key_facts', ''))}",
         ])
     current_section = "\n".join(current_lines)
     if draft_words_label:
         remaining_line = (
             f"本次新增正文参考目标：约{draft_words_remaining_label}，用于控制详略和推进密度。"
             if draft_words_remaining else
-            "当前正文长度已接近或达到本章扩写字数；如仍需生成，优先补足自然收束或必要承接，不要硬凑字数。"
+            "当前正文长度已接近或达到本章正文字符目标；如仍需生成，优先补足自然收束或必要承接，不要硬凑篇幅。"
         )
         chapter_length_section = (
-            f"本章扩写字数：{draft_words_label}\n"
-            f"当前正文长度：约{current_body_len}字\n"
+            f"本章正文目标长度：约{draft_words_target}字符\n"
+            f"当前正文长度：约{current_body_len}字符\n"
             f"{remaining_line}\n"
+            "目标长度和当前正文长度统一按程序口径计算：先去除正文首尾空白，再逐字符计数；汉字、标点、正文内部空格和换行均计入。\n"
             "这是正文长度控制目标；通常把有效正文保持在目标的85%-115%，连续超出会破坏整书总字数和节奏。\n"
-            "本章扩写字数代表本章正文希望补到的大约总量；如果正文草稿已有内容，只输出剩余部分。\n"
+            "请把目标当作本章最终正文的字符目标并尽量贴近；交付前在内部估算本章累计字符数，明显高于目标的115%时仅收紧本次生成内容中的重复讲解、复述和无新增作用的反应，低于85%时只补足提纲已安排但尚未充分呈现的必要场景。\n"
+            "如果正文草稿已有内容，只输出剩余部分；不得删改已有正文、关键事件、因果和必要场景，不新增剧情凑数，也不输出字符统计。\n"
             "完整收束确有必要时可以略微超出，但不得用没有人物、情绪或关系作用的重复解释、重复反应或同义对白扩充篇幅；"
             "也不得为贴字数删掉关键结尾、必要铺垫、自然对白或有作用的心理与情绪层次；"
             "项目总目标字数只用于整本小说规模规划，不要把项目总字数当作单章输出字数。"
         )
     else:
         chapter_length_section = (
-            "本章扩写字数：未填写\n"
+            "本章正文目标长度：未填写\n"
             "未填写时按章节提纲、已有正文和当前剧情节奏自然扩写，"
             "但仍然只写当前章节需要的正文，不要根据项目总目标字数一次性写满。"
         )
@@ -22461,7 +22632,7 @@ def _build_chapter_ai_context(project, chapter_index, action):
         f"类型：{meta.get('genre', '')}",
         f"风格：{meta.get('style', '')}",
         f"叙事人称：{meta.get('pov', '')}",
-        f"故事核心：{clean_context_text(meta.get('premise', ''))}",
+        f"故事核心：{_dedupe_text_lines(meta.get('premise', ''))}",
     ])
     chapter_mainline_focus = _chapter_mainline_focus(project, chapter_index)
     pressure_context = _mainline_pressure_context(project, chapter_index, limit=3200)
@@ -22501,7 +22672,7 @@ def _build_chapter_ai_context(project, chapter_index, action):
             (
                 "剧情连续性参考",
                 _build_chapter_execution_hard_constraints(
-                    runtime_project, chapter_index
+                    runtime_project, chapter_index, memory_selection
                 ),
                 4200,
                 False,
@@ -22543,6 +22714,13 @@ def _build_chapter_ai_context(project, chapter_index, action):
     continuity_context = _build_targeted_continuity_context(
         project, chapter_index, chapter_match_text
     )
+    if action == "draft":
+        sources = _continuity_source_paragraphs(
+            project, chapter_index, memory_selection,
+            already_visible="\n".join(filter(None, (continuation_text, previous_summary, recent_context_section, continuity_context))),
+        )
+        if sources:
+            continuity_context = "\n".join(filter(None, (continuity_context, _continuity_source_text(sources))))
     if reverse_from_body:
         knowledge_sections = [
             ("小说圣经", _dedupe_text_lines(project.get("bible", "")) or "暂无", 8000, True),
@@ -22579,7 +22757,7 @@ def _build_chapter_ai_context(project, chapter_index, action):
             (
                 "AI资料更新与下一章选择索引",
                 _build_long_form_selection_index(
-                    project, chapter_index, include_fact_details=False
+                    project, chapter_index, include_fact_details=False, separate_archives=True
                 ),
                 52000,
                 False,

@@ -6,10 +6,11 @@ import json
 import time
 import traceback
 import uuid
+import unicodedata
 from copy import deepcopy
 
-from PySide6.QtCore import QFileSystemWatcher, QObject, QSize, QUrl, Qt, QTimer, Signal
-from PySide6.QtGui import QTextCursor
+from PySide6.QtCore import QFileSystemWatcher, QObject, QSize, QThreadPool, QUrl, Qt, QTimer, Signal
+from PySide6.QtGui import QColor, QTextCharFormat, QTextCursor
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
 from PySide6.QtWidgets import (
     QAbstractButton,
@@ -1802,6 +1803,8 @@ class _ChapterTaskSignalRouter(QObject):
 
 class NovelWritingTab(SimpleModelBarMixin, QWidget):
     request_settings = Signal()
+    _READ_ALOUD_LOOKAHEAD = 3
+    _READ_ALOUD_MAX_CONCURRENT = 1
     MODEL_CONFIG_SECTION = "novel"
     FALLBACK_MODELS = ["gpt-4o-mini", "gpt-4.1-mini", "gpt-4o"]
     _MEMORY_POSTPROCESS_ACTIONS = frozenset({
@@ -1985,12 +1988,20 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
         self._pending_manuscript_refresh = False
         self._manuscript_stale = False
         self._writing_check_stale = False
+        self.read_aloud_thread_pool = QThreadPool(self)
+        self.read_aloud_thread_pool.setMaxThreadCount(self._READ_ALOUD_MAX_CONCURRENT)
         self.read_aloud_worker = None
+        self.read_aloud_workers = {}
         self.read_aloud_retired_workers = []
         self.read_aloud_pending_segment = None
+        self.read_aloud_playback_active = False
         self.read_aloud_player = None
         self.read_aloud_audio_output = None
         self.read_aloud_speed_override = None
+        self.read_aloud_segment_voice = ""
+        self.read_aloud_segment_dialogue_voice = ""
+        self.read_aloud_active_range = None
+        self.read_aloud_active_range_key = None
         self.read_aloud_scope = "current"
         self.read_aloud_finish_message = "书稿朗读完成。"
         self.read_aloud_text = ""
@@ -2029,7 +2040,7 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
             self._autosave_timer.timeout.connect(self._autosave_draft)
             self._autosave_timer.start()
         self.read_aloud_timer = QTimer(self)
-        self.read_aloud_timer.setInterval(1000)
+        self.read_aloud_timer.setInterval(300)
         self.read_aloud_timer.timeout.connect(self._update_read_aloud_scroll)
 
     def _init_project_sync_watcher(self):
@@ -2428,6 +2439,108 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
             ("1.3x", "+30%"),
             ("1.5x", "+50%"),
         ]
+
+    def _read_aloud_voice_options(self):
+        return [
+            ("晓晓（女）", "zh-CN-XiaoxiaoNeural"),
+            ("晓伊（女）", "zh-CN-XiaoyiNeural"),
+            ("云健（男）", "zh-CN-YunjianNeural"),
+            ("云希（男）", "zh-CN-YunxiNeural"),
+            ("云夏（男童）", "zh-CN-YunxiaNeural"),
+            ("云扬（男）", "zh-CN-YunyangNeural"),
+        ]
+
+    def _read_aloud_voice_from_config(self):
+        config = getattr(self, "config", {})
+        config = config if isinstance(config, dict) else {}
+        voice = str(
+            config.setdefault("novel", {}).get("read_aloud_voice", "zh-CN-XiaoxiaoNeural")
+            or "zh-CN-XiaoxiaoNeural"
+        ).strip()
+        valid = {value for _label, value in self._read_aloud_voice_options()}
+        return voice if voice in valid else "zh-CN-XiaoxiaoNeural"
+
+    def _current_read_aloud_voice(self):
+        combo = getattr(self, "read_aloud_voice_combo", None)
+        voice = str(combo.currentData() or "").strip() if combo is not None else ""
+        if not voice:
+            voice = self._read_aloud_voice_from_config()
+        valid = {value for _label, value in self._read_aloud_voice_options()}
+        return voice if voice in valid else "zh-CN-XiaoxiaoNeural"
+
+    def _set_read_aloud_voice(self, voice, persist=True):
+        voice = str(voice or "zh-CN-XiaoxiaoNeural").strip()
+        valid = {value for _label, value in self._read_aloud_voice_options()}
+        if voice not in valid:
+            voice = "zh-CN-XiaoxiaoNeural"
+        combo = getattr(self, "read_aloud_voice_combo", None)
+        if combo is not None:
+            index = combo.findData(voice)
+            if index >= 0:
+                combo.blockSignals(True)
+                try:
+                    combo.setCurrentIndex(index)
+                finally:
+                    combo.blockSignals(False)
+        if persist:
+            self.config.setdefault("novel", {})["read_aloud_voice"] = voice
+            try:
+                save_config(self.config)
+            except Exception as e:
+                log_debug("小说朗读音色保存失败", e)
+
+    def _on_read_aloud_voice_changed(self, _index):
+        voice = self._current_read_aloud_voice()
+        self._set_read_aloud_voice(voice, persist=True)
+        self.set_status_tip(f"旁白音色已设为 {self.read_aloud_voice_combo.currentText()}。")
+
+    def _read_aloud_dialogue_voice_from_config(self):
+        config = getattr(self, "config", {})
+        config = config if isinstance(config, dict) else {}
+        voice = str(
+            config.setdefault("novel", {}).get(
+                "read_aloud_dialogue_voice", "zh-CN-YunxiNeural"
+            )
+            or "zh-CN-YunxiNeural"
+        ).strip()
+        valid = {value for _label, value in self._read_aloud_voice_options()}
+        return voice if voice in valid else "zh-CN-YunxiNeural"
+
+    def _current_read_aloud_dialogue_voice(self):
+        combo = getattr(self, "read_aloud_dialogue_voice_combo", None)
+        voice = str(combo.currentData() or "").strip() if combo is not None else ""
+        if not voice:
+            voice = self._read_aloud_dialogue_voice_from_config()
+        valid = {value for _label, value in self._read_aloud_voice_options()}
+        return voice if voice in valid else "zh-CN-YunxiNeural"
+
+    def _set_read_aloud_dialogue_voice(self, voice, persist=True):
+        voice = str(voice or "zh-CN-YunxiNeural").strip()
+        valid = {value for _label, value in self._read_aloud_voice_options()}
+        if voice not in valid:
+            voice = "zh-CN-YunxiNeural"
+        combo = getattr(self, "read_aloud_dialogue_voice_combo", None)
+        if combo is not None:
+            index = combo.findData(voice)
+            if index >= 0:
+                combo.blockSignals(True)
+                try:
+                    combo.setCurrentIndex(index)
+                finally:
+                    combo.blockSignals(False)
+        if persist:
+            self.config.setdefault("novel", {})["read_aloud_dialogue_voice"] = voice
+            try:
+                save_config(self.config)
+            except Exception as e:
+                log_debug("小说对白朗读音色保存失败", e)
+
+    def _on_read_aloud_dialogue_voice_changed(self, _index):
+        voice = self._current_read_aloud_dialogue_voice()
+        self._set_read_aloud_dialogue_voice(voice, persist=True)
+        self.set_status_tip(
+            f"对白音色已设为 {self.read_aloud_dialogue_voice_combo.currentText()}。"
+        )
 
     def _read_aloud_rate_from_config(self):
         rate = str(self.config.setdefault("novel", {}).get("read_aloud_rate", "+0%") or "+0%").strip()
@@ -3755,9 +3868,32 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
         self._set_read_aloud_rate(self._read_aloud_rate_from_config(), persist=False)
         row.addWidget(QLabel("语速"))
         row.addWidget(self.read_aloud_rate_combo)
+        self.read_aloud_voice_combo = WideComboBox()
+        for label, value in self._read_aloud_voice_options():
+            self.read_aloud_voice_combo.addItem(label, value)
+        self.read_aloud_voice_combo.setToolTip("选择 Edge TTS 普通话音色。")
+        self.read_aloud_voice_combo.setFixedWidth(132)
+        self.read_aloud_voice_combo.currentIndexChanged.connect(self._on_read_aloud_voice_changed)
+        self._set_read_aloud_voice(self._read_aloud_voice_from_config(), persist=False)
+        row.addWidget(QLabel("旁白"))
+        row.addWidget(self.read_aloud_voice_combo)
+        self.read_aloud_dialogue_voice_combo = WideComboBox()
+        for label, value in self._read_aloud_voice_options():
+            self.read_aloud_dialogue_voice_combo.addItem(label, value)
+        self.read_aloud_dialogue_voice_combo.setToolTip("选择所有引号内对白共用的 Edge TTS 音色。")
+        self.read_aloud_dialogue_voice_combo.setFixedWidth(132)
+        self.read_aloud_dialogue_voice_combo.currentIndexChanged.connect(
+            self._on_read_aloud_dialogue_voice_changed
+        )
+        self._set_read_aloud_dialogue_voice(
+            self._read_aloud_dialogue_voice_from_config(), persist=False
+        )
+        row.addWidget(QLabel("对白"))
+        row.addWidget(self.read_aloud_dialogue_voice_combo)
+
         self.read_aloud_scope_combo = WideComboBox()
         self.read_aloud_scope_combo.setToolTip("选择朗读完整书稿或指定章节。")
-        self.read_aloud_scope_combo.setMinimumWidth(190)
+        self.read_aloud_scope_combo.setFixedWidth(120)
         self.read_aloud_scope_combo.currentIndexChanged.connect(self._on_read_aloud_scope_changed)
         row.addWidget(QLabel("朗读范围"))
         row.addWidget(self.read_aloud_scope_combo)
@@ -3766,11 +3902,10 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
             ("刷新汇总", self.refresh_manuscript),
             ("朗读", self.start_read_aloud),
             ("停止朗读", self.stop_read_aloud),
-            ("复制全文", self.copy_manuscript),
-            ("导出 TXT", self.export_manuscript_txt),
-            ("导出 Word", self.export_manuscript_docx),
         ):
             btn = self._ghost_button(text, target)
+            if text in {"朗读", "停止朗读"}:
+                btn.setFixedWidth(82)
             if text == "停止朗读":
                 self.read_aloud_stop_btn = btn
                 btn.setObjectName("danger")
@@ -6694,21 +6829,6 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
             for chap in chapters
         )
 
-    def copy_manuscript(self):
-        try:
-            self._flush_current_editors()
-            if not self._has_manuscript_body():
-                QMessageBox.information(self, "复制提示", "当前没有可复制的章节正文。")
-                return
-            text = _build_manuscript_text(self.current_project)
-            self._set_text_without_signals(self.manuscript_edit, text)
-            self._manuscript_stale = False
-            from PySide6.QtWidgets import QApplication
-            QApplication.clipboard().setText(text)
-            self.set_status_tip("完整书稿已复制。")
-        except Exception as e:
-            QMessageBox.warning(self, "复制失败", str(e))
-
     def _read_aloud_chapter_label(self, index, chap):
         chap = chap if isinstance(chap, dict) else {}
         title = str(chap.get("title", "") or f"章节 {index + 1}").strip()
@@ -6793,6 +6913,9 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
         self._set_text_without_signals(self.manuscript_edit, text)
         text_hash = self._read_aloud_hash(text)
         if self._can_resume_read_aloud(text_hash):
+            self.read_aloud_playback_active = True
+            for segment in self.read_aloud_segments[self.read_aloud_segment_index:]:
+                segment.pop("error", None)
             self._set_read_aloud_running(True)
             self._ensure_read_aloud_segment(self.read_aloud_segment_index, autoplay=True, start_position=self.read_aloud_resume_position)
             return
@@ -6809,12 +6932,16 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
         self.read_aloud_segment_index = 0
         self.read_aloud_resume_position = 0
         self.read_aloud_elapsed_seconds = 0
+        self.read_aloud_segment_voice = self._current_read_aloud_voice()
+        self.read_aloud_segment_dialogue_voice = self._current_read_aloud_dialogue_voice()
         self.read_aloud_speed_override = self._read_aloud_rate_from_config()
         self.read_aloud_finish_message = "书稿朗读完成。" if str(getattr(self, "read_aloud_scope", "") or "") == "all" else "章节朗读完成。"
+        self.read_aloud_playback_active = True
         self._set_read_aloud_running(True)
         self._ensure_read_aloud_segment(0, autoplay=True, start_position=0)
 
     def stop_read_aloud(self, silent=False, keep_resume=True):
+        self.read_aloud_playback_active = False
         self.read_aloud_pending_segment = None
         self._retire_read_aloud_worker()
         if self.read_aloud_player is not None:
@@ -6825,6 +6952,7 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
         elif not keep_resume:
             self.read_aloud_resume_position = 0
         self.read_aloud_timer.stop()
+        self._clear_read_aloud_highlight()
         self._set_read_aloud_running(False)
         if not keep_resume:
             self._cleanup_read_aloud_files(skip_running=True)
@@ -6842,6 +6970,14 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
             and self.read_aloud_segments
             and 0 <= self.read_aloud_segment_index < len(self.read_aloud_segments)
             and self.read_aloud_resume_position > 0
+            and getattr(self, "read_aloud_segment_voice", "zh-CN-XiaoxiaoNeural")
+            == self._current_read_aloud_voice()
+            and getattr(
+                self,
+                "read_aloud_segment_dialogue_voice",
+                self._read_aloud_dialogue_voice_from_config(),
+            )
+            == self._current_read_aloud_dialogue_voice()
         ):
             return False
         segment = self.read_aloud_segments[self.read_aloud_segment_index]
@@ -6865,8 +7001,136 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
             self.read_aloud_stop_btn.setEnabled(running)
         if hasattr(self, "read_aloud_scope_combo"):
             self.read_aloud_scope_combo.setEnabled(not running)
+        if hasattr(self, "read_aloud_voice_combo"):
+            self.read_aloud_voice_combo.setEnabled(not running)
+        if hasattr(self, "read_aloud_dialogue_voice_combo"):
+            self.read_aloud_dialogue_voice_combo.setEnabled(not running)
 
     def _split_read_aloud_segments(self, text, target_chars=850, max_chars=1200):
+        source = str(text or "")
+        segments = []
+        for voice_type, span_start, span_end in self._read_aloud_voice_spans(source):
+            span_text = source[span_start:span_end]
+            span_segments = self._split_read_aloud_text_segments(
+                span_text, target_chars=target_chars, max_chars=max_chars
+            )
+            for segment_index, segment in enumerate(span_segments):
+                segment["start"] += span_start
+                segment["end"] += span_start
+                segment["voice_type"] = voice_type
+                if not self._read_aloud_segment_has_speech(segment["text"]):
+                    if segments:
+                        previous = segments[-1]
+                        gap = source[previous["end"]:segment["start"]]
+                        previous["text"] += gap + segment["text"]
+                        previous["end"] = segment["end"]
+                    else:
+                        segment["pending_prefix"] = True
+                        segments.append(segment)
+                    continue
+                if segments and segments[-1].pop("pending_prefix", False):
+                    previous = segments.pop()
+                    gap = source[previous["end"]:segment["start"]]
+                    segment["text"] = previous["text"] + gap + segment["text"]
+                    segment["start"] = previous["start"]
+                if segment_index == 0 and segments and segments[-1]["voice_type"] == voice_type:
+                    previous = segments[-1]
+                    gap = source[previous["end"]:segment["start"]]
+                    merged_text = previous["text"] + gap + segment["text"]
+                    if (
+                        self._read_aloud_gap_is_nonverbal(gap)
+                        and len(merged_text) <= max_chars
+                    ):
+                        previous["text"] = merged_text
+                        previous["end"] = segment["end"]
+                        continue
+                segments.append(segment)
+        if segments and segments[-1].pop("pending_prefix", False):
+            segments.pop()
+        return segments
+
+    @staticmethod
+    def _read_aloud_segment_has_speech(text):
+        return any(unicodedata.category(char)[0] in "LN" for char in str(text or ""))
+
+    @staticmethod
+    def _read_aloud_gap_is_nonverbal(text):
+        return all(
+            char.isspace() or unicodedata.category(char)[0] in "PZM"
+            for char in str(text or "")
+        )
+
+    def _read_aloud_voice_spans(self, text):
+        source = str(text or "")
+        quote_pairs = {"“": "”", "‘": "’", "「": "」", "『": "』", '"': '"'}
+        trailing_punctuation = "，。！？；：、…,.!?;:"
+        spans = []
+        plain_start = 0
+        quote_start = None
+        quote_stack = []
+        for index, char in enumerate(source):
+            if not quote_stack:
+                if char in quote_pairs:
+                    quote_start = index
+                    quote_stack.append(quote_pairs[char])
+                continue
+            if char == quote_stack[-1]:
+                quote_stack.pop()
+                if not quote_stack:
+                    end = index + 1
+                    while end < len(source) and source[end] in trailing_punctuation:
+                        end += 1
+                    if self._read_aloud_quote_is_dialogue(source, quote_start, index):
+                        if plain_start < quote_start:
+                            spans.append(("narration", plain_start, quote_start))
+                        spans.append(("dialogue", quote_start, end))
+                        plain_start = end
+                    quote_start = None
+            elif char in quote_pairs:
+                quote_stack.append(quote_pairs[char])
+        if plain_start < len(source):
+            spans.append(("narration", plain_start, len(source)))
+        return spans
+
+    @staticmethod
+    def _read_aloud_quote_is_dialogue(source, quote_start, quote_close):
+        quoted_text = source[quote_start + 1:quote_close].rstrip()
+        while quoted_text and quoted_text[-1] in "”’」』\"":
+            quoted_text = quoted_text[:-1].rstrip()
+        if quoted_text and quoted_text[-1] in "。！？!?…．.—–":
+            return True
+
+        prefix = source[:quote_start]
+        if prefix.rstrip().endswith(("：", ":")):
+            return True
+
+        line_start = source.rfind("\n", 0, quote_start) + 1
+        line_end = source.find("\n", quote_close + 1)
+        if line_end < 0:
+            line_end = len(source)
+        line_prefix = source[line_start:quote_start].strip()
+        line_suffix = source[quote_close + 1:line_end].strip()
+        line_suffix_is_punctuation = not re.search(r"[^\s，,。！？!?；;：:…]", line_suffix)
+        if not line_prefix and line_suffix_is_punctuation:
+            return True
+
+        sentence_start = max(
+            (source.rfind(mark, 0, quote_start) for mark in "。！？!?…\n"),
+            default=-1,
+        ) + 1
+        sentence_prefix = source[sentence_start:quote_start]
+        follows_speech_verb = re.search(
+            r"(?:说|问|答|喊|叫|道|嚷|嘀咕|说道|问道|喊道|回答|回应|低声道|大声喊)\s*$",
+            sentence_prefix,
+        )
+        sentence_tail = source[quote_close + 1:]
+        boundary = re.search(r"[。！？!?…\n]", sentence_tail)
+        if boundary:
+            sentence_tail = sentence_tail[:boundary.start()]
+        sentence_tail_is_punctuation = not re.search(r"[^\s，,；;：:]", sentence_tail)
+        return bool(follows_speech_verb and sentence_tail_is_punctuation)
+
+    def _split_read_aloud_text_segments(self, text, target_chars=850, max_chars=1200):
         source = str(text or "")
         if not source.strip():
             return []
@@ -6948,64 +7212,272 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
         if index < 0 or index >= len(self.read_aloud_segments):
             return
         segment = self.read_aloud_segments[index]
+        if autoplay:
+            segment.pop("error", None)
+            segment["autoplay"] = True
+            segment["start_position"] = int(start_position or 0)
         if segment.get("ready") and segment.get("file") and os.path.exists(segment.get("file")):
             if autoplay:
                 self._play_read_aloud_segment(index, start_position)
+            self._schedule_read_aloud_prefetch()
             return
-        if self.read_aloud_worker is not None:
-            if self.read_aloud_worker_index == index:
-                segment["autoplay"] = bool(autoplay)
-                segment["start_position"] = int(start_position or 0)
-            else:
-                self.read_aloud_pending_segment = (index, bool(autoplay), int(start_position or 0))
+        if index in getattr(self, "read_aloud_workers", {}):
             return
+        if segment.get("error"):
+            return
+        self._schedule_read_aloud_prefetch()
+
+    def _schedule_read_aloud_prefetch(self):
+        if not getattr(self, "read_aloud_playback_active", True):
+            return
+        if not self.read_aloud_segments:
+            return
+        workers = getattr(self, "read_aloud_workers", None)
+        if not isinstance(workers, dict):
+            workers = {}
+            self.read_aloud_workers = workers
+        active_count = len(workers)
+        start = max(0, int(getattr(self, "read_aloud_segment_index", 0) or 0))
+        end = min(len(self.read_aloud_segments), start + self._READ_ALOUD_LOOKAHEAD)
+        for index in range(start, end):
+            if active_count >= self._READ_ALOUD_LOOKAHEAD:
+                break
+            segment = self.read_aloud_segments[index]
+            if index in workers or segment.get("error"):
+                continue
+            if segment.get("ready") and segment.get("file") and os.path.exists(segment.get("file")):
+                continue
+            if self._start_read_aloud_segment(index):
+                active_count += 1
+
+    def _start_read_aloud_segment(self, index):
+        segment = self.read_aloud_segments[index]
         try:
             path = self._segment_audio_path()
         except Exception as e:
-            QMessageBox.warning(self, "朗读失败", f"无法创建朗读临时文件：{e}")
-            self.stop_read_aloud(silent=True, keep_resume=False)
-            return
+            error = f"无法创建朗读临时文件：{e}"
+            segment["error"] = error
+            if index == getattr(self, "read_aloud_segment_index", 0):
+                self._show_read_aloud_segment_error(index, error)
+            return False
         segment["file"] = path
         segment["ready"] = False
-        segment["autoplay"] = bool(autoplay)
-        segment["start_position"] = int(start_position or 0)
-        self.read_aloud_worker_index = index
-        self.read_aloud_worker = EdgeTTSWorker(segment.get("text", ""), path, rate="+0%")
-        self.read_aloud_worker.progress.connect(self._on_read_aloud_progress)
-        self.read_aloud_worker.result_ready.connect(self._on_read_aloud_segment_ready)
-        self.read_aloud_worker.failed.connect(self._on_read_aloud_error)
-        self.read_aloud_worker.finished.connect(self._cleanup_read_aloud_worker)
+        worker = None
+        try:
+            worker = EdgeTTSWorker(
+                segment.get("text", ""),
+                path,
+                voice=(
+                    self._current_read_aloud_dialogue_voice()
+                    if segment.get("voice_type") == "dialogue"
+                    else self._current_read_aloud_voice()
+                ),
+                rate="+0%",
+            )
+            worker.read_aloud_segment_index = index
+            worker.thread_pool = self._ensure_read_aloud_thread_pool()
+            self.read_aloud_workers[index] = worker
+            self._sync_read_aloud_worker_alias()
+            worker.progress.connect(self._on_read_aloud_progress)
+            worker.result_ready.connect(self._on_read_aloud_segment_ready)
+            worker.failed.connect(self._on_read_aloud_error)
+            worker.finished.connect(self._cleanup_read_aloud_worker)
+            worker.start()
+        except Exception as e:
+            self.read_aloud_workers.pop(index, None)
+            self._sync_read_aloud_worker_alias()
+            self._remove_read_aloud_file(path)
+            try:
+                if worker is not None:
+                    worker.deleteLater()
+            except Exception:
+                pass
+            segment["file"] = ""
+            error = f"无法启动朗读合成任务：{e}"
+            segment["error"] = error
+            if index == getattr(self, "read_aloud_segment_index", 0):
+                self._show_read_aloud_segment_error(index, error)
+            return False
         self.set_status_tip(f"正在生成第 {index + 1}/{len(self.read_aloud_segments)} 段语音...")
-        self.read_aloud_worker.start()
+        return True
 
-    def _on_read_aloud_progress(self, message):
-        worker = self.sender()
-        if worker is not None and self.read_aloud_worker is not worker:
+    def _ensure_read_aloud_thread_pool(self):
+        pool = getattr(self, "read_aloud_thread_pool", None)
+        if pool is None:
+            pool = QThreadPool()
+            pool.setMaxThreadCount(self._READ_ALOUD_MAX_CONCURRENT)
+            self.read_aloud_thread_pool = pool
+        return pool
+
+    def _sync_read_aloud_worker_alias(self):
+        workers = getattr(self, "read_aloud_workers", {})
+        if workers:
+            index = min(workers)
+            self.read_aloud_worker_index = index
+            self.read_aloud_worker = workers[index]
+        else:
+            self.read_aloud_worker_index = -1
+            self.read_aloud_worker = None
+
+    def _on_read_aloud_progress(self, worker, message):
+        workers = getattr(self, "read_aloud_workers", {})
+        index = getattr(worker, "read_aloud_segment_index", -1)
+        if workers.get(index) is not worker:
             return
-        self.set_status_tip(message)
+        self.set_status_tip(
+            f"正在生成第 {index + 1}/{len(self.read_aloud_segments)} 段语音..."
+        )
 
-    def _on_read_aloud_segment_ready(self, path):
-        worker = self.sender()
-        if worker is not None and self.read_aloud_worker is not worker:
+    def _on_read_aloud_segment_ready(self, worker, path):
+        workers = getattr(self, "read_aloud_workers", {})
+        index = getattr(worker, "read_aloud_segment_index", -1)
+        if workers.get(index) is not worker:
             self._remove_read_aloud_file(path)
             return
         if not path or not os.path.exists(path):
-            QMessageBox.warning(self, "朗读失败", "Edge TTS 没有生成可播放音频。")
-            self.stop_read_aloud(silent=True)
+            self._on_read_aloud_error(worker, "Edge TTS 没有生成可播放音频。")
             return
-        index = self.read_aloud_worker_index
         if index < 0 or index >= len(self.read_aloud_segments):
             self._remove_read_aloud_file(path)
             return
         segment = self.read_aloud_segments[index]
         segment["file"] = path
         segment["ready"] = True
+        segment["boundaries"] = self._map_read_aloud_boundaries(
+            segment,
+            getattr(worker, "read_aloud_boundaries", []),
+        )
+        segment.pop("error", None)
         autoplay = bool(segment.pop("autoplay", False))
         start_position = int(segment.pop("start_position", 0) or 0)
         if autoplay and index == self.read_aloud_segment_index:
             self._play_read_aloud_segment(index, start_position)
         else:
             self.set_status_tip(f"第 {index + 1}/{len(self.read_aloud_segments)} 段语音已准备好。")
+
+    def _map_read_aloud_boundaries(self, segment, boundaries):
+        """Map Edge's sentence timestamps back to absolute preview offsets."""
+        source = str(getattr(self, "read_aloud_text", "") or "")
+        segment_text = str((segment or {}).get("text", "") or "")
+        if not source or not segment_text or not isinstance(boundaries, list):
+            return []
+        segment_start = max(0, int((segment or {}).get("start", 0) or 0))
+        segment_end = min(
+            len(source),
+            max(segment_start, int((segment or {}).get("end", segment_start + len(segment_text)) or 0)),
+        )
+        search_start = segment_start
+        mapped = []
+        for boundary in boundaries:
+            if not isinstance(boundary, dict):
+                continue
+            boundary_text = str(boundary.get("text", "") or "")
+            if not boundary_text.strip():
+                continue
+            absolute_start = source.find(boundary_text, search_start, segment_end)
+            if absolute_start < 0:
+                absolute_start = source.find(boundary_text, segment_start, segment_end)
+            if absolute_start < 0:
+                continue
+            absolute_end = absolute_start + len(boundary_text)
+            if absolute_start < segment_start or absolute_end > len(source):
+                continue
+            mapped.append({
+                "start": absolute_start,
+                "end": absolute_end,
+                "offset_ms": max(0, int(boundary.get("offset", 0) or 0) // 10000),
+                "duration_ms": max(0, int(boundary.get("duration", 0) or 0) // 10000),
+                "text": boundary_text,
+            })
+            search_start = absolute_end
+        return mapped
+
+    def _read_aloud_range_for_position(self, segment, position_ms):
+        if not isinstance(segment, dict):
+            return None
+        boundaries = segment.get("boundaries") or []
+        position_ms = max(0, int(position_ms or 0))
+        current = None
+        for boundary in boundaries:
+            start_ms = int(boundary.get("offset_ms", 0) or 0)
+            end_ms = start_ms + max(1, int(boundary.get("duration_ms", 0) or 0))
+            if start_ms <= position_ms < end_ms:
+                return boundary
+            if start_ms <= position_ms:
+                current = boundary
+            elif current is not None:
+                break
+        if current is not None:
+            return current
+        if boundaries:
+            return boundaries[0]
+        start = max(0, int(segment.get("start", 0) or 0))
+        end = max(start, int(segment.get("end", start + len(str(segment.get("text", "") or ""))) or 0))
+        return {"start": start, "end": end, "text": str(segment.get("text", "") or "")}
+
+    def _clear_read_aloud_highlight(self):
+        self.read_aloud_active_range = None
+        self.read_aloud_active_range_key = None
+        editor = getattr(self, "manuscript_edit", None)
+        if editor is not None:
+            editor.setExtraSelections([])
+
+    def _set_read_aloud_highlight(self, active_range, center=True):
+        editor = getattr(self, "manuscript_edit", None)
+        if editor is None or not isinstance(active_range, dict):
+            return
+        source_length = len(str(getattr(self, "read_aloud_text", "") or ""))
+        start = max(0, min(source_length, int(active_range.get("start", 0) or 0)))
+        end = max(start, min(source_length, int(active_range.get("end", start) or start)))
+        if end <= start:
+            return
+        range_key = (start, end)
+        if range_key == getattr(self, "read_aloud_active_range_key", None):
+            if center:
+                self._center_read_aloud_range(start, end)
+            return
+        cursor = QTextCursor(editor.document())
+        cursor.setPosition(start)
+        cursor.setPosition(end, QTextCursor.KeepAnchor)
+        selection = QTextEdit.ExtraSelection()
+        selection.cursor = cursor
+        selection.format = QTextCharFormat()
+        selection.format.setBackground(QColor("#245b91"))
+        selection.format.setForeground(QColor("#f2f7ff"))
+        editor.setExtraSelections([selection])
+        self.read_aloud_active_range = (start, end)
+        self.read_aloud_active_range_key = range_key
+        if center:
+            self._center_read_aloud_range(start, end)
+
+    def _center_read_aloud_range(self, start, end):
+        editor = getattr(self, "manuscript_edit", None)
+        if editor is None:
+            return
+        document = editor.document()
+        text_length = max(0, document.characterCount() - 1)
+        if text_length <= 0:
+            return
+        position = max(0, min(text_length - 1, (int(start or 0) + int(end or 0) - 1) // 2))
+        block = document.findBlock(position)
+        if not block.isValid():
+            return
+        layout = block.layout()
+        if layout is None or layout.lineCount() <= 0:
+            return
+        line = layout.lineForTextPosition(position - block.position())
+        if not line.isValid():
+            return
+
+        bar = editor.verticalScrollBar()
+        scroll_range = bar.maximum() - bar.minimum()
+        if scroll_range <= 1:
+            return
+        visible_line_count = max(1, document.lineCount() - scroll_range)
+        target_value = block.firstLineNumber() + line.lineNumber() - visible_line_count // 2
+        target_value = max(bar.minimum(), min(bar.maximum(), target_value))
+        if abs(target_value - bar.value()) > 1:
+            bar.setValue(target_value)
 
     def _play_read_aloud_segment(self, index, start_position=0):
         if index < 0 or index >= len(self.read_aloud_segments):
@@ -7050,9 +7522,7 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
         self._prefetch_next_read_aloud_segment()
 
     def _prefetch_next_read_aloud_segment(self):
-        next_index = self.read_aloud_segment_index + 1
-        if next_index < len(self.read_aloud_segments):
-            self._ensure_read_aloud_segment(next_index, autoplay=False)
+        self._schedule_read_aloud_prefetch()
 
     def _sync_read_aloud_current_file(self):
         if 0 <= self.read_aloud_segment_index < len(self.read_aloud_segments):
@@ -7067,6 +7537,9 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
                 return
             self.read_aloud_segment_index = next_index
             segment = self.read_aloud_segments[next_index]
+            if segment.get("error"):
+                self._show_read_aloud_segment_error(next_index, segment["error"])
+                return
             if segment.get("ready") and segment.get("file") and os.path.exists(segment.get("file")):
                 self._play_read_aloud_segment(next_index, 0)
             else:
@@ -7079,6 +7552,7 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
         QMessageBox.warning(self, "朗读失败", error_string or "Edge TTS 音频播放失败。")
 
     def _finish_read_aloud(self, message):
+        self.read_aloud_playback_active = False
         self._retire_read_aloud_worker()
         if self.read_aloud_player is not None:
             self.read_aloud_player.stop()
@@ -7087,23 +7561,44 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
         self.read_aloud_resume_position = 0
         self.read_aloud_segment_index = 0
         self.read_aloud_timer.stop()
+        self._clear_read_aloud_highlight()
         self._set_read_aloud_running(False)
         self._cleanup_read_aloud_files(skip_running=True)
         self.set_status_tip(message)
 
-    def _on_read_aloud_error(self, error):
-        worker = self.sender()
-        if worker is not None and self.read_aloud_worker is not worker:
+    def _on_read_aloud_error(self, worker, error):
+        workers = getattr(self, "read_aloud_workers", {})
+        index = getattr(worker, "read_aloud_segment_index", -1)
+        if workers.get(index) is not worker:
+            self._remove_read_aloud_file(getattr(worker, "output_path", ""))
             return
+        if index < 0 or index >= len(self.read_aloud_segments):
+            return
+        segment = self.read_aloud_segments[index]
+        segment["error"] = str(error)
+        if worker is not None:
+            output_path = getattr(worker, "output_path", "")
+            if segment.get("file") == output_path:
+                segment["file"] = ""
+                segment["ready"] = False
+            self._remove_read_aloud_file(output_path)
+        if index > self.read_aloud_segment_index:
+            self.set_status_tip(
+                f"第 {index + 1} 段语音预生成失败，当前段播完后会提示。"
+            )
+            return
+        self._show_read_aloud_segment_error(index, error)
+
+    def _show_read_aloud_segment_error(self, index, error):
         log_debug("小说 Edge TTS 朗读失败", error)
-        self.stop_read_aloud(silent=True)
+        self.stop_read_aloud(silent=True, keep_resume=False)
         QMessageBox.warning(self, "朗读失败", str(error))
 
-    def _cleanup_read_aloud_worker(self):
-        worker = self.sender()
-        if self.read_aloud_worker is worker:
-            self.read_aloud_worker = None
-            self.read_aloud_worker_index = -1
+    def _cleanup_read_aloud_worker(self, worker):
+        workers = getattr(self, "read_aloud_workers", {})
+        index = getattr(worker, "read_aloud_segment_index", -1)
+        if workers.get(index) is worker:
+            workers.pop(index, None)
         if worker in self.read_aloud_retired_workers:
             self.read_aloud_retired_workers.remove(worker)
         try:
@@ -7111,10 +7606,17 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
                 worker.deleteLater()
         except Exception:
             pass
-        if self.read_aloud_worker is None and self.read_aloud_pending_segment:
+        if workers:
+            self._sync_read_aloud_worker_alias()
+        elif getattr(self, "read_aloud_worker", None) is worker:
+            self.read_aloud_worker = None
+            self.read_aloud_worker_index = -1
+        if not workers and getattr(self, "read_aloud_pending_segment", None):
             index, autoplay, start_position = self.read_aloud_pending_segment
             self.read_aloud_pending_segment = None
             QTimer.singleShot(0, lambda: self._ensure_read_aloud_segment(index, autoplay=autoplay, start_position=start_position))
+        elif getattr(self, "read_aloud_playback_active", False):
+            QTimer.singleShot(0, self._schedule_read_aloud_prefetch)
 
     def _cleanup_read_aloud_file(self):
         path = self.read_aloud_file
@@ -7137,6 +7639,7 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
         running_files = set()
         if skip_running:
             workers = list(getattr(self, "read_aloud_retired_workers", []))
+            workers.extend(getattr(self, "read_aloud_workers", {}).values())
             if self.read_aloud_worker is not None:
                 workers.append(self.read_aloud_worker)
             running_files = {getattr(worker, "output_path", "") for worker in workers if worker is not None}
@@ -7153,20 +7656,42 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
         self.read_aloud_file = ""
 
     def _retire_read_aloud_worker(self):
-        worker = self.read_aloud_worker
+        workers_by_index = getattr(self, "read_aloud_workers", None)
+        if isinstance(workers_by_index, dict) and workers_by_index:
+            workers = list(workers_by_index.values())
+            workers_by_index.clear()
+        else:
+            worker = self.read_aloud_worker
+            workers = [worker] if worker is not None else []
         self.read_aloud_worker = None
         self.read_aloud_worker_index = -1
-        if worker is None:
-            return
-        if worker not in self.read_aloud_retired_workers:
-            self.read_aloud_retired_workers.append(worker)
-        try:
-            if hasattr(worker, "stop"):
+        for worker in workers:
+            if worker not in self.read_aloud_retired_workers:
+                self.read_aloud_retired_workers.append(worker)
+            try:
                 worker.stop()
-            else:
-                worker.requestInterruption()
-        except Exception as e:
-            log_debug("小说 Edge TTS 中止失败", e)
+            except Exception as e:
+                log_debug("小说 Edge TTS 中止失败", e)
+            pool = getattr(self, "read_aloud_thread_pool", None)
+            try:
+                queued = bool(pool is not None and pool.tryTake(worker))
+            except (AttributeError, RuntimeError):
+                queued = False
+            if not queued:
+                continue
+            if worker in self.read_aloud_retired_workers:
+                self.read_aloud_retired_workers.remove(worker)
+            index = getattr(worker, "read_aloud_segment_index", -1)
+            if 0 <= index < len(self.read_aloud_segments):
+                segment = self.read_aloud_segments[index]
+                if segment.get("file") == getattr(worker, "output_path", ""):
+                    segment["file"] = ""
+                    segment["ready"] = False
+            self._remove_read_aloud_file(getattr(worker, "output_path", ""))
+            try:
+                worker.deleteLater()
+            except Exception:
+                pass
 
     def _update_read_aloud_scroll(self):
         if not self.read_aloud_text or not self.read_aloud_segments or not hasattr(self, "manuscript_edit"):
@@ -7175,61 +7700,22 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
         if index < 0 or index >= len(self.read_aloud_segments):
             return
         segment = self.read_aloud_segments[index]
-        duration = 0
-        position = 0
-        if self.read_aloud_player is not None:
-            duration = max(0, int(self.read_aloud_player.duration()))
-            position = max(0, int(self.read_aloud_player.position()))
-        ratio_in_segment = min(1.0, position / duration) if duration > 0 else 0.0
-        char_pos = int(segment.get("start", 0) + len(segment.get("text", "")) * ratio_in_segment)
-        ratio = min(1.0, max(0.0, char_pos / max(1, len(self.read_aloud_text))))
-        bar = self.manuscript_edit.verticalScrollBar()
-        bar.setValue(int(bar.maximum() * ratio))
+        position = max(0, int(self.read_aloud_player.position())) if self.read_aloud_player is not None else 0
+        active_range = self._read_aloud_range_for_position(segment, position)
+        if active_range is not None:
+            self._set_read_aloud_highlight(active_range, center=True)
 
     def _scroll_read_aloud_to_segment(self, index, start_position=0):
         if not self.read_aloud_text or index < 0 or index >= len(self.read_aloud_segments):
             return
         segment = self.read_aloud_segments[index]
-        ratio = min(1.0, max(0.0, float(segment.get("start", 0)) / max(1, len(self.read_aloud_text))))
-        if start_position and self.read_aloud_player is not None and self.read_aloud_player.duration() > 0:
-            ratio_in_segment = min(1.0, int(start_position) / max(1, self.read_aloud_player.duration()))
-            char_pos = int(segment.get("start", 0) + len(segment.get("text", "")) * ratio_in_segment)
-            ratio = min(1.0, max(0.0, char_pos / max(1, len(self.read_aloud_text))))
-        bar = self.manuscript_edit.verticalScrollBar()
-        bar.setValue(int(bar.maximum() * ratio))
-
-    def export_manuscript_txt(self):
-        try:
-            self._flush_current_editors()
-            if not self._has_manuscript_body():
-                QMessageBox.information(self, "导出提示", "当前没有可导出的章节正文。")
-                return
-            text = _build_manuscript_text(self.current_project)
-            path = self._get_export_path("导出完整书稿", self._project_title(), "txt", "文本文件 (*.txt)")
-            if not path:
-                return
-            with open(path, "w", encoding="utf-8") as f:
-                f.write(text)
-            self.set_status_tip(f"已导出完整书稿：{os.path.basename(path)}")
-        except Exception as e:
-            QMessageBox.warning(self, "导出失败", str(e))
-
-    def export_manuscript_docx(self):
-        try:
-            self._flush_current_editors()
-            chapters = self.current_project.get("chapters", [])
-            has_text = any(isinstance(chap, dict) and str(chap.get("text", "") or "").strip() for chap in chapters)
-            if not has_text:
-                QMessageBox.information(self, "导出提示", "当前没有可导出的章节正文。")
-                return
-            title = self._project_title()
-            path = self._get_export_path("导出 Word 书稿", title, "docx", "Word 文档 (*.docx)")
-            if not path:
-                return
-            _write_docx_text(path, title, chapters)
-            self.set_status_tip(f"已导出 Word 书稿：{os.path.basename(path)}")
-        except Exception as e:
-            QMessageBox.warning(self, "导出失败", str(e))
+        active_range = self._read_aloud_range_for_position(segment, start_position)
+        if active_range is None:
+            active_range = {
+                "start": int(segment.get("start", 0) or 0),
+                "end": int(segment.get("end", 0) or 0),
+            }
+        self._set_read_aloud_highlight(active_range, center=True)
 
     def refresh_writing_check(self):
         if not hasattr(self, "check_edit") or self._loading or self._refreshing_helpers:
@@ -8838,22 +9324,6 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
         remaining_count = max(1, total_count - max(0, int(existing_count or 0)))
         return total_count, remaining_count
 
-    def _chapter_plan_clip_text(self, value, limit, keep_tail=False):
-        """Normalize planning text while preserving the established field cap."""
-        text = str(value or "").replace("\r\n", "\n").replace("\r", "\n").strip()
-        if not text or len(text) <= limit:
-            return text
-        limit = max(20, int(limit or 20))
-        marker = "\n...[已压缩]...\n"
-        if limit <= len(marker) + 20:
-            return text[-limit:] if keep_tail else text[:limit]
-        available = limit - len(marker)
-        if keep_tail:
-            head = max(10, available // 3)
-            tail = max(10, available - head)
-            return text[:head].rstrip() + marker + text[-tail:].lstrip()
-        return text[:available].rstrip() + marker
-
     @staticmethod
     def _chapter_plan_full_text(value):
         """Normalize selected request text without an intermediate length cap."""
@@ -8863,15 +9333,8 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
         """Keep structured planning facts intact in request context."""
         return deepcopy(value)
 
-    def _chapter_plan_records(
-        self,
-        items,
-        fields,
-        field_limit=500,
-        keep_tail_fields=None,
-    ):
-        """Project selected entity records with their established field caps."""
-        keep_tail_fields = set(keep_tail_fields or [])
+    def _chapter_plan_records(self, items, fields):
+        """Preserve the full content of each field selected for planning."""
         records = []
         for item in items if isinstance(items, list) else []:
             if not isinstance(item, dict):
@@ -8885,9 +9348,7 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
                     elif isinstance(value, dict):
                         record[field] = deepcopy(value)
                     else:
-                        record[field] = self._chapter_plan_clip_text(
-                            value, field_limit, field in keep_tail_fields
-                        )
+                        record[field] = self._chapter_plan_full_text(value)
             records.append(record)
         return records
 
@@ -9862,7 +10323,6 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
         foreshadow_catalog = self._chapter_plan_records(
             foreshadow_catalog_items,
             ("code", "name", "type"),
-            field_limit=240,
         )
         raw_profile = project.get("narrative_strategy_profile", {})
         raw_profile = raw_profile if isinstance(raw_profile, dict) else {}
@@ -9879,14 +10339,10 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
         project_characters = self._chapter_plan_records(
             project.get("characters", []),
             ("name", "role", "goal", "secret", "personality", "voice", "notes"),
-            field_limit=2000,
-            keep_tail_fields={"notes"},
         )
         project_settings = self._chapter_plan_records(
             project.get("lore", []),
             ("name", "type", "description", "story_known"),
-            field_limit=3000,
-            keep_tail_fields={"description"},
         )
         if creation_wizard_source:
             # The stable project snapshot is the canonical request copy of
@@ -10029,8 +10485,6 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
                     "code", "name", "type", "status", "setup_chapter", "payoff_chapter",
                     "description", "revealed", "remaining_secret", "notes",
                 ),
-                field_limit=2000,
-                keep_tail_fields={"description", "revealed", "remaining_secret"},
             ),
             "existing_chapters": existing_chapters,
         }
@@ -13844,6 +14298,8 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
                     "read_aloud_stop_btn",
                     "read_aloud_scope_combo",
                     "read_aloud_rate_combo",
+                    "read_aloud_voice_combo",
+                    "read_aloud_dialogue_voice_combo",
                 )
                 if (widget := getattr(self, name, None)) is not None
             }

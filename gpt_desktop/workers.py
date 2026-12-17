@@ -2,6 +2,7 @@ import asyncio
 from email.utils import parsedate_to_datetime
 import gc
 import hashlib
+import inspect
 import json
 import math
 import mimetypes
@@ -22,7 +23,7 @@ from copy import deepcopy
 from urllib.parse import quote, urlsplit, urlunsplit
 
 import requests
-from PySide6.QtCore import QThread, Signal
+from PySide6.QtCore import QObject, QRunnable, QThread, QThreadPool, Signal
 
 from .core import (
     IMAGE_DIR,
@@ -653,7 +654,7 @@ def _build_novel_generation_request(
     def finalize(url, headers, payload, request_protocol):
         # This is the single transport gate.  Every provider branch and every
         # protocol-rebuilt request must pass the final payload through it so
-        # future string fields cannot bypass the shared 256K ceiling.
+        # future string fields cannot bypass the shared character limit.
         enforce_novel_request_payload_context_limit(
             payload,
             user_text,
@@ -5487,7 +5488,7 @@ class NovelFrameworkImportWorker(NovelAnalysisWorker):
                                   for stage in plan["stages"]]
             foundation["summary"] = foundation.get("summary") or plan.get("summary", "")
             assessment["foundation"] = foundation
-            assessment = _normalize_framework_analysis(assessment, self.framework_text)
+            assessment = _normalize_framework_analysis(assessment, self.framework_text, model_output=True)
         return {
             "meta": meta,
             "framework_analysis": assessment,
@@ -6044,7 +6045,7 @@ class NovelVolumeIntentWorker(NovelAnalysisWorker):
             if isinstance(nested, dict):
                 data = nested
                 break
-        result = _normalize_creative_intent_contract(data)
+        result = _normalize_creative_intent_contract(data, model_output=True)
         if not result.get("primary_line"):
             raise ValueError("AI没有识别到本卷主线。")
         result["version"] = str(result.get("version", "1") or "1")
@@ -8216,47 +8217,163 @@ def _patch_edge_tts_date_parser():
     DRM._gpt_desktop_date_parser_patched = True
 
 
-class EdgeTTSWorker(QThread):
-    result_ready = Signal(str)
-    failed = Signal(str)
-    progress = Signal(str)
+def _edge_tts_runtime_version(edge_tts_module=None):
+    if edge_tts_module is not None:
+        module_version = str(getattr(edge_tts_module, "__version__", "") or "").strip()
+        if module_version:
+            return module_version
+    try:
+        from importlib.metadata import version
+
+        return str(version("edge-tts") or "").strip()
+    except Exception:
+        return ""
+
+
+def _edge_tts_version_tuple(value):
+    numbers = re.findall(r"\d+", str(value or ""))
+    try:
+        return tuple(int(number) for number in numbers[:3])
+    except (TypeError, ValueError):
+        return ()
+
+
+class _EdgeTTSWorkerSignals(QObject):
+    result_ready = Signal(object, str)
+    failed = Signal(object, str)
+    progress = Signal(object, str)
+    finished = Signal(object)
+
+
+async def _save_edge_tts_audio(text, output_path, voice, rate, should_stop):
+    import edge_tts
+
+    _patch_edge_tts_date_parser()
+    runtime_version = _edge_tts_runtime_version(edge_tts)
+    legacy_retries_left = 2
+    communicate_kwargs = {
+        "rate": rate,
+        "receive_timeout": 60,
+    }
+    try:
+        communicate_parameters = inspect.signature(edge_tts.Communicate).parameters
+    except (TypeError, ValueError):
+        communicate_parameters = {}
+    if "max_retries" in communicate_parameters:
+        communicate_kwargs["max_retries"] = 3
+    if "retry_delay" in communicate_parameters:
+        communicate_kwargs["retry_delay"] = 1.0
+    if "boundary" in communicate_parameters:
+        communicate_kwargs["boundary"] = "SentenceBoundary"
+
+    while True:
+        if should_stop():
+            return False
+        try:
+            # Reopen in write mode on retry so a failed attempt cannot leave
+            # partial or duplicated MP3 data in the final file.
+            boundaries = []
+            with open(output_path, "wb") as audio_file:
+                communicate = edge_tts.Communicate(
+                    text,
+                    voice,
+                    **communicate_kwargs,
+                )
+                async for chunk in communicate.stream():
+                    if should_stop():
+                        return False
+                    if isinstance(chunk, dict):
+                        chunk_type = chunk.get("type")
+                        data = chunk.get("data")
+                    else:
+                        chunk_type = getattr(chunk, "type", "")
+                        data = getattr(chunk, "data", None)
+                    if chunk_type == "SentenceBoundary":
+                        if isinstance(chunk, dict):
+                            offset = chunk.get("offset", 0)
+                            duration = chunk.get("duration", 0)
+                            boundary_text = chunk.get("text", "")
+                        else:
+                            offset = getattr(chunk, "offset", 0)
+                            duration = getattr(chunk, "duration", 0)
+                            boundary_text = getattr(chunk, "text", "")
+                        boundaries.append({
+                            "offset": int(offset or 0),
+                            "duration": int(duration or 0),
+                            "text": str(boundary_text or ""),
+                        })
+                    if chunk_type == "audio" and data:
+                        audio_file.write(data)
+            return None if should_stop() else boundaries
+        except Exception as error:
+            is_legacy_no_audio_error = (
+                type(error).__name__ == "NoAudioReceived"
+                and str(error).strip().lower().startswith("no audio was received")
+            )
+            if not is_legacy_no_audio_error or legacy_retries_left <= 0 or should_stop():
+                raise
+            retry_number = 3 - legacy_retries_left
+            legacy_retries_left -= 1
+            await asyncio.sleep(float(retry_number))
+
+
+class EdgeTTSWorker(QRunnable):
 
     def __init__(self, text, output_path, voice="zh-CN-XiaoxiaoNeural", rate="+0%"):
         super().__init__()
+        self.setAutoDelete(False)
         self.text = str(text or "")
         self.output_path = str(output_path or "")
         self.voice = str(voice or "zh-CN-XiaoxiaoNeural")
         self.rate = str(rate or "+0%")
         self._stop_requested = False
+        self._stop_event = threading.Event()
+        self._started_event = threading.Event()
+        self._done_event = threading.Event()
+        self.read_aloud_boundaries = []
+        self.thread_pool = QThreadPool.globalInstance()
+        self.signals = _EdgeTTSWorkerSignals()
+        self.result_ready = self.signals.result_ready
+        self.failed = self.signals.failed
+        self.progress = self.signals.progress
+        self.finished = self.signals.finished
+
+    def start(self):
+        self.thread_pool.start(self)
 
     def stop(self):
         self._stop_requested = True
-        try:
-            self.requestInterruption()
-        except Exception:
-            pass
+        self._stop_event.set()
+
+    def requestInterruption(self):
+        self.stop()
+
+    def quit(self):
+        self.stop()
+
+    def isRunning(self):
+        return self._started_event.is_set() and not self._done_event.is_set()
+
+    def wait(self, timeout_ms=None):
+        timeout = None if timeout_ms is None or timeout_ms < 0 else timeout_ms / 1000
+        return self._done_event.wait(timeout)
+
+    def deleteLater(self):
+        self.signals.deleteLater()
 
     def _should_stop(self):
-        return bool(self._stop_requested or self.isInterruptionRequested())
+        return self._stop_event.is_set()
 
     async def _save_audio(self):
-        import edge_tts
-
-        _patch_edge_tts_date_parser()
-        communicate = edge_tts.Communicate(self.text, self.voice, rate=self.rate, receive_timeout=10)
-        with open(self.output_path, "wb") as audio_file:
-            async for chunk in communicate.stream():
-                if self._should_stop():
-                    return False
-                if isinstance(chunk, dict):
-                    chunk_type = chunk.get("type")
-                    data = chunk.get("data")
-                else:
-                    chunk_type = getattr(chunk, "type", "")
-                    data = getattr(chunk, "data", None)
-                if chunk_type == "audio" and data:
-                    audio_file.write(data)
-        return not self._should_stop()
+        boundaries = await _save_edge_tts_audio(
+            self.text,
+            self.output_path,
+            self.voice,
+            self.rate,
+            self._should_stop,
+        )
+        self.read_aloud_boundaries = boundaries or []
+        return isinstance(boundaries, list)
 
     def _remove_partial_output(self):
         try:
@@ -8266,12 +8383,13 @@ class EdgeTTSWorker(QThread):
             pass
 
     def run(self):
+        self._started_event.set()
         try:
             if not self.text.strip():
                 raise Exception("没有可朗读的文本。")
             if not self.output_path:
                 raise Exception("没有可用的音频临时路径。")
-            self.progress.emit("正在生成 Edge TTS 语音...")
+            self.progress.emit(self, "正在生成 Edge TTS 语音...")
             completed = asyncio.run(self._save_audio())
             if not completed or self._should_stop():
                 self._remove_partial_output()
@@ -8281,17 +8399,41 @@ class EdgeTTSWorker(QThread):
             if self._should_stop():
                 self._remove_partial_output()
                 return
-            self.result_ready.emit(self.output_path)
+            self.result_ready.emit(self, self.output_path)
         except ModuleNotFoundError:
             if self._should_stop():
                 self._remove_partial_output()
             else:
-                self.failed.emit("缺少 edge-tts 依赖，请先安装 edge-tts。")
+                self.failed.emit(self, "缺少 edge-tts 依赖，请先安装 edge-tts。")
         except Exception as e:
             if self._should_stop():
                 self._remove_partial_output()
             else:
-                self.failed.emit(str(e))
+                runtime_version = _edge_tts_runtime_version()
+                details = [
+                    str(e),
+                    f"edge-tts={runtime_version or '未知版本'}，音色={self.voice}",
+                ]
+                close_code = getattr(e, "close_code", None)
+                received = getattr(e, "received", None)
+                if close_code is not None:
+                    details.append(f"服务端关闭码={close_code}")
+                if received:
+                    details.append(f"服务端响应={', '.join(str(item) for item in received)}")
+                version_tuple = _edge_tts_version_tuple(runtime_version)
+                if (
+                    type(e).__name__ == "NoAudioReceived"
+                    and str(e).strip().lower().startswith("no audio was received")
+                    and version_tuple
+                    and version_tuple < (7, 4, 1)
+                ):
+                    details.append(
+                        "此 edge-tts 版本会把服务端提前断连误报成参数错误；请将启动程序所用环境升级到 edge-tts 7.4.2 或更高版本。"
+                    )
+                self.failed.emit(self, "\n".join(details))
+        finally:
+            self.finished.emit(self)
+            self._done_event.set()
 
 
 def _compact_worker_record(value, fields):

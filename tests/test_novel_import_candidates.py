@@ -22,6 +22,19 @@ from gpt_desktop.novel_utils import _sanitize_import_candidates_for_long_form
 
 
 class NovelImportCandidateTests(unittest.TestCase):
+    def test_candidate_and_review_dossiers_keep_complete_input_fields(self):
+        text = "开头" + "保留资料" * 1100 + "末尾关键事实。"
+        project = {
+            **{key: key + text for key in ("bible", "world_rules", "summary", "timeline")},
+            "characters": [{"name": "陈序", "notes": "人物" + text}],
+            "lore": [{"name": "钟楼", "description": "建筑" + text}],
+            "foreshadow_items": [{"name": "钟声", "description": "线索" + text}],
+        }
+        dossier = _candidate_analysis_dossier_text(project)
+        for key in ("bible", "world_rules", "summary", "timeline", "人物", "建筑", "线索"):
+            self.assertIn(key + text, dossier)
+        self.assertIn("线索" + text, _foreshadow_review_dossier_text(project))
+
     def test_ai_compact_locations_restore_source_without_returning_outline_text(self):
         text = "\n".join([
             "《测试书》",

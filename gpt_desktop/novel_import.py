@@ -7,8 +7,6 @@ from .novel_utils import (
     _chinese_numeral_to_int,
     _character_activity_stats,
     _character_merge_key,
-    _clip_complete_text,
-    _clip_context_text,
     _compact_text,
     _dedupe_text_lines,
     _ensure_foreshadow_codes,
@@ -23,7 +21,6 @@ from .novel_utils import (
     _prepare_character_candidate,
     _project_without_private_notes,
     _record_alias_keys,
-    _select_lines_by_char_budget,
     _stable_character_notes_context,
     _stable_foreshadow_description_context,
     _story_order_from_text,
@@ -2261,7 +2258,7 @@ def _candidate_dossier_detail_score(item, fields):
     return score
 
 
-def _rank_candidate_dossier_characters(project, limit=40):
+def _rank_candidate_dossier_characters(project):
     project = project if isinstance(project, dict) else {}
     characters = project.get("characters", [])
     characters = characters if isinstance(characters, list) else []
@@ -2284,12 +2281,10 @@ def _rank_candidate_dossier_characters(project, limit=40):
         score = count * 1000 + detail_score
         ranked.append((-score, -count, index, item))
     ranked.sort()
-    if limit is None or int(limit or 0) <= 0:
-        return [item for _score, _count, _index, item in ranked]
-    return [item for _score, _count, _index, item in ranked[: int(limit or 0)]]
+    return [item for _score, _count, _index, item in ranked]
 
 
-def _rank_candidate_dossier_lore(project, limit=40):
+def _rank_candidate_dossier_lore(project):
     project = project if isinstance(project, dict) else {}
     lore_items = project.get("lore", [])
     lore_items = lore_items if isinstance(lore_items, list) else []
@@ -2313,12 +2308,10 @@ def _rank_candidate_dossier_lore(project, limit=40):
         score = count * 1000 + detail_score
         ranked.append((-score, -count, index, item))
     ranked.sort()
-    if limit is None or int(limit or 0) <= 0:
-        return [item for _score, _count, _index, item in ranked]
-    return [item for _score, _count, _index, item in ranked[: int(limit or 0)]]
+    return [item for _score, _count, _index, item in ranked]
 
 
-def _rank_candidate_dossier_foreshadows(project, limit=60):
+def _rank_candidate_dossier_foreshadows(project):
     project = project if isinstance(project, dict) else {}
     items = project.get("foreshadow_items", [])
     items = items if isinstance(items, list) else []
@@ -2344,9 +2337,7 @@ def _rank_candidate_dossier_foreshadows(project, limit=60):
             continue
         ranked.append((-score, index if status in {"未埋", "已埋"} else -index, item))
     ranked.sort()
-    if limit is None or int(limit or 0) <= 0:
-        return [item for _score, _tie_index, item in ranked]
-    return [item for _score, _tie_index, item in ranked[: int(limit or 0)]]
+    return [item for _score, _tie_index, item in ranked]
 
 
 def _candidate_analysis_dossier_text(project):
@@ -2361,17 +2352,17 @@ def _candidate_analysis_dossier_text(project):
             meta_lines.append(f"{label}：{value}")
     if meta_lines:
         context_parts.append("项目基础：\n" + "\n".join(meta_lines))
-    for label, key, limit in (
-        ("小说圣经", "bible", 1200),
-        ("世界观/规则", "world_rules", 1000),
-        ("时间线", "timeline", 1400),
-        ("阶段摘要", "summary", 1400),
+    for label, key in (
+        ("小说圣经", "bible"),
+        ("世界观/规则", "world_rules"),
+        ("时间线", "timeline"),
+        ("阶段摘要", "summary"),
     ):
-        value = _clip_context_text(_dedupe_text_lines(project.get(key, "")), limit, keep_tail=True, preserve_lines=True)
+        value = _dedupe_text_lines(project.get(key, ""))
         if value:
             context_parts.append(f"{label}：\n{value}")
     character_lines = []
-    for item in _rank_candidate_dossier_characters(project, limit=0):
+    for item in _rank_candidate_dossier_characters(project):
         if not isinstance(item, dict):
             continue
         name = str(item.get("name", "") or "").strip()
@@ -2382,32 +2373,32 @@ def _candidate_analysis_dossier_text(project):
             for key in ("role", "goal", "secret", "personality", "voice")
             if str(item.get(key, "") or "").strip()
         )
-        notes = _clip_context_text(_stable_character_notes_context(item.get("notes", "")), 180)
+        notes = _stable_character_notes_context(item.get("notes", ""))
         if notes:
             detail = f"{detail}｜已有长期备注：{notes}" if detail else f"已有长期备注：{notes}"
         character_lines.append(f"- {name}｜{detail}" if detail else f"- {name}")
     if character_lines:
         context_parts.append(
             "已有主要人物（同名/别称请合并，不要重复新增）：\n"
-            + "\n".join(_select_lines_by_char_budget(character_lines, 2600, omitted_label="人物"))
+            + "\n".join(character_lines)
         )
     lore_lines = []
-    for item in _rank_candidate_dossier_lore(project, limit=0):
+    for item in _rank_candidate_dossier_lore(project):
         if not isinstance(item, dict):
             continue
         name = str(item.get("name", "") or "").strip()
         if not name:
             continue
         typ = str(item.get("type", "") or "其他").strip()
-        desc = _clip_context_text(_stable_lore_description_delta(item.get("description", "")), 120)
+        desc = _stable_lore_description_delta(item.get("description", ""))
         lore_lines.append(f"- {name}｜{typ}｜{desc}" if desc else f"- {name}｜{typ}")
     if lore_lines:
         context_parts.append(
             "已有设定库（同名/别称请合并，不要重复新增）：\n"
-            + "\n".join(_select_lines_by_char_budget(lore_lines, 2600, omitted_label="设定"))
+            + "\n".join(lore_lines)
         )
     foreshadow_lines = []
-    for item in _rank_candidate_dossier_foreshadows(project, limit=0):
+    for item in _rank_candidate_dossier_foreshadows(project):
         if not isinstance(item, dict):
             continue
         name = str(item.get("name", "") or "").strip()
@@ -2422,13 +2413,13 @@ def _candidate_analysis_dossier_text(project):
             if str(item.get(key, "") or "").strip()
         )
         route = f"｜{route}" if route else ""
-        desc = _clip_context_text(_stable_foreshadow_description_context(item.get("description", "")), 120)
+        desc = _stable_foreshadow_description_context(item.get("description", ""))
         tail = f"｜{desc}" if desc else ""
         foreshadow_lines.append(f"- {head}｜{status}{route}{tail}")
     if foreshadow_lines:
         context_parts.append(
             "已有伏笔（继续补充状态/章节，不要重复新增）：\n"
-            + "\n".join(_select_lines_by_char_budget(foreshadow_lines, 3000, omitted_label="伏笔"))
+            + "\n".join(foreshadow_lines)
         )
     if not context_parts:
         return ""
@@ -2493,7 +2484,7 @@ def _foreshadow_review_dossier_text(project):
         name = str(item.get("name", "") or "").strip()
         if not name:
             continue
-        desc = _clip_complete_text(_stable_foreshadow_description_context(item.get("description", "")), 420)
+        desc = _stable_foreshadow_description_context(item.get("description", ""))
         code = _normalize_foreshadow_code(item.get("code", "")) or f"F{index:04d}"
         line_parts = [
             f"编号：{code}",

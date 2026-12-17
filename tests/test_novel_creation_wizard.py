@@ -749,7 +749,7 @@ class NovelCreationWizardPersistenceTests(unittest.TestCase):
     def test_stage_direction_climax_validation_feedback_is_specific_and_actionable(self):
         dialog, directions = self._stage_direction_batch_dialog()
         directions[1]["key_beats"] = [
-            "进入边城决战",
+            "进入边城决战" + "援军在城外等待。" * 12 + "城门终于打开",
             "援军赶到",
             "对手发动反扑",
             "主角击败对手并夺回城池",
@@ -773,6 +773,7 @@ class NovelCreationWizardPersistenceTests(unittest.TestCase):
         self.assertIn("核心目标兑现后、不再改变核心矛盾结果的处置、关系落点、交接或返家，才移入result", message)
         self.assertIn("不要只机械改索引", message)
         self.assertIn("上轮末阶段节点（按原序，供语义判断）", message)
+        self.assertIn(directions[1]["key_beats"][0], message)
         self.assertIn("4. 主角击败对手并夺回城池", message)
         self.assertIn("6. 安排旧部接管边城", message)
 
@@ -1963,8 +1964,9 @@ class NovelCreationWizardPersistenceTests(unittest.TestCase):
         request_text = wizard.format_creation_context(context, premise_minimal=True)
         self.assertNotIn('"inspiration"', request_text)
         self.assertNotIn('"genre"', request_text)
-        self.assertNotIn('"no_injury"', request_text)
-        self.assertNotIn('"ending"', request_text)
+        self.assertNotIn("项目临时名", request_text)
+        self.assertIn('"no_injury": true', request_text)
+        self.assertIn(author_input["ending"], request_text)
 
     def test_minimal_premise_context_keeps_selected_parameters_and_name_reference(self):
         request_text = wizard.format_creation_context({
@@ -1982,7 +1984,7 @@ class NovelCreationWizardPersistenceTests(unittest.TestCase):
                 "total_words": 500000,
                 "average_chapter_words": 3000,
                 "no_injury": True,
-                "ending": "固定结尾说明不带入第一步",
+                "ending": "保留作者明确要求的结尾方向",
             },
             "naming_reference": {
                 "recent_character_names": ["林澈", "沈闻"],
@@ -1995,8 +1997,8 @@ class NovelCreationWizardPersistenceTests(unittest.TestCase):
         self.assertIn("《旧案归来》", request_text)
         self.assertIn("林澈", request_text)
         self.assertIn("沈闻", request_text)
-        self.assertNotIn("固定结尾说明", request_text)
-        self.assertNotIn("no_injury", request_text)
+        self.assertIn("保留作者明确要求的结尾方向", request_text)
+        self.assertIn('"no_injury": true', request_text)
         self.assertNotIn("不应重复传入", request_text)
 
     def test_core_motive_guidance_is_shared_and_carried_into_foundation(self):
@@ -2416,7 +2418,7 @@ class NovelCreationWizardPersistenceTests(unittest.TestCase):
             ["林澈", "程绛", "齐越"],
         )
 
-    def test_name_reference_returns_100_most_recent_names(self):
+    def test_name_reference_samples_recent_unique_names_without_changing_history(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             history_path = os.path.join(temp_dir, "name_history.json")
             records = [
@@ -2431,10 +2433,12 @@ class NovelCreationWizardPersistenceTests(unittest.TestCase):
                 }, file, ensure_ascii=False)
             with patch.object(wizard, "CREATION_WIZARD_NAME_HISTORY_FILE", history_path):
                 references = wizard._creation_name_references()
-        self.assertEqual(wizard.CREATION_WIZARD_NAME_REFERENCE_LIMIT, 100)
-        self.assertEqual(len(references["recent_character_names"]), 100)
-        self.assertEqual(references["recent_character_names"][0], "人物119")
-        self.assertEqual(references["recent_character_names"][-1], "人物020")
+                current = wizard._creation_name_references(["新角色", "新角色", "人物119"])
+                with open(history_path, encoding="utf-8") as file:
+                    self.assertEqual(json.load(file)["records"], records)
+        recent = [r["name"] for r in reversed(records)]
+        self.assertEqual(references["recent_character_names"], recent[:100])
+        self.assertEqual(current["recent_character_names"], ["新角色", *recent[:99]])
 
     def test_legacy_project_scan_backfills_all_names_by_project_recency(self):
         with tempfile.TemporaryDirectory() as temp_dir:

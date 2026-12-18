@@ -87,6 +87,9 @@ from gpt_desktop.novel_utils import (
     _merge_long_form_state_patch,
     _memory_repair_patch_targets,
     _literalize_long_form_memory_evidence,
+    _active_character_summary_lines,
+    _active_lore_summary_lines,
+    _retained_fact_continuity_details,
     _chapter_logic_audit_blocking_issues,
     _chapter_logic_audit_validation_errors,
     _chapter_reference_score,
@@ -112,6 +115,39 @@ from gpt_desktop.novel_utils import (
 
 
 class NovelLongFormContextTests(unittest.TestCase):
+    def test_active_character_and_lore_summaries_keep_full_selected_fields(self):
+        character_role = "完整身份资料" * 40
+        lore_description = "完整设定证据" * 40
+        project = {
+            "characters": [{"name": "林澈", "role": character_role}],
+            "lore": [{"name": "旧宅", "type": "地点", "description": lore_description}],
+            "chapters": [{"title": "第一章", "text": "林澈回到旧宅。"}],
+        }
+
+        character_lines = _active_character_summary_lines(project, limit=0)
+        lore_lines = _active_lore_summary_lines(project, limit=0)
+
+        self.assertIn(character_role, character_lines[0])
+        self.assertIn(lore_description, lore_lines[0])
+
+    def test_retained_fact_continuity_details_keep_full_text_and_evidence(self):
+        fact = "历史连续性细节" * 100
+        evidence = "原文逐字证据" * 50
+
+        details = _retained_fact_continuity_details(
+            {
+                "fact": fact,
+                "evidence": evidence,
+                "evidence_chapter_index": 3,
+                "continuity_details": [],
+            },
+            "本章新增事实",
+        )
+
+        self.assertEqual(details[0]["fact"], fact)
+        self.assertEqual(details[0]["evidence"], evidence)
+        self.assertEqual(details[0]["source_chapter_index"], 3)
+
     def test_selected_builtin_style_switches_draft_reference_and_review_samples(self):
         from unittest.mock import patch
 
@@ -10337,8 +10373,8 @@ class NovelLongFormContextTests(unittest.TestCase):
         ]
 
         gaps = _long_form_character_identity_gaps_text(project, 0)
-        self.assertIn("C001/甲：goal,secret,voice", gaps)
-        self.assertIn("C002/乙：secret", gaps)
+        self.assertIn("C001/甲：age,gender,goal,secret,voice", gaps)
+        self.assertIn("C002/乙：age,gender,secret", gaps)
         self.assertIn("identity_patch", gaps)
         self.assertIn("没有直接证据的字段保持空", gaps)
 
@@ -10346,7 +10382,7 @@ class NovelLongFormContextTests(unittest.TestCase):
         full_contract = _long_form_update_contract_instructions(project, 0, compact=False)
         for contract in (compact_contract, full_contract):
             self.assertIn("本章空缺人物字段定向检查", contract)
-            self.assertIn("C001/甲：goal,secret,voice", contract)
+            self.assertIn("C001/甲：age,gender,goal,secret,voice", contract)
             self.assertIn("人物字段必须独立判断", contract)
 
     def test_character_create_maps_top_level_identity_fields_into_card(self):

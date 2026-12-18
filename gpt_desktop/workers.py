@@ -3290,7 +3290,7 @@ class NovelAnalysisWorker(QThread):
             "如果这是长文分块的一部分，只提取本片段明确出现或能稳定判断的信息；"
             "没有明确全局增量时，project_materials 对应字段请留空字符串，不要为了填满结构写普通流水账。\n"
             "JSON 结构：{\n"
-            '  "characters": [{"name":"","role":"","goal":"","secret":"","personality":"","voice":"","notes":""}],\n'
+            '  "characters": [{"name":"","age":"","gender":"","role":"","goal":"","secret":"","personality":"","voice":"","notes":""}],\n'
             '  "lore": [{"name":"","type":"地点/日常场景/物件/势力/规则/制度/异常线索/物件与规则/势力与制度/地点与异常边界/术语/事件/其他","description":""}],\n'
             '  "foreshadows": [{"name":"","status":"","setup_chapter":"","payoff_chapter":"","description":"","target_code":"","review_action":"","review_reason":"","evidence":""}],\n'
             '  "project_materials": {"bible":"","world_rules":"","timeline":"","summary":""}\n'
@@ -3317,6 +3317,7 @@ class NovelAnalysisWorker(QThread):
             "正文明确写出人物正在争夺的资源/机缘/位置、要控制或进入的地点、要保护/排除/追杀/阻止的对象，或明确职责与利益诉求时，goal 必须写成当前正文可证实的行动目标；"
             "secret 只有正文直接揭示、承认或由叙述明确确认时才填写，传闻、旁观者猜测、未证实的能力来源和未知境界不得写成 secret；"
             "personality、voice、goal、secret 分别输出，任何一个字段有证据都必须单独保留，不得用‘证据不足’替代有证据字段。"
+            "age 只写正文明确的外显年龄，使用“20岁”“60岁”“300岁”等简洁格式；真实年龄与外显年龄不同时，age 写外显年龄，差异写入 notes；gender 只写正文明确的性别信息，不能按姓名或身份猜测。"
             "notes 只写会帮助后续识别和继承的身份、关系、冲突作用、造成的后果或可复用特征，"
             "不要把完整章节流水账塞进 notes。如果是已有主角/高频人物，notes 只写新增且长期有效的档案变化；"
             "如果只是本章发生了什么、短暂情绪、普通互动、重复性性格表现或已有备注的同义复述，就留空字符串。\n"
@@ -4607,6 +4608,8 @@ class NovelAnalysisWorker(QThread):
                 if item.get("_status_explicit"):
                     existing["_status_explicit"] = True
                 continue
+            if key == "characters" and field in {"age", "gender"} and str(existing.get(field, "") or "").strip():
+                continue
             old = str(existing.get(field, "") or "").strip()
             new = str(item.get(field, "") or "").strip()
             if not new:
@@ -4642,7 +4645,7 @@ class NovelAnalysisWorker(QThread):
                 output,
                 "characters",
                 item,
-                ("role", "goal", "secret", "personality", "voice", "notes"),
+                ("age", "gender", "role", "goal", "secret", "personality", "voice", "notes"),
                 append_fields=("notes",),
             )
         for item in data.get("lore", []) if isinstance(data.get("lore", []), list) else []:
@@ -4841,7 +4844,7 @@ class NovelCandidatePostprocessWorker(NovelAnalysisWorker):
             "3. 只保留确实需要入库或补充到已有档案的长期信息；但不要把本章主要行动人物、冲突人物、造成长期结果的人物当作普通流水账删掉。"
             "普通章节行动、临时情绪、一次性互动、调查过程和流水账不要进入人物备注或设定说明。\n"
             "对于已有主角/高频人物，characters.notes 只允许保留新增且长期有效的人物档案变化；"
-            "如果候选只是本章行动、临时判断、短暂情绪、重复性性格表现、固定笑点或具体道具行为，或已有备注/身份/目标/人物性格/特点/秘密/语言风格的同义复述，必须清空 notes 或删除该人物候选。\n"
+            "如果候选只是本章行动、临时判断、短暂情绪、重复性性格表现、固定笑点或具体道具行为，或已有备注/身份/年龄/性别/目标/人物性格/特点/秘密/语言风格的同义复述，必须清空 notes 或删除该人物候选。\n"
             "3a. characters 中应保留本章直接推动剧情的人、和主角发生冲突/追杀/审问/交易/救援/试探的人、"
             "影响主角资源/去向/身份判断/后续事实的人；但 name 必须是具体人物或可复用单人称谓。"
             "可以保留“黑衣人”“蒙面女子”“白发老者”“苏家管事”等能在后文继续追踪的单个人物称谓；"
@@ -4852,6 +4855,7 @@ class NovelCandidatePostprocessWorker(NovelAnalysisWorker):
             "删除人物候选时不能丢失剧情作用，需把该群体造成的围堵、袭击、传话、误判、资源变化等后果保留到 timeline、summary 或 foreshadows.description。\n"
             "3c. 人物字段必须逐项复核后再合并：有稳定直接对白的候选必须保留 voice；正文明确呈现并会影响后文的长期性格变化才保留 personality；有明确争夺对象、行动方向、职责或利益诉求的候选必须保留 goal；只有正文明确揭示的隐情才保留 secret。"
             "不能因为 secret 不明确而清空同一人物已有的 goal 或 voice，也不能把传闻、推测、未知能力来源合并成 secret；字段有正文证据就不得删除。\n"
+            "age 只保留正文明确的外显年龄，使用“20岁”“60岁”“300岁”等简洁格式；真实年龄差异写入 notes；gender 只保留正文明确的信息，不根据姓名或身份猜测。"
             "人物的 personality、voice 和 notes 都只保留可迁移的长期资料：固定笑点、固定口头禅、固定动作套路、具体食物/道具/地点、某章行为、一次性反应和临时情绪必须清空，不得为了让人物卡看起来完整而保留。\n"
             "4. 如果候选与已有项目档案是同一对象，请使用已有档案中的规范名称；不确定是否同一对象时分开保留，不要强行合并。\n"
             "5. 伏笔要保守：同一线索才合并；只是相似主题但回收目标不同的伏笔要分开。\n"
@@ -4869,7 +4873,7 @@ class NovelCandidatePostprocessWorker(NovelAnalysisWorker):
             "9. 时间线和摘要只承接全局剧情进展，避免和人物备注、设定说明重复表达同一件事。\n"
             "10. 不要把人物备注里的临时内容转写进“本章需继承事实”；章节事实只由正文后的摘要/事实流程负责。\n"
             "JSON 结构：{\n"
-            '  "characters": [{"name":"","role":"","goal":"","secret":"","personality":"","voice":"","notes":""}],\n'
+            '  "characters": [{"name":"","age":"","gender":"","role":"","goal":"","secret":"","personality":"","voice":"","notes":""}],\n'
             '  "lore": [{"name":"","type":"地点/日常场景/物件/势力/规则/制度/异常线索/物件与规则/势力与制度/地点与异常边界/术语/事件/其他","description":""}],\n'
             '  "foreshadows": [{"name":"","status":"","setup_chapter":"","payoff_chapter":"","description":"","target_code":"","review_action":"","review_reason":"","evidence":""}],\n'
             '  "project_materials": {"bible":"","world_rules":"","timeline":"","summary":""}\n'
@@ -4978,6 +4982,7 @@ class NovelFrameworkImportWorker(NovelAnalysisWorker):
             "人物不只抄原文的人物栏目：凡是在章节中有姓名或稳定称谓、实际参与冲突、救援、谈判、调查、决策或造成长期结果，"
             "并且跨两章出现或承担明显剧情作用的人，都要建立人物档案；一次性路人、无名群体和只被顺带提到的人不要加入。"
             "人物档案各字段保持简短，只写一两句事实，不要为了补人物数量扩写；章节定位优先于人物备注。人物的 personality、voice 和 notes 只保留能跨场景继承的性格类别、表达类别、稳定关系底色和长期变化；固定笑点、固定口头禅、固定动作套路、具体食物/道具/地点、某章行为、出场桥段和一次性反应不要写入人物档案。"
+            "age 只写公众能够观察到的外显年龄，格式如20岁、60岁、300岁；真实年龄与外显年龄不一致时，age写外显年龄，差异写入notes。gender只写原文明确的性别信息，不按姓名或身份猜测；没有依据时留空。"
             "设定留稳定的地点、组织、物品与规则；伏笔留以后需要回答的秘密。"
             "完整的实力体系不能只埋在world_rules里：只要原文出现按顺序的修炼境界、武道等级、天赋等级、"
             "段位或其他能力层级，必须在lore中单独返回完整条目，name要明确写成“高武境界体系”“天赋等级体系”"
@@ -5002,7 +5007,7 @@ class NovelFrameworkImportWorker(NovelAnalysisWorker):
             'JSON结构请优先按以下顺序输出，chapter_locations不能省略：{"meta":{"title":"","genre":"","style":"","pov":"","target_words":"","status":"","premise":""},'
             '"chapter_locations":[{"index":1,"start_line":"L000001","end_line":"L000010","anchor":"","characters":["人物名"]}],'
             '"project_materials":{"bible_sections":{"core_setting":"","reader_promise":"","theme":"","main_conflict":"","relationship_foundation":"","ending_direction":""},"bible":"","world_rules":"","timeline":"","summary":""},'
-            '"characters":[{"name":"","role":"","goal":"","secret":"","personality":"","voice":"","notes":""}],'
+            '"characters":[{"name":"","age":"","gender":"","role":"","goal":"","secret":"","personality":"","voice":"","notes":""}],'
             '"lore":[{"name":"","type":"地点/日常场景/物件/势力/规则/制度/异常线索/物件与规则/势力与制度/地点与异常边界/术语/其他","description":""}],'
             '"progression_systems":[{"name":"","type":"规则","description":""}],'
             '"foreshadows":[{"name":"","status":"未埋","setup_chapter":"","payoff_chapter":"","description":""}],'
@@ -6137,7 +6142,7 @@ class NovelVolumeFrameworkWorker(NovelFrameworkImportWorker):
             "严格按小说模板返回：meta 写项目信息；project_materials.bible 只写本卷新增或变更的圣经内容；"
             "project_materials.world_rules 只写本卷新增或变更的世界规则；上一卷圣经和世界规则由程序本地继承，"
             "不要在这两个字段重复改写上一卷原文。确认窗口和最终项目会显示‘上一卷基础资料 + 本卷新增内容’；"
-            "characters 写主要人物；人物的 personality、voice 和 notes 只写能跨场景继承的长期资料，不写固定笑点、固定口头禅、具体道具、固定动作、某章行为或一次性反应；lore 写稳定设定；"
+            "characters 写主要人物；age 只写公众可观察到的外显年龄，格式如20岁、60岁、300岁，真实年龄差异写在notes；gender只写明确设定，不按姓名或身份猜测。人物的 personality、voice 和 notes 只写能跨场景继承的长期资料，不写固定笑点、固定口头禅、具体道具、固定动作、某章行为或一次性反应；lore 写稳定设定；"
             "foreshadows 写需要继续追踪的伏笔。上一卷已经发生的时间线和全局摘要不要填入本卷的 timeline/summary，"
             "它们应由本卷正文完成后再产生。\n"
             "交接资料中的reusable_foreshadows才是本卷默认可用的旧伏笔；被标记为deferred的上一卷旧线不在本次请求中，"
@@ -6150,7 +6155,7 @@ class NovelVolumeFrameworkWorker(NovelFrameworkImportWorker):
             "JSON 结构：{\n"
             '  "meta":{"title":"","genre":"","style":"","pov":"","target_words":"","status":"草稿","premise":""},\n'
             '  "project_materials":{"bible":"","world_rules":"","timeline":"","summary":""},\n'
-            '  "characters":[{"name":"","role":"","goal":"","secret":"","personality":"","voice":"","notes":""}],\n'
+            '  "characters":[{"name":"","age":"","gender":"","role":"","goal":"","secret":"","personality":"","voice":"","notes":""}],\n'
             '  "lore":[{"name":"","type":"地点/日常场景/物件/势力/规则/制度/异常线索/物件与规则/势力与制度/地点与异常边界/术语/事件/其他","description":""}],\n'
             '  "foreshadows":[{"name":"","status":"未埋/已埋/已回收/无需回收/废弃","setup_chapter":"","payoff_chapter":"","description":"","remaining_secret":""}],\n'
             '  "chapter_plan":{"summary":"","stages":[{"id":"","name":"","start_chapter":0,"end_chapter":0,"events":[{"order":1,"text":""}]}],"chapters":[]}\n'
@@ -8238,6 +8243,46 @@ def _edge_tts_version_tuple(value):
         return ()
 
 
+def _edge_tts_is_retryable_error(error):
+    """Return whether an Edge TTS failure is likely a temporary transport error."""
+    retryable_types = {
+        "ClientConnectorError",
+        "ClientConnectorCertificateError",
+        "ClientConnectorSSLError",
+        "ClientOSError",
+        "ServerDisconnectedError",
+        "ConnectionError",
+        "ConnectionResetError",
+        "ConnectionAbortedError",
+        "BrokenPipeError",
+        "TimeoutError",
+    }
+    retryable_markers = (
+        "cannot connect to host",
+        "connection reset",
+        "connection aborted",
+        "connection closed",
+        "server disconnected",
+        "timed out",
+        "timeout",
+        "temporarily unavailable",
+        "ssl handshake",
+        "connector",
+    )
+    current = error
+    visited = set()
+    for _ in range(5):
+        if current is None or id(current) in visited:
+            break
+        visited.add(id(current))
+        type_name = type(current).__name__
+        message = str(current or "").strip().lower()
+        if type_name in retryable_types or any(marker in message for marker in retryable_markers):
+            return True
+        current = getattr(current, "__cause__", None) or getattr(current, "__context__", None)
+    return False
+
+
 class _EdgeTTSWorkerSignals(QObject):
     result_ready = Signal(object, str)
     failed = Signal(object, str)
@@ -8245,12 +8290,14 @@ class _EdgeTTSWorkerSignals(QObject):
     finished = Signal(object)
 
 
-async def _save_edge_tts_audio(text, output_path, voice, rate, should_stop):
+async def _save_edge_tts_audio(text, output_path, voice, rate, should_stop, on_retry=None):
     import edge_tts
 
     _patch_edge_tts_date_parser()
     runtime_version = _edge_tts_runtime_version(edge_tts)
     legacy_retries_left = 2
+    network_retries = 0
+    max_network_retries = 3
     communicate_kwargs = {
         "rate": rate,
         "receive_timeout": 60,
@@ -8263,8 +8310,20 @@ async def _save_edge_tts_audio(text, output_path, voice, rate, should_stop):
         communicate_kwargs["max_retries"] = 3
     if "retry_delay" in communicate_parameters:
         communicate_kwargs["retry_delay"] = 1.0
+    if "connect_timeout" in communicate_parameters:
+        communicate_kwargs["connect_timeout"] = 20
     if "boundary" in communicate_parameters:
         communicate_kwargs["boundary"] = "SentenceBoundary"
+
+    async def wait_before_retry(seconds):
+        deadline = asyncio.get_running_loop().time() + float(seconds)
+        while True:
+            if should_stop():
+                return False
+            remaining = deadline - asyncio.get_running_loop().time()
+            if remaining <= 0:
+                return True
+            await asyncio.sleep(min(0.5, remaining))
 
     while True:
         if should_stop():
@@ -8310,6 +8369,21 @@ async def _save_edge_tts_audio(text, output_path, voice, rate, should_stop):
                 type(error).__name__ == "NoAudioReceived"
                 and str(error).strip().lower().startswith("no audio was received")
             )
+            if (
+                _edge_tts_is_retryable_error(error)
+                and network_retries < max_network_retries
+                and not should_stop()
+            ):
+                network_retries += 1
+                retry_delay = 2.0 * network_retries
+                if on_retry is not None:
+                    on_retry(
+                        f"Edge TTS 网络连接波动，{retry_delay:g} 秒后重试 "
+                        f"（{network_retries}/{max_network_retries}）..."
+                    )
+                if await wait_before_retry(retry_delay):
+                    continue
+                return False
             if not is_legacy_no_audio_error or legacy_retries_left <= 0 or should_stop():
                 raise
             retry_number = 3 - legacy_retries_left
@@ -8371,6 +8445,7 @@ class EdgeTTSWorker(QRunnable):
             self.voice,
             self.rate,
             self._should_stop,
+            on_retry=lambda message: self.progress.emit(self, message),
         )
         self.read_aloud_boundaries = boundaries or []
         return isinstance(boundaries, list)

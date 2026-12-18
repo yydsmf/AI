@@ -385,6 +385,8 @@ class NovelVolumeContinuationTests(unittest.TestCase):
         project["characters"] = [{
             "id": "char-a",
             "name": "沈知夏",
+            "age": "20岁",
+            "gender": "女",
             "role": "女主",
             "goal": "拿回主动权",
             "secret": "知道合同漏洞",
@@ -889,6 +891,8 @@ class NovelVolumeContinuationTests(unittest.TestCase):
         self.assertEqual(handoff["reusable_characters"][0]["secret"], "知道合同漏洞")
         self.assertEqual(handoff["reusable_characters"][0]["voice"], "口语化吐槽")
         self.assertEqual(handoff["reusable_characters"][0]["goal"], "确认录音真相")
+        self.assertEqual(handoff["reusable_characters"][0]["age"], "20岁")
+        self.assertEqual(handoff["reusable_characters"][0]["gender"], "女")
         lore_by_name = {item["name"]: item for item in handoff["reusable_lore"]}
         self.assertEqual(set(lore_by_name), {"顾家董事会", "旧宴会厅"})
         self.assertEqual(lore_by_name["顾家董事会"]["description"], "决定继承权归属。")

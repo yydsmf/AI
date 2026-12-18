@@ -1149,6 +1149,8 @@ def _candidate_detail_text(kind, item):
     if kind == "characters":
         lines = [
             f"姓名：{item.get('name', '')}",
+            f"年龄：{item.get('age', '')}",
+            f"性别：{item.get('gender', '')}",
             f"身份：{item.get('role', '')}",
             f"人物目标：{item.get('goal', '')}",
             f"隐藏秘密：{item.get('secret', '')}",
@@ -1723,6 +1725,8 @@ def _normalize_ai_candidates(data):
         for field, value in item.items():
             if field == "name":
                 continue
+            if group_key == "characters" and field in {"age", "gender"} and str(existing.get(field, "") or "").strip():
+                continue
             if group_key == "foreshadows" and field == "status":
                 if item.get("_status_explicit"):
                     existing["status"] = _merge_foreshadow_status(existing.get("status", ""), value)
@@ -1757,6 +1761,8 @@ def _normalize_ai_candidates(data):
     for item, name in valid_items("characters", "人物", "人物卡", "角色", "角色列表", "character_candidates"):
         normalized_item = {
             "name": name,
+            "age": str(_candidate_field(item, "age", "apparent_age", "public_age", "外显年龄", "年龄") or ""),
+            "gender": str(_candidate_field(item, "gender", "性别") or ""),
             "role": str(_candidate_field(item, "role", "身份", "角色定位", "人物身份", "定位") or ""),
             "goal": str(_candidate_field(item, "goal", "目标", "人物目标", "动机", "诉求") or ""),
             "secret": str(_candidate_field(item, "secret", "秘密", "隐藏秘密", "隐情") or ""),
@@ -1913,6 +1919,9 @@ def _apply_import_candidates(project, candidates, checked):
         for field in fields:
             incoming_value = incoming.get(field, "") if isinstance(incoming, dict) else ""
             incoming_source = incoming
+            if key == "characters" and field in {"age", "gender"}:
+                if str(target_item.get(field, "") or "").strip():
+                    continue
             if key == "foreshadows":
                 if field in {"setup_chapter", "payoff_chapter"}:
                     incoming_source, incoming_value = _foreshadow_chapter_field_source_item(
@@ -2191,7 +2200,7 @@ def _apply_import_candidates(project, candidates, checked):
     result["added"]["characters"], result["merged"]["characters"] = apply_group(
         "characters",
         chars,
-        ("role", "goal", "secret", "personality", "voice", "notes"),
+        ("age", "gender", "role", "goal", "secret", "personality", "voice", "notes"),
         append_fields=("notes",),
     )
     result["added"]["lore"], result["merged"]["lore"] = apply_group(
@@ -2274,7 +2283,16 @@ def _rank_candidate_dossier_characters(project):
         count = int(stat.get("chapters", 0) or 0)
         detail_score = _candidate_dossier_detail_score(
             item,
-            (("role", 160), ("goal", 120), ("secret", 120), ("personality", 100), ("voice", 80), ("notes", 50)),
+            (
+                ("role", 160),
+                ("goal", 120),
+                ("secret", 120),
+                ("personality", 100),
+                ("voice", 80),
+                ("age", 60),
+                ("gender", 50),
+                ("notes", 50),
+            ),
         )
         if count <= 0 and detail_score <= 0:
             continue
@@ -2369,8 +2387,16 @@ def _candidate_analysis_dossier_text(project):
         if not name:
             continue
         detail = "｜".join(
-            str(item.get(key, "") or "").strip()
-            for key in ("role", "goal", "secret", "personality", "voice")
+            f"{label}：{str(item.get(key, '') or '').strip()}"
+            for label, key in (
+                ("外显年龄", "age"),
+                ("性别", "gender"),
+                ("身份", "role"),
+                ("目标", "goal"),
+                ("秘密", "secret"),
+                ("性格/特点", "personality"),
+                ("语言风格", "voice"),
+            )
             if str(item.get(key, "") or "").strip()
         )
         notes = _stable_character_notes_context(item.get("notes", ""))

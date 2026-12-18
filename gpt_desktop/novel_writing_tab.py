@@ -605,6 +605,8 @@ def _volume_handoff_display_text(handoff):
         "last_action": "最后动作",
         "immediate_tension": "即时矛盾",
         "name": "名称",
+        "age": "年龄",
+        "gender": "性别",
         "role": "身份",
         "goal": "目标",
         "secret": "隐藏秘密",
@@ -1805,6 +1807,10 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
     request_settings = Signal()
     _READ_ALOUD_LOOKAHEAD = 3
     _READ_ALOUD_MAX_CONCURRENT = 1
+    _READ_ALOUD_DEFAULT_VOICE = "zh-CN-XiaoxiaoNeural"
+    _READ_ALOUD_DEFAULT_DIALOGUE_VOICE = "zh-CN-YunxiNeural"
+    _READ_ALOUD_DEFAULT_FEMALE_VOICE = "zh-CN-XiaoxiaoNeural"
+    _READ_ALOUD_DEFAULT_PASSERBY_VOICE = "zh-CN-YunxiNeural"
     MODEL_CONFIG_SECTION = "novel"
     FALLBACK_MODELS = ["gpt-4o-mini", "gpt-4.1-mini", "gpt-4o"]
     _MEMORY_POSTPROCESS_ACTIONS = frozenset({
@@ -2000,6 +2006,8 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
         self.read_aloud_speed_override = None
         self.read_aloud_segment_voice = ""
         self.read_aloud_segment_dialogue_voice = ""
+        self.read_aloud_segment_female_voice = ""
+        self.read_aloud_segment_passerby_voice = ""
         self.read_aloud_active_range = None
         self.read_aloud_active_range_key = None
         self.read_aloud_scope = "current"
@@ -2450,15 +2458,114 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
             ("云扬（男）", "zh-CN-YunyangNeural"),
         ]
 
+    def _read_aloud_voice_config_specs(self):
+        return [
+            ("read_aloud_voice", "旁白", self._READ_ALOUD_DEFAULT_VOICE),
+            (
+                "read_aloud_dialogue_voice",
+                "男声对白",
+                self._READ_ALOUD_DEFAULT_DIALOGUE_VOICE,
+            ),
+            (
+                "read_aloud_female_voice",
+                "女声对白",
+                self._READ_ALOUD_DEFAULT_FEMALE_VOICE,
+            ),
+            (
+                "read_aloud_passerby_voice",
+                "路人对白",
+                self._READ_ALOUD_DEFAULT_PASSERBY_VOICE,
+            ),
+        ]
+
+    def _read_aloud_voice_config_value(self, key, default):
+        config = getattr(self, "config", {})
+        config = config if isinstance(config, dict) else {}
+        novel_config = config.get("novel", {})
+        novel_config = novel_config if isinstance(novel_config, dict) else {}
+        voice = str(novel_config.get(key, default) or default).strip()
+        valid = {value for _label, value in self._read_aloud_voice_options()}
+        return voice if voice in valid else default
+
+    def _read_aloud_voice_display_name(self, voice):
+        voice = str(voice or "").strip()
+        for label, value in self._read_aloud_voice_options():
+            if value == voice:
+                return label
+        return voice or "未设置"
+
+    def _update_read_aloud_voice_config_tooltip(self):
+        button = getattr(self, "read_aloud_voice_config_btn", None)
+        if button is None:
+            return
+        summary = "；".join(
+            f"{label}：{self._read_aloud_voice_display_name(self._read_aloud_voice_config_value(key, default))}"
+            for key, label, default in self._read_aloud_voice_config_specs()
+        )
+        button.setToolTip(f"配置 Edge TTS 音色\n{summary}")
+
+    def _open_read_aloud_voice_config_dialog(self):
+        dialog = QDialog(self)
+        dialog.setWindowTitle("音色配置")
+        dialog.setMinimumWidth(360)
+        layout = QVBoxLayout(dialog)
+        layout.setContentsMargins(14, 14, 14, 14)
+        layout.setSpacing(10)
+
+        hint = QLabel("分别设置旁白、男声对白、女声对白和路人对白使用的 Edge TTS 音色。")
+        hint.setWordWrap(True)
+        hint.setObjectName("hint")
+        layout.addWidget(hint)
+
+        form = QFormLayout()
+        form.setFieldGrowthPolicy(QFormLayout.AllNonFixedFieldsGrow)
+        combos = {}
+        for key, label, default in self._read_aloud_voice_config_specs():
+            combo = WideComboBox()
+            for voice_label, voice in self._read_aloud_voice_options():
+                combo.addItem(voice_label, voice)
+            current = self._read_aloud_voice_config_value(key, default)
+            index = combo.findData(current)
+            if index >= 0:
+                combo.setCurrentIndex(index)
+            combos[key] = combo
+            form.addRow(QLabel(label), combo)
+        layout.addLayout(form)
+
+        buttons = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
+
+        if dialog.exec() != QDialog.Accepted:
+            return
+
+        novel_config = self.config.setdefault("novel", {})
+        if not isinstance(novel_config, dict):
+            novel_config = {}
+            self.config["novel"] = novel_config
+        for key, combo in combos.items():
+            novel_config[key] = str(combo.currentData() or "").strip()
+        try:
+            save_config(self.config)
+        except Exception as e:
+            log_debug("小说朗读音色配置保存失败", e)
+            QMessageBox.warning(self, "音色配置", "音色配置保存失败，请稍后重试。")
+            return
+        self._update_read_aloud_voice_config_tooltip()
+        self.set_status_tip("朗读音色配置已保存。")
+
     def _read_aloud_voice_from_config(self):
         config = getattr(self, "config", {})
         config = config if isinstance(config, dict) else {}
         voice = str(
-            config.setdefault("novel", {}).get("read_aloud_voice", "zh-CN-XiaoxiaoNeural")
-            or "zh-CN-XiaoxiaoNeural"
+            config.setdefault("novel", {}).get(
+                "read_aloud_voice", self._READ_ALOUD_DEFAULT_VOICE
+            )
+            or self._READ_ALOUD_DEFAULT_VOICE
         ).strip()
         valid = {value for _label, value in self._read_aloud_voice_options()}
-        return voice if voice in valid else "zh-CN-XiaoxiaoNeural"
+        return voice if voice in valid else self._READ_ALOUD_DEFAULT_VOICE
 
     def _current_read_aloud_voice(self):
         combo = getattr(self, "read_aloud_voice_combo", None)
@@ -2466,13 +2573,13 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
         if not voice:
             voice = self._read_aloud_voice_from_config()
         valid = {value for _label, value in self._read_aloud_voice_options()}
-        return voice if voice in valid else "zh-CN-XiaoxiaoNeural"
+        return voice if voice in valid else self._READ_ALOUD_DEFAULT_VOICE
 
     def _set_read_aloud_voice(self, voice, persist=True):
-        voice = str(voice or "zh-CN-XiaoxiaoNeural").strip()
+        voice = str(voice or self._READ_ALOUD_DEFAULT_VOICE).strip()
         valid = {value for _label, value in self._read_aloud_voice_options()}
         if voice not in valid:
-            voice = "zh-CN-XiaoxiaoNeural"
+            voice = self._READ_ALOUD_DEFAULT_VOICE
         combo = getattr(self, "read_aloud_voice_combo", None)
         if combo is not None:
             index = combo.findData(voice)
@@ -2492,19 +2599,14 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
     def _on_read_aloud_voice_changed(self, _index):
         voice = self._current_read_aloud_voice()
         self._set_read_aloud_voice(voice, persist=True)
-        self.set_status_tip(f"旁白音色已设为 {self.read_aloud_voice_combo.currentText()}。")
+        self.set_status_tip(
+            f"旁白音色已设为 {self._read_aloud_voice_display_name(voice)}。"
+        )
 
     def _read_aloud_dialogue_voice_from_config(self):
-        config = getattr(self, "config", {})
-        config = config if isinstance(config, dict) else {}
-        voice = str(
-            config.setdefault("novel", {}).get(
-                "read_aloud_dialogue_voice", "zh-CN-YunxiNeural"
-            )
-            or "zh-CN-YunxiNeural"
-        ).strip()
-        valid = {value for _label, value in self._read_aloud_voice_options()}
-        return voice if voice in valid else "zh-CN-YunxiNeural"
+        return self._read_aloud_voice_config_value(
+            "read_aloud_dialogue_voice", self._READ_ALOUD_DEFAULT_DIALOGUE_VOICE
+        )
 
     def _current_read_aloud_dialogue_voice(self):
         combo = getattr(self, "read_aloud_dialogue_voice_combo", None)
@@ -2512,13 +2614,13 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
         if not voice:
             voice = self._read_aloud_dialogue_voice_from_config()
         valid = {value for _label, value in self._read_aloud_voice_options()}
-        return voice if voice in valid else "zh-CN-YunxiNeural"
+        return voice if voice in valid else self._READ_ALOUD_DEFAULT_DIALOGUE_VOICE
 
     def _set_read_aloud_dialogue_voice(self, voice, persist=True):
-        voice = str(voice or "zh-CN-YunxiNeural").strip()
+        voice = str(voice or self._READ_ALOUD_DEFAULT_DIALOGUE_VOICE).strip()
         valid = {value for _label, value in self._read_aloud_voice_options()}
         if voice not in valid:
-            voice = "zh-CN-YunxiNeural"
+            voice = self._READ_ALOUD_DEFAULT_DIALOGUE_VOICE
         combo = getattr(self, "read_aloud_dialogue_voice_combo", None)
         if combo is not None:
             index = combo.findData(voice)
@@ -2539,7 +2641,17 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
         voice = self._current_read_aloud_dialogue_voice()
         self._set_read_aloud_dialogue_voice(voice, persist=True)
         self.set_status_tip(
-            f"对白音色已设为 {self.read_aloud_dialogue_voice_combo.currentText()}。"
+            f"男声对白音色已设为 {self._read_aloud_voice_display_name(voice)}。"
+        )
+
+    def _read_aloud_female_voice_from_config(self):
+        return self._read_aloud_voice_config_value(
+            "read_aloud_female_voice", self._READ_ALOUD_DEFAULT_FEMALE_VOICE
+        )
+
+    def _read_aloud_passerby_voice_from_config(self):
+        return self._read_aloud_voice_config_value(
+            "read_aloud_passerby_voice", self._READ_ALOUD_DEFAULT_PASSERBY_VOICE
         )
 
     def _read_aloud_rate_from_config(self):
@@ -3521,6 +3633,8 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
         form = QFormLayout(right)
         self._setup_form(form)
         self.char_name = QLineEdit()
+        self.char_age = QLineEdit()
+        self.char_gender = QLineEdit()
         self.char_role = QLineEdit()
         self.char_goal = QLineEdit()
         self.char_secret = QLineEdit()
@@ -3532,21 +3646,25 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
         )
         self.char_style_favorite_btn.clicked.connect(self._toggle_character_style_favorite)
         self.char_name.setPlaceholderText("填写人物姓名，左侧列表会自动更新。")
+        self.char_age.setPlaceholderText("填写年龄，如：20岁、60岁、300岁；未知可留空。")
+        self.char_gender.setPlaceholderText("填写人物性别；特殊设定可自行说明，未知可留空。")
         self.char_role.setPlaceholderText("例如：国公府世子、女主、反派、师父。")
         self.char_goal.setPlaceholderText("这个人物最想得到什么，或者最想避免什么。")
         self.char_secret.setPlaceholderText("暂时不能让读者或其他角色知道的隐藏信息。")
         self.char_personality.setPlaceholderText("人物性格/特点，比如搞笑、好胜、敏感、嘴硬、优柔寡断。")
         self.char_voice.setPlaceholderText("语言风格分类，比如话多、话少、喜欢开玩笑、无厘头、爱打岔。")
-        for w in (self.char_name, self.char_role, self.char_goal, self.char_secret, self.char_personality, self.char_voice):
+        for w in (self.char_name, self.char_age, self.char_gender, self.char_role, self.char_goal, self.char_secret, self.char_personality, self.char_voice):
             self._wide_field(w)
         self.char_notes = PlainTextEdit()
         self._wide_field(self.char_notes)
         self._expand_text_edit(self.char_notes, 110)
-        self.char_notes.setPlaceholderText("只写长期关系底色、稳定身份变化和后续必须继承的事实；不要写固定笑点、具体剧情动作、道具或一次性反应。")
-        for w in (self.char_name, self.char_role, self.char_goal, self.char_secret, self.char_personality, self.char_voice):
+        self.char_notes.setPlaceholderText("只写长期关系底色、稳定身份变化和后续必须继承的事实；真实年龄与外显年龄不同时也写在这里。不要写固定笑点、具体剧情动作、道具或一次性反应。")
+        for w in (self.char_name, self.char_age, self.char_gender, self.char_role, self.char_goal, self.char_secret, self.char_personality, self.char_voice):
             w.textChanged.connect(self._mark_character_dirty)
         self.char_notes.textChanged.connect(self._mark_character_dirty)
         form.addRow("姓名", self.char_name)
+        form.addRow("年龄", self.char_age)
+        form.addRow("性别", self.char_gender)
         form.addRow("身份", self.char_role)
         form.addRow("人物目标", self.char_goal)
         form.addRow("隐藏秘密", self.char_secret)
@@ -3868,36 +3986,21 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
         self._set_read_aloud_rate(self._read_aloud_rate_from_config(), persist=False)
         row.addWidget(QLabel("语速"))
         row.addWidget(self.read_aloud_rate_combo)
-        self.read_aloud_voice_combo = WideComboBox()
-        for label, value in self._read_aloud_voice_options():
-            self.read_aloud_voice_combo.addItem(label, value)
-        self.read_aloud_voice_combo.setToolTip("选择 Edge TTS 普通话音色。")
-        self.read_aloud_voice_combo.setFixedWidth(132)
-        self.read_aloud_voice_combo.currentIndexChanged.connect(self._on_read_aloud_voice_changed)
-        self._set_read_aloud_voice(self._read_aloud_voice_from_config(), persist=False)
-        row.addWidget(QLabel("旁白"))
-        row.addWidget(self.read_aloud_voice_combo)
-        self.read_aloud_dialogue_voice_combo = WideComboBox()
-        for label, value in self._read_aloud_voice_options():
-            self.read_aloud_dialogue_voice_combo.addItem(label, value)
-        self.read_aloud_dialogue_voice_combo.setToolTip("选择所有引号内对白共用的 Edge TTS 音色。")
-        self.read_aloud_dialogue_voice_combo.setFixedWidth(132)
-        self.read_aloud_dialogue_voice_combo.currentIndexChanged.connect(
-            self._on_read_aloud_dialogue_voice_changed
-        )
-        self._set_read_aloud_dialogue_voice(
-            self._read_aloud_dialogue_voice_from_config(), persist=False
-        )
-        row.addWidget(QLabel("对白"))
-        row.addWidget(self.read_aloud_dialogue_voice_combo)
-
         self.read_aloud_scope_combo = WideComboBox()
         self.read_aloud_scope_combo.setToolTip("选择朗读完整书稿或指定章节。")
-        self.read_aloud_scope_combo.setFixedWidth(120)
+        self.read_aloud_scope_combo.setFixedWidth(250)
         self.read_aloud_scope_combo.currentIndexChanged.connect(self._on_read_aloud_scope_changed)
         row.addWidget(QLabel("朗读范围"))
         row.addWidget(self.read_aloud_scope_combo)
         self._refresh_read_aloud_scope_combo()
+
+        self.read_aloud_voice_config_btn = self._ghost_button(
+            "音色配置", self._open_read_aloud_voice_config_dialog
+        )
+        self.read_aloud_voice_config_btn.setFixedWidth(88)
+        self._update_read_aloud_voice_config_tooltip()
+        row.addWidget(self.read_aloud_voice_config_btn)
+
         for text, target in (
             ("刷新汇总", self.refresh_manuscript),
             ("朗读", self.start_read_aloud),
@@ -4593,6 +4696,8 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
             return
         char = chars[index]
         char["name"] = self.char_name.text().strip()
+        char["age"] = self.char_age.text().strip()
+        char["gender"] = self.char_gender.text().strip()
         char["role"] = self.char_role.text().strip()
         char["goal"] = self.char_goal.text().strip()
         char["secret"] = self.char_secret.text().strip()
@@ -4737,6 +4842,8 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
             return ""
         fields = (
             ("姓名", char.get("name", "")),
+            ("年龄", char.get("age", "")),
+            ("性别", char.get("gender", "")),
             ("身份", char.get("role", "")),
             ("目标", char.get("goal", "")),
             ("秘密", char.get("secret", "")),
@@ -4798,7 +4905,7 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
     def _indexed_sort_key(self, group_key, source_index, item):
         item = item if isinstance(item, dict) else {}
         if group_key == "characters":
-            order = self._first_record_appearance_order(item, ("name", "role", "goal", "secret", "personality", "voice", "notes"))
+            order = self._first_record_appearance_order(item, ("name", "age", "gender", "role", "goal", "secret", "personality", "voice", "notes"))
             name = str(item.get("name", "") or "")
             return (order, str(item.get("name", "") or "").strip() == "", source_index, name)
         if group_key == "lore":
@@ -5511,7 +5618,7 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
         self._loading = True
         try:
             if row is None or row < 0 or row >= len(self.current_project.get("characters", [])):
-                for w in (self.char_name, self.char_role, self.char_goal, self.char_secret, self.char_personality, self.char_voice):
+                for w in (self.char_name, self.char_age, self.char_gender, self.char_role, self.char_goal, self.char_secret, self.char_personality, self.char_voice):
                     w.clear()
                 self.char_notes.clear()
                 self.current_character_index = -1
@@ -5519,6 +5626,8 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
                 return
             char = self.current_project["characters"][row]
             self.char_name.setText(char.get("name", ""))
+            self.char_age.setText(char.get("age", ""))
+            self.char_gender.setText(char.get("gender", ""))
             self.char_role.setText(char.get("role", ""))
             self.char_goal.setText(char.get("goal", ""))
             self.char_secret.setText(char.get("secret", ""))
@@ -6934,6 +7043,8 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
         self.read_aloud_elapsed_seconds = 0
         self.read_aloud_segment_voice = self._current_read_aloud_voice()
         self.read_aloud_segment_dialogue_voice = self._current_read_aloud_dialogue_voice()
+        self.read_aloud_segment_female_voice = self._read_aloud_female_voice_from_config()
+        self.read_aloud_segment_passerby_voice = self._read_aloud_passerby_voice_from_config()
         self.read_aloud_speed_override = self._read_aloud_rate_from_config()
         self.read_aloud_finish_message = "书稿朗读完成。" if str(getattr(self, "read_aloud_scope", "") or "") == "all" else "章节朗读完成。"
         self.read_aloud_playback_active = True
@@ -6961,15 +7072,25 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
             self.set_status_tip("已停止朗读。")
 
     def _read_aloud_hash(self, text):
-        return hashlib.sha1(str(text or "").encode("utf-8")).hexdigest()
+        profile = self._read_aloud_voice_profile_signature()
+        payload = f"{str(text or '')}\x00{profile}"
+        return hashlib.sha1(payload.encode("utf-8")).hexdigest()
 
     def _can_resume_read_aloud(self, text_hash):
+        current_segment = None
+        if 0 <= getattr(self, "read_aloud_segment_index", -1) < len(self.read_aloud_segments):
+            current_segment = self.read_aloud_segments[self.read_aloud_segment_index]
+        retry_failed_segment = bool(
+            isinstance(current_segment, dict)
+            and current_segment.get("error")
+            and not current_segment.get("ready")
+        )
         if not (
             text_hash
             and text_hash == self.read_aloud_text_hash
             and self.read_aloud_segments
             and 0 <= self.read_aloud_segment_index < len(self.read_aloud_segments)
-            and self.read_aloud_resume_position > 0
+            and (self.read_aloud_resume_position > 0 or retry_failed_segment)
             and getattr(self, "read_aloud_segment_voice", "zh-CN-XiaoxiaoNeural")
             == self._current_read_aloud_voice()
             and getattr(
@@ -6978,9 +7099,23 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
                 self._read_aloud_dialogue_voice_from_config(),
             )
             == self._current_read_aloud_dialogue_voice()
+            and getattr(
+                self,
+                "read_aloud_segment_female_voice",
+                self._read_aloud_female_voice_from_config(),
+            )
+            == self._read_aloud_female_voice_from_config()
+            and getattr(
+                self,
+                "read_aloud_segment_passerby_voice",
+                self._read_aloud_passerby_voice_from_config(),
+            )
+            == self._read_aloud_passerby_voice_from_config()
         ):
             return False
         segment = self.read_aloud_segments[self.read_aloud_segment_index]
+        if retry_failed_segment:
+            return True
         return bool(
             segment.get("file")
             and os.path.exists(segment.get("file"))
@@ -7001,23 +7136,284 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
             self.read_aloud_stop_btn.setEnabled(running)
         if hasattr(self, "read_aloud_scope_combo"):
             self.read_aloud_scope_combo.setEnabled(not running)
+        if hasattr(self, "read_aloud_voice_config_btn"):
+            self.read_aloud_voice_config_btn.setEnabled(not running)
         if hasattr(self, "read_aloud_voice_combo"):
             self.read_aloud_voice_combo.setEnabled(not running)
         if hasattr(self, "read_aloud_dialogue_voice_combo"):
             self.read_aloud_dialogue_voice_combo.setEnabled(not running)
 
+    @staticmethod
+    def _read_aloud_normalize_gender(value):
+        text = str(value or "").strip().lower()
+        if not text:
+            return "unknown"
+        if any(marker in text for marker in ("女", "female", "woman", "girl")):
+            return "female"
+        if any(marker in text for marker in ("男", "male", "man", "boy")):
+            return "male"
+        return "unknown"
+
+    def _read_aloud_character_records(self):
+        project = getattr(self, "current_project", {})
+        characters = project.get("characters", []) if isinstance(project, dict) else []
+        records = []
+        if not isinstance(characters, list):
+            return records
+        for index, item in enumerate(characters):
+            if not isinstance(item, dict):
+                continue
+            name = str(item.get("name", "") or "").strip()
+            if not name:
+                continue
+            records.append({
+                "id": str(item.get("id", "") or "").strip() or f"character:{index}",
+                "name": name,
+                "gender": self._read_aloud_normalize_gender(item.get("gender", "")),
+            })
+        return records
+
+    def _read_aloud_voice_profile_signature(self):
+        profile = [
+            (item.get("id", ""), item.get("name", ""), item.get("gender", "unknown"))
+            for item in self._read_aloud_character_records()
+        ]
+        return json.dumps(profile, ensure_ascii=False, separators=(",", ":"))
+
+    @staticmethod
+    def _read_aloud_context_has_passerby_marker(text):
+        return bool(re.search(
+            r"(?:路人|群众|众人|有人|陌生人|队员|巡查队员|年轻队员|另一名队员|两名队员|几名队员|齐声|喊话的是)",
+            str(text or ""),
+        ))
+
+    @staticmethod
+    def _read_aloud_context_has_speech_marker(text):
+        return bool(re.search(
+            r"(?:说|问|答|喊|叫|道|嚷|嘀咕|应道|回应|回道|交代|吩咐|下令|招手|嗓门|声音|耳麦|频道|传来|念叨|安抚|拍着)",
+            str(text or ""),
+        ))
+
+    @staticmethod
+    def _read_aloud_next_quote_start(source, start):
+        positions = [source.find(mark, start) for mark in ("“", "‘", "「", "『", '"')]
+        positions = [position for position in positions if position >= 0]
+        return min(positions) if positions else len(source)
+
+    @staticmethod
+    def _read_aloud_passerby_speaker():
+        return {
+            "speaker_type": "passerby",
+            "speaker_id": "",
+            "speaker_name": "路人对白",
+            "gender": "unknown",
+            "confidence": "unknown",
+        }
+
+    def _read_aloud_nearest_character(self, text, records):
+        source = str(text or "")
+        matches = []
+        for record in records:
+            for match in re.finditer(re.escape(record["name"]), source):
+                matches.append((match.start(), record))
+        if not matches:
+            return None
+        return max(matches, key=lambda item: item[0])[1]
+
+    @staticmethod
+    def _read_aloud_character_speaker(record, confidence="high"):
+        return {
+            "speaker_type": "character",
+            "speaker_id": record.get("id", ""),
+            "speaker_name": record.get("name", ""),
+            "gender": record.get("gender", "unknown"),
+            "confidence": confidence,
+        }
+
+    def _read_aloud_dialogue_speaker(self, source, span_start, span_end, previous=None):
+        records = self._read_aloud_character_records()
+        if not records:
+            return self._read_aloud_passerby_speaker()
+
+        quote_text = source[span_start + 1:span_end - 1].strip()
+        previous_quote_end = max(
+            source.rfind(mark, 0, span_start)
+            for mark in ("”", "’", "」", "』", '"')
+        )
+        same_paragraph = (
+            previous_quote_end >= 0
+            and "\n\n" not in source[previous_quote_end + 1:span_start]
+        )
+        prefix = source[max(0, span_start - 1000):span_start]
+        has_paragraph_break = prefix.endswith("\n\n")
+        prefix_trimmed = prefix.rstrip("\n")
+        prefix_clause = prefix_trimmed.rsplit("\n\n", 1)[-1] if prefix_trimmed else ""
+        if has_paragraph_break and not prefix_clause.rstrip().endswith(("：", ":")):
+            prefix_clause = ""
+        prefix_matches = []
+        for record in records:
+            for match in re.finditer(re.escape(record["name"]), prefix_clause):
+                prefix_matches.append((match.start(), record))
+        prefix_matches.sort(key=lambda item: item[0])
+
+        if prefix_matches:
+            route_position = min(
+                (match.start() for match in re.finditer(
+                    r"(?:路人|群众|众人|队员|巡查队员|年轻队员|另一名队员|两名队员|几名队员)",
+                    prefix_clause,
+                )),
+                default=-1,
+            )
+            attributed = []
+            for name_position, record in prefix_matches:
+                tail = prefix_clause[name_position + len(record["name"]):]
+                compact_tail = tail.rstrip()
+                score = 0
+                if compact_tail.endswith(("：", ":")):
+                    score += 100
+                speech_match = re.search(
+                    r"(?:说|问|答|喊|叫|道|嚷|嘀咕|应道|回应|回道|交代|吩咐|下令|招手|嗓门|声音|耳麦|频道|传来|念叨|安抚|拍着)",
+                    tail,
+                )
+                if speech_match:
+                    score += 60
+                    score -= min(25, speech_match.start() // 5)
+                before_name = prefix_clause[max(0, name_position - 16):name_position]
+                if re.search(r"(?:对|向|朝|给|把|拽|拉|扶|推|看|问|拍|拍着|看着|护着|带着|扶着|拽着|拉着|抱着|推着|和|与|及|、)\s*$", before_name):
+                    score -= 80
+                if score > 0:
+                    attributed.append((score, name_position, record))
+            if attributed:
+                _score, name_position, record = max(
+                    attributed, key=lambda item: (item[0], item[1])
+                )
+                if route_position < 0 or name_position < route_position:
+                    return self._read_aloud_character_speaker(record)
+                return self._read_aloud_passerby_speaker()
+            if route_position >= 0:
+                return self._read_aloud_passerby_speaker()
+        elif self._read_aloud_context_has_passerby_marker(prefix_clause):
+            return self._read_aloud_passerby_speaker()
+
+        pronoun_match = re.search(
+            r"(?:他|她)(?:就|又|便|却|还|才|直接|顺手|抬手|收回|低声|放缓|站在|看着|说道|问道|道|撑着|故意|赶紧|连连|抬头|转身|走近|一把)",
+            prefix_clause,
+        )
+        if pronoun_match:
+            pronoun = pronoun_match.group(0)[0]
+            if not self._read_aloud_context_has_passerby_marker(
+                prefix_clause[pronoun_match.end():]
+            ):
+                nearby = source[max(0, span_start - 600):span_start]
+                nearby_records = [
+                    record for record in records
+                    if record["gender"] == ("female" if pronoun == "她" else "male")
+                    and record["name"] in nearby
+                ]
+                record = self._read_aloud_nearest_character(nearby, nearby_records)
+                if record:
+                    return self._read_aloud_character_speaker(record)
+
+        if same_paragraph and previous and previous.get("speaker_type") == "character":
+            inherited = dict(previous)
+            inherited["confidence"] = "medium"
+            return inherited
+
+        next_quote = self._read_aloud_next_quote_start(source, span_end)
+        suffix_end = min(len(source), max(span_end + 220, next_quote))
+        suffix = source[span_end:suffix_end]
+        if next_quote > span_end:
+            suffix = suffix[: next_quote - span_end]
+        suffix_matches = []
+        for record in records:
+            for match in re.finditer(re.escape(record["name"]), suffix):
+                suffix_matches.append((match.start(), record))
+        suffix_matches.sort(key=lambda item: item[0])
+        if suffix_matches:
+            first_name_position, first_record = suffix_matches[0]
+            target_marker = re.search(
+                rf"(?:{re.escape(first_record['name'])}|{re.escape(first_record['name'][0])}(?:队长|大爷|老|师父|先生|女士))",
+                quote_text,
+            )
+            if target_marker:
+                suffix_matches = suffix_matches[1:]
+                if not suffix_matches:
+                    first_name_position = -1
+                else:
+                    first_name_position, first_record = suffix_matches[0]
+            route_position = min(
+                (match.start() for match in re.finditer(
+                    r"(?:路人|群众|众人|队员|巡查队员|年轻队员|另一名队员|两名队员|几名队员|齐声|喊话的是)",
+                    suffix,
+                )),
+                default=-1,
+            )
+            attribution = suffix[first_name_position:] if first_name_position >= 0 else ""
+            if first_name_position < 0:
+                pass
+            elif route_position >= 0 and route_position < first_name_position:
+                return self._read_aloud_passerby_speaker()
+            elif (
+                first_name_position <= 42
+                or self._read_aloud_context_has_speech_marker(attribution[:80])
+            ):
+                return self._read_aloud_character_speaker(first_record)
+
+        if self._read_aloud_context_has_passerby_marker(prefix + suffix) or re.search(
+            r"(?:跑啊|救命|快来人|防线破了|着火了)", quote_text
+        ):
+            return self._read_aloud_passerby_speaker()
+        return self._read_aloud_passerby_speaker()
+
+    def _read_aloud_voice_for_segment(self, voice_type, speaker=None):
+        if voice_type != "dialogue":
+            return self._current_read_aloud_voice()
+        speaker = speaker if isinstance(speaker, dict) else {}
+        if speaker.get("speaker_type") == "passerby":
+            return self._read_aloud_passerby_voice_from_config()
+        if speaker.get("gender") == "female":
+            return self._read_aloud_female_voice_from_config()
+        return self._current_read_aloud_dialogue_voice()
+
     def _split_read_aloud_segments(self, text, target_chars=850, max_chars=1200):
         source = str(text or "")
         segments = []
+        previous_speaker = None
         for voice_type, span_start, span_end in self._read_aloud_voice_spans(source):
             span_text = source[span_start:span_end]
             span_segments = self._split_read_aloud_text_segments(
                 span_text, target_chars=target_chars, max_chars=max_chars
             )
-            for segment_index, segment in enumerate(span_segments):
+            speaker = (
+                self._read_aloud_dialogue_speaker(source, span_start, span_end, previous_speaker)
+                if voice_type == "dialogue"
+                else None
+            )
+            if speaker and speaker.get("speaker_type") == "character":
+                previous_speaker = speaker
+            elif speaker:
+                previous_speaker = None
+            tts_voice = self._read_aloud_voice_for_segment(voice_type, speaker)
+            for segment in span_segments:
                 segment["start"] += span_start
                 segment["end"] += span_start
                 segment["voice_type"] = voice_type
+                segment["tts_voice"] = tts_voice
+                segment["speaker_spans"] = []
+                if speaker:
+                    segment["speaker_type"] = speaker.get("speaker_type", "passerby")
+                    segment["speaker_id"] = speaker.get("speaker_id", "")
+                    segment["speaker_name"] = speaker.get("speaker_name", "路人对白")
+                    segment["speaker_gender"] = speaker.get("gender", "unknown")
+                    segment["speaker_confidence"] = speaker.get("confidence", "unknown")
+                    segment["speaker_spans"].append({
+                        "start": span_start,
+                        "end": span_end,
+                        "speaker_id": speaker.get("speaker_id", ""),
+                        "speaker_name": speaker.get("speaker_name", "路人对白"),
+                        "gender": speaker.get("gender", "unknown"),
+                        "speaker_type": speaker.get("speaker_type", "passerby"),
+                    })
                 if not self._read_aloud_segment_has_speech(segment["text"]):
                     if segments:
                         previous = segments[-1]
@@ -7033,16 +7429,14 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
                     gap = source[previous["end"]:segment["start"]]
                     segment["text"] = previous["text"] + gap + segment["text"]
                     segment["start"] = previous["start"]
-                if segment_index == 0 and segments and segments[-1]["voice_type"] == voice_type:
+                if segments and segments[-1].get("tts_voice") == tts_voice:
                     previous = segments[-1]
                     gap = source[previous["end"]:segment["start"]]
                     merged_text = previous["text"] + gap + segment["text"]
-                    if (
-                        self._read_aloud_gap_is_nonverbal(gap)
-                        and len(merged_text) <= max_chars
-                    ):
+                    if len(merged_text) <= max_chars:
                         previous["text"] = merged_text
                         previous["end"] = segment["end"]
+                        previous.setdefault("speaker_spans", []).extend(segment.get("speaker_spans", []))
                         continue
                 segments.append(segment)
         if segments and segments[-1].pop("pending_prefix", False):
@@ -7267,11 +7661,8 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
             worker = EdgeTTSWorker(
                 segment.get("text", ""),
                 path,
-                voice=(
-                    self._current_read_aloud_dialogue_voice()
-                    if segment.get("voice_type") == "dialogue"
-                    else self._current_read_aloud_voice()
-                ),
+                voice=segment.get("tts_voice")
+                or self._read_aloud_voice_for_segment(segment.get("voice_type", "narration")),
                 rate="+0%",
             )
             worker.read_aloud_segment_index = index
@@ -7324,9 +7715,13 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
         index = getattr(worker, "read_aloud_segment_index", -1)
         if workers.get(index) is not worker:
             return
-        self.set_status_tip(
-            f"正在生成第 {index + 1}/{len(self.read_aloud_segments)} 段语音..."
-        )
+        message = str(message or "").strip()
+        if message and "重试" in message:
+            self.set_status_tip(f"第 {index + 1}/{len(self.read_aloud_segments)} 段：{message}")
+        else:
+            self.set_status_tip(
+                f"正在生成第 {index + 1}/{len(self.read_aloud_segments)} 段语音..."
+            )
 
     def _on_read_aloud_segment_ready(self, worker, path):
         workers = getattr(self, "read_aloud_workers", {})
@@ -7591,8 +7986,21 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
 
     def _show_read_aloud_segment_error(self, index, error):
         log_debug("小说 Edge TTS 朗读失败", error)
-        self.stop_read_aloud(silent=True, keep_resume=False)
-        QMessageBox.warning(self, "朗读失败", str(error))
+        self.stop_read_aloud(silent=True, keep_resume=True)
+        self.read_aloud_segment_index = max(0, int(index or 0))
+        self.read_aloud_resume_position = 0
+        self.read_aloud_file = ""
+        self.set_status_tip(
+            f"第 {self.read_aloud_segment_index + 1}/{len(self.read_aloud_segments)} 段语音生成失败，"
+            "已保留前面已生成的语音。"
+        )
+        QMessageBox.warning(
+            self,
+            "朗读失败",
+            f"第 {self.read_aloud_segment_index + 1} 段语音生成失败。\n\n"
+            "已经生成的语音已保留，点击“朗读”后会从当前段继续重试。\n\n"
+            f"{error}",
+        )
 
     def _cleanup_read_aloud_worker(self, worker):
         workers = getattr(self, "read_aloud_workers", {})
@@ -8446,6 +8854,9 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
                 for field, value in item.items():
                     if field == "name":
                         continue
+                    if key == "characters" and field in {"age", "gender"}:
+                        if str(existing.get(field, "") or "").strip():
+                            continue
                     field_source_item = item
                     if key == "foreshadows" and field in {"setup_chapter", "payoff_chapter"}:
                         field_source_item, value = _foreshadow_chapter_field_source_item(
@@ -8775,6 +9186,29 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
             self._set_candidate_postprocess_state("")
             return False
         raw_candidates = _normalize_ai_candidates(data)
+        existing_by_alias = {}
+        for existing in _normalize_import_candidates(self.import_candidates).get("characters", []):
+            aliases = _record_alias_keys(existing, name_key="name")
+            canonical_key = _character_merge_key(existing)
+            if canonical_key:
+                aliases.add(canonical_key)
+            for alias in aliases:
+                existing_by_alias.setdefault(alias, existing)
+        for candidate in raw_candidates.get("characters", []):
+            aliases = _record_alias_keys(candidate, name_key="name")
+            canonical_key = _character_merge_key(candidate)
+            if canonical_key:
+                aliases.add(canonical_key)
+            existing = next(
+                (existing_by_alias[key] for key in aliases if key in existing_by_alias),
+                None,
+            )
+            if not isinstance(existing, dict):
+                continue
+            for field in ("age", "gender"):
+                existing_value = str(existing.get(field, "") or "").strip()
+                if existing_value:
+                    candidate[field] = existing_value
         self.import_candidates, self._last_candidate_auto_cleanup_report = _sanitize_import_candidates_for_long_form(
             self.current_project,
             raw_candidates,
@@ -10338,7 +10772,7 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
             planning_profile["core_motive"] = wizard_core_motive
         project_characters = self._chapter_plan_records(
             project.get("characters", []),
-            ("name", "role", "goal", "secret", "personality", "voice", "notes"),
+            ("name", "age", "gender", "role", "goal", "secret", "personality", "voice", "notes"),
         )
         project_settings = self._chapter_plan_records(
             project.get("lore", []),
@@ -14298,6 +14732,7 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
                     "read_aloud_stop_btn",
                     "read_aloud_scope_combo",
                     "read_aloud_rate_combo",
+                    "read_aloud_voice_config_btn",
                     "read_aloud_voice_combo",
                     "read_aloud_dialogue_voice_combo",
                 )
@@ -19510,6 +19945,17 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
                 continue
             record = _new_character(index)
             record["name"] = str(item.get("name", "") or "").strip() or record["name"]
+            record["age"] = str(
+                item.get("age", "")
+                or item.get("apparent_age", "")
+                or item.get("public_age", "")
+                or item.get("外显年龄", "")
+                or item.get("年龄", "")
+            ).strip()
+            record["gender"] = str(
+                item.get("gender", "")
+                or item.get("性别", "")
+            ).strip()
             record["role"] = str(
                 item.get("role", "")
                 or item.get("identity", "")

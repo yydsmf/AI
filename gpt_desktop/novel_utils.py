@@ -218,7 +218,6 @@ LONG_FORM_MAX_LONG_TERM_EVENTS = 8
 LONG_FORM_MAX_RECORD_UPDATES = 6
 LONG_FORM_MAX_STATE_ITEMS = 10
 LONG_FORM_MAX_FACT_CONTINUITY_DETAILS = 6
-LONG_FORM_FACT_CONTINUITY_DETAIL_LIMIT = 1200
 # The model may return the semantic state delta once and let the client expand
 # deterministic review/index fields. Existing version-2 payloads remain valid.
 LONG_FORM_COMPACT_DELTA_VERSION = 1
@@ -639,6 +638,14 @@ def _prepare_character_candidate(item, default_notes="AI 分析候选"):
         notes = f"{notes}\n别称：{name}" if notes else f"别称：{name}"
     return {
         "name": canonical_name,
+        "age": str(
+            item.get("age", "")
+            or item.get("apparent_age", "")
+            or item.get("public_age", "")
+            or item.get("外显年龄", "")
+            or item.get("年龄", "")
+        ),
+        "gender": str(item.get("gender", "") or item.get("性别", "")),
         "role": role,
         "goal": str(item.get("goal", "") or ""),
         "secret": str(item.get("secret", "") or ""),
@@ -2072,6 +2079,8 @@ def _new_character(index):
     return {
         "id": uuid.uuid4().hex,
         "name": f"人物 {index + 1}",
+        "age": "",
+        "gender": "",
         "role": "",
         "goal": "",
         "secret": "",
@@ -2230,6 +2239,13 @@ def _merge_character_identity_fields(record, incoming_fields):
         return {}
 
     changed = {}
+    for field in ("age", "gender"):
+        incoming = str(incoming_fields.get(field, "") or "").strip()
+        current = str(record.get(field, "") or "").strip()
+        if incoming and not current:
+            record[field] = incoming
+            changed[field] = incoming
+
     for field in ("role", "goal", "secret", "personality", "voice"):
         incoming = str(incoming_fields.get(field, "") or "").strip()
         current = str(record.get(field, "") or "").strip()
@@ -2274,6 +2290,8 @@ def _character_identity_fields_from_item(item):
         return {}
 
     aliases = {
+        "age": ("age", "apparent_age", "public_age", "外显年龄", "年龄"),
+        "gender": ("gender", "性别"),
         "role": ("role", "identity", "character_role", "身份", "角色定位", "人物身份", "定位"),
         "goal": ("goal", "target", "motive", "motivation", "objective", "目标", "人物目标", "动机", "诉求"),
         "secret": ("secret", "hidden_secret", "private_secret", "秘密", "隐藏秘密", "隐情"),
@@ -3124,8 +3142,19 @@ def _normalize_project(data):
         for char in base["characters"]:
             if not str(char.get("id", "") or "").strip():
                 char["id"] = uuid.uuid4().hex
+            if not str(char.get("age", "") or "").strip():
+                char["age"] = next(
+                    (
+                        char.get(field)
+                        for field in ("apparent_age", "public_age", "外显年龄", "年龄")
+                        if str(char.get(field, "") or "").strip()
+                    ),
+                    "",
+                )
+            if not str(char.get("gender", "") or "").strip():
+                char["gender"] = char.get("性别", "")
             for key in (
-                "id", "name", "role", "goal", "secret", "personality", "voice",
+                "id", "name", "age", "gender", "role", "goal", "secret", "personality", "voice",
                 "style_favorite_id", "notes",
             ):
                 char[key] = _as_text(char.get(key, ""))
@@ -3520,7 +3549,7 @@ def _build_volume_handoff_source(project):
     character_records = [
         _volume_handoff_record(
             item,
-            ("name", "role", "goal", "secret", "personality", "voice", "notes"),
+            ("name", "age", "gender", "role", "goal", "secret", "personality", "voice", "notes"),
         )
         for item in project.get("characters", []) if isinstance(item, dict) and str(item.get("name", "") or "").strip()
     ]
@@ -3590,7 +3619,7 @@ def _build_volume_handoff_source(project):
     records = {
         "characters": _compact_volume_handoff_records(
             character_records,
-            ("name", "role", "goal", "secret", "personality", "voice", "notes"),
+            ("name", "age", "gender", "role", "goal", "secret", "personality", "voice", "notes"),
         ),
         "lore": _compact_volume_handoff_records(
             lore_records,
@@ -3651,7 +3680,7 @@ def _build_volume_handoff_record_catalog(project):
     characters = [
         _volume_handoff_record(
             item,
-            ("id", "name", "role", "goal", "secret", "personality", "voice", "notes"),
+            ("id", "name", "age", "gender", "role", "goal", "secret", "personality", "voice", "notes"),
         )
         for item in project.get("characters", [])
         if isinstance(item, dict) and str(item.get("name", "") or "").strip()
@@ -4750,14 +4779,16 @@ def _active_character_summary_lines(project, limit=12):
     selected = ranked if limit is None or int(limit or 0) <= 0 else ranked[: int(limit or 0)]
     for _score, _index, name, char, stat in selected:
         detail_parts = []
-        for label, field, clip_limit in (
-            ("身份", "role", 80),
-            ("目标", "goal", 120),
-            ("秘密", "secret", 100),
-            ("性格/特点", "personality", 100),
-            ("语言", "voice", 100),
+        for label, field in (
+            ("外显年龄", "age"),
+            ("性别", "gender"),
+            ("身份", "role"),
+            ("目标", "goal"),
+            ("秘密", "secret"),
+            ("性格/特点", "personality"),
+            ("语言", "voice"),
         ):
-            value = _clip_complete_text(char.get(field, ""), clip_limit)
+            value = str(char.get(field, "") or "").strip()
             if value:
                 detail_parts.append(f"{label}：{value}")
         last_chapter = str(stat.get("last_chapter", "") or "").strip()
@@ -4787,9 +4818,7 @@ def _active_lore_summary_lines(project, limit=12):
     selected = ranked if limit is None or int(limit or 0) <= 0 else ranked[: int(limit or 0)]
     for _score, _index, name, item, stat in selected:
         typ = str(item.get("type", "") or "其他").strip()
-        desc = _clip_complete_text(
-            _stable_lore_description_context(item.get("description", "")), 160
-        )
+        desc = _stable_lore_description_context(item.get("description", ""))
         last_chapter = str(stat.get("last_chapter", "") or "").strip()
         progress = f"出现 {stat.get('chapters', 0)} 章"
         if last_chapter:
@@ -5763,6 +5792,8 @@ _PROJECT_SEARCH_FIELD_LABELS = {
     "style_reference": "正文风格参考",
     "draft_note": "全局备注",
     "name": "名称",
+    "age": "年龄",
+    "gender": "性别",
     "role": "身份",
     "goal": "目标",
     "secret": "秘密",
@@ -6665,8 +6696,11 @@ def _chapter_list_text(index, chap):
 def _character_list_text(index, char):
     char = char if isinstance(char, dict) else {}
     name = char.get("name") or f"人物 {index + 1}"
+    age = str(char.get("age", "") or "").strip()
+    gender = str(char.get("gender", "") or "").strip()
     role = str(char.get("role", "") or "").strip().replace("\r", " ").replace("\n", " ")
-    return f"{name}  ·  {role}" if role else str(name)
+    details = "  ·  ".join(value for value in (age, gender, role) if value)
+    return f"{name}  ·  {details}" if details else str(name)
 
 
 def _lore_list_text(index, lore):
@@ -11220,7 +11254,7 @@ def _long_form_character_identity_gaps_text(project, chapter_index):
     for item_id in selected_ids:
         record = records_by_id.get(item_id, {})
         missing = [
-            field for field in ("goal", "secret", "voice")
+            field for field in ("age", "gender", "goal", "secret", "voice")
             if not str(record.get(field, "") or "").strip()
         ]
         if not missing:
@@ -12320,6 +12354,8 @@ def _long_form_update_contract_example(project, chapter_index):
                     "state": "当前动态状态，不重写永久身份、长期目标、秘密或语言",
                     "changes": ["本章长期变化"],
                     "canon": {
+                        "age": "正文明确的外显年龄，如20岁；真实年龄差异写入notes",
+                        "gender": "正文明确的性别；无证据留空",
                         "role": "正文明确的身份",
                         "goal": "正文明确的目标；无证据留空",
                         "secret": "正文明确且值得保留的隐情；无证据留空",
@@ -12537,6 +12573,7 @@ def _long_form_compact_update_contract_instructions(project, chapter_index):
         '物件状态用key标识物件；对应设定卡时另填lore_ref为已有L引用或本次新建的NL临时key，不能把物件key当作设定引用。'
         "人物卡：只为有明确姓名或稳定称谓、后续会再次出场或持续影响关系/主线的具体人物create；一次性路人、无名群体和只完成单章功能的人物不要建卡。新人物create使用NC临时key，新设定create使用NL临时key，并填写稳定名称和canon；人物canon的role、goal、secret、personality、voice、notes逐项只填写最终正文能够支持的内容，不能为了填满字段猜测。人物字段必须独立判断：直接对白足够辨识时必须提取voice；正文明确呈现出可长期保留的性格变化时才提取personality；明确争夺资源/机缘、控制或进入地点、保护/排除/追杀/阻止对象、职责或利益诉求时必须提取goal；只有正文明确揭示的隐情才提取secret。personality和voice都只保留能够迁移到其它场景的长期特点，notes只保留稳定关系底色、长期身份变化或后文必须继承的资料；固定笑点、固定口头禅、固定动作套路、具体食物/道具/地点、某章行为、出场桥段、一次性反应和临时情绪不得写入人物卡。不能因为secret无证据而连带留空goal、personality或voice。"
         "已有人物若正文补出了此前空缺的身份、目标、秘密、人物性格/特点或语言风格，使用identity_patch逐项补齐；程序保留已有内容，并只追加正文有证据的新补充，不覆盖或替换旧资料。"
+        "年龄只写正文明确的外显年龄，格式如20岁、60岁、300岁；真实年龄与外显年龄不一致时，age写外显年龄，差异写入notes。gender只写正文明确的性别，不按姓名或身份猜测。age和gender仅在原卡字段为空时通过identity_patch补入，已有值保留。"
         "如果正文把已有的姓名未明或临时称谓人物正式命名，必须沿用原人物ref并用update填写name为正式姓名，"
         "不得新建第二张人物卡；只有正文没有对应旧人物时才create。"
         "临时称谓人物正式命名时必须输出："
@@ -12727,6 +12764,7 @@ def _long_form_update_contract_instructions(project, chapter_index, compact=Fals
             "state_lifecycle_review.scope必须为current_chapter；复核本章已选及本章触及的物件、冲突和任务。"
         )
         + "record_updates只记录动态状态和本章变化；新人物使用canon逐项填写正文有证据的身份、目标、秘密、人物性格/特点、语言风格和长期备注，不能猜测。人物字段必须独立判断：直接对白足够辨识时必须提取voice；正文明确呈现出可长期保留的性格变化时才提取personality；明确争夺资源/机缘、控制或进入地点、保护/排除/追杀/阻止对象、职责或利益诉求时必须提取goal；只有正文明确揭示的隐情才提取secret。personality和voice都只保留能够迁移到其它场景的长期特点，notes只保留稳定关系底色、长期身份变化或后文必须继承的资料；固定笑点、固定口头禅、固定动作套路、具体食物/道具/地点、某章行为、出场桥段、一次性反应和临时情绪不得写入人物卡。不能因为secret无证据而连带留空goal、personality或voice。已有角色只在正文补出原卡空缺信息时使用identity_patch逐项补齐，程序保留已有内容并追加明确的新补充，不覆盖或替换旧资料。"
+        + "年龄只写正文明确的外显年龄，格式如20岁、60岁、300岁；真实年龄差异写入notes。性别只写正文明确的信息，不按姓名或身份猜测。已有卡片的age和gender仅在字段为空时补入，不覆盖已有值。"
         "已有临时人物在正文中获得正式姓名时，必须用原ref加name完成同一ID升级，evidence_quote包含姓名并支持同一人；不能把正式姓名另建为新人物。"
         "所有fact_updates、record_updates和foreshadow_updates必须附带最终正文中连续逐字出现的8-60字evidence_quote。"
         "keep不改写事实，可不填evidence_quote；其余事实操作必须有逐字证据。"
@@ -20860,7 +20898,6 @@ def _retained_fact_continuity_details(record, incoming_fact):
     )
     result = []
     seen = set()
-    used = 0
     for candidate in candidates:
         if isinstance(candidate, dict):
             fact = str(candidate.get("fact", "") or "").strip()
@@ -20877,34 +20914,15 @@ def _retained_fact_continuity_details(record, incoming_fact):
             or (incoming_compact and compact in incoming_compact)
         ):
             continue
-        remaining = LONG_FORM_FACT_CONTINUITY_DETAIL_LIMIT - used
-        if remaining <= 0:
-            break
-        fact_limit = min(500, remaining)
-        fact = _clip_context_text(
-            fact,
-            fact_limit,
-            preserve_lines=True,
-        )
-        if len(fact) > fact_limit:
-            fact = fact[:fact_limit]
         if not fact:
             continue
         normalized = {"fact": fact}
         if source_index:
             normalized["source_chapter_index"] = source_index
         if evidence:
-            evidence_limit = min(160, max(0, remaining - len(fact)))
-            if evidence_limit:
-                normalized_evidence = _clip_context_text(
-                    evidence,
-                    evidence_limit,
-                    preserve_lines=True,
-                )
-                normalized["evidence"] = normalized_evidence[:evidence_limit]
+            normalized["evidence"] = evidence
         result.append(normalized)
         seen.add(compact)
-        used += len(fact) + len(str(normalized.get("evidence", "") or ""))
         if len(result) >= LONG_FORM_MAX_FACT_CONTINUITY_DETAILS:
             break
     return result
@@ -21048,7 +21066,7 @@ def _apply_long_form_memory_update_unchecked(project, chapter_index, payload, up
     record_updates = payload.get("record_updates", {}) if isinstance(payload.get("record_updates"), dict) else {}
     promotions = _verified_character_promotions(project, payload, final_text or chapter.get("text") or "")
     for kind, project_key, factory, canon_fields in (
-        ("characters", "characters", _new_character, ("role", "goal", "secret", "personality", "voice", "notes")),
+        ("characters", "characters", _new_character, ("age", "gender", "role", "goal", "secret", "personality", "voice", "notes")),
         ("lore", "lore", _new_lore, ("type", "description")),
     ):
         records = project.setdefault(project_key, [])
@@ -21958,6 +21976,8 @@ def _build_chapter_ai_context(project, chapter_index, action):
         if not name:
             continue
         fields = [
+            ("外显年龄", "age"),
+            ("性别", "gender"),
             ("身份", "role"),
             ("目标", "goal"),
             ("性格/特点", "personality"),
@@ -22407,6 +22427,7 @@ def _build_chapter_ai_context(project, chapter_index, action):
         "章节提纲是创作计划，不等同于已经发生的事实；如与已确认正文事实冲突，保留本章剧情目标，并按已确认时间顺序、人物视角和物件状态自然调整细节。",
         "不得改写已发生事实；如果资料冲突，优先保留更具体、更新、更接近当前章节的记录。",
         "续写时要继承人物公开目标、故事内已知动机、人物性格/特点、称呼和语言风格，以及伤势、物品、地点、关系和情绪变化。",
+        "人物卡age记录公众可观察到的外显年龄；notes中真实年龄与外显年龄的差异属于作者资料，只有当前剧情允许揭示且有上下文依据时才能写入正文，不得自动暴露。",
         "人物卡中的人物性格/特点、语言风格和长期备注只作为可跨场景继承的长期参考，不是本章剧情任务；固定笑点、固定口头禅、固定动作、具体食物/道具/地点、某次行为和一次性反应不应被重复放大，人物的说话和行动随当前场景、关系、压力和结果自然变化。",
         "跨章开头必须继承上一章结尾状态：时间、天气、地点、人物位置、人物手中物品、身体状态和未完成动作不能凭空回退。",
         "上一章结尾原文已经发布，不能把末句、对白、声音、动作落点、结论或情绪再次原样或同义写出；"

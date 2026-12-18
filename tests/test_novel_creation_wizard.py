@@ -11,6 +11,19 @@ from gpt_desktop.novel_utils import _normalize_mainline_pressure_curve
 
 
 class NovelCreationWizardPersistenceTests(unittest.TestCase):
+    def test_character_transport_restores_age_and_gender_in_compact_shapes(self):
+        compact = wizard._expand_character_transport({
+            "n": "林澈", "a": "20岁", "x": "女",
+        })
+        positional = wizard._expand_character_transport([
+            "林澈", "身份", "目标", "秘密", "谨慎", "直白", "长期关系", "20岁", "女",
+        ])
+
+        for record in (compact, positional):
+            self.assertEqual(record["name"], "林澈")
+            self.assertEqual(record["age"], "20岁")
+            self.assertEqual(record["gender"], "女")
+
     def test_every_wizard_batch_requests_high_for_all_models(self):
         batches = (
             ("premise", ""), ("bible", "stage_directions"),

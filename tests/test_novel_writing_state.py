@@ -351,7 +351,8 @@ class NovelWritingStateTests(unittest.TestCase):
             "characters": [{"style_favorite_id": "removed-style"}],
         }
         for field, value in (
-            ("name", "主角"), ("role", "学生"), ("goal", "完成学业"),
+            ("name", "主角"), ("age", "20岁"), ("gender", "女"),
+            ("role", "学生"), ("goal", "完成学业"),
             ("secret", "秘密"), ("personality", "谨慎"), ("voice", "自然"),
         ):
             setattr(tab, f"char_{field}", _FakeLineEdit(value))
@@ -368,6 +369,8 @@ class NovelWritingStateTests(unittest.TestCase):
         upsert.assert_not_called()
         char = tab.current_project["characters"][0]
         self.assertEqual(char["style_favorite_id"], "")
+        self.assertEqual(char["age"], "20岁")
+        self.assertEqual(char["gender"], "女")
         self.assertEqual(char["personality"], "谨慎")
         self.assertEqual(char["voice"], "自然")
         self.assertEqual(char["notes"], "长期备注")
@@ -2361,6 +2364,24 @@ class NovelWritingStateTests(unittest.TestCase):
             "auto_expand_resume_required",
             _project_without_private_notes(project)["chapters"][0],
         )
+
+    def test_normalize_project_uses_first_nonempty_legacy_character_age(self):
+        project = _normalize_project({
+            "characters": [
+                {
+                    "name": "甲", "age": "", "apparent_age": "", "public_age": "20岁",
+                    "gender": "", "性别": "女",
+                },
+                {"name": "乙", "age": "", "外显年龄": "60岁"},
+                {"name": "丙", "age": "300岁", "public_age": "20岁"},
+            ],
+        })
+
+        self.assertEqual(
+            [item["age"] for item in project["characters"]],
+            ["20岁", "60岁", "300岁"],
+        )
+        self.assertEqual(project["characters"][0]["gender"], "女")
 
     def test_normalize_project_assigns_stable_foreshadow_codes(self):
         project = _normalize_project({
@@ -4828,7 +4849,9 @@ class NovelWritingStateTests(unittest.TestCase):
         tab = NovelWritingTab.__new__(NovelWritingTab)
         tab.current_project = {"characters": [], "lore": [], "foreshadow_items": [], "chapters": []}
         tab.import_candidates = {
-            "characters": [{"name": "赵明", "notes": "旧候选"}],
+            "characters": [{
+                "name": "赵明", "age": "20岁", "gender": "女", "notes": "旧候选",
+            }],
             "lore": [],
             "foreshadows": [],
             "project_materials": {},
@@ -4836,13 +4859,17 @@ class NovelWritingStateTests(unittest.TestCase):
         tab.candidate_postprocess_state = {"status": "pending"}
 
         tab._apply_candidate_postprocess_result({
-            "characters": [{"name": "赵明", "notes": "合并后的候选"}],
+            "characters": [{
+                "name": "赵明", "gender": "男", "notes": "合并后的候选",
+            }],
             "lore": [],
             "foreshadows": [],
             "project_materials": {},
         })
 
         self.assertEqual(tab.import_candidates["characters"][0]["notes"], "合并后的候选")
+        self.assertEqual(tab.import_candidates["characters"][0]["age"], "20岁")
+        self.assertEqual(tab.import_candidates["characters"][0]["gender"], "女")
         self.assertEqual(tab.candidate_postprocess_state, {})
 
     def test_apply_empty_candidate_postprocess_result_keeps_chunk_candidates(self):
@@ -4920,6 +4947,23 @@ class NovelWritingStateTests(unittest.TestCase):
         self.assertEqual(merged["characters"][0]["goal"], "稳住朝局")
         self.assertIn("别称：皇上赵明", merged["characters"][0]["notes"])
         self.assertIn("补充：新候选", merged["characters"][0]["notes"])
+
+    def test_merge_import_candidates_preserves_existing_character_age_and_gender(self):
+        tab = NovelWritingTab.__new__(NovelWritingTab)
+        tab.current_project = {}
+        tab.import_candidates = {
+            "characters": [{"name": "林澈", "age": "20岁", "gender": ""}],
+            "lore": [],
+            "foreshadows": [],
+            "project_materials": {},
+        }
+
+        merged = tab._merge_import_candidates({
+            "characters": [{"name": "林澈", "age": "300岁", "gender": "女"}],
+        })
+
+        self.assertEqual(merged["characters"][0]["age"], "20岁")
+        self.assertEqual(merged["characters"][0]["gender"], "女")
 
     def test_merge_import_candidates_uses_aliases_for_lore_and_foreshadows(self):
         tab = NovelWritingTab.__new__(NovelWritingTab)

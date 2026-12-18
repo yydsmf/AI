@@ -3,6 +3,7 @@ import unittest
 from gpt_desktop.novel_import import (
     _merge_framework_chapter_plans,
     _apply_import_candidates,
+    _candidate_detail_text,
     _candidate_analysis_dossier_text,
     _candidate_analysis_text,
     _extract_import_candidates,
@@ -14,6 +15,7 @@ from gpt_desktop.novel_import import (
     _foreshadow_review_context,
     _foreshadow_review_dossier_text,
     _normalize_ai_candidates,
+    _rank_candidate_dossier_characters,
     _parse_framework_explicit_chapter_line,
     _is_framework_scope_title,
 )
@@ -22,6 +24,38 @@ from gpt_desktop.novel_utils import _sanitize_import_candidates_for_long_form
 
 
 class NovelImportCandidateTests(unittest.TestCase):
+    def test_character_age_gender_survive_candidate_review_ranking_and_import(self):
+        candidates = _normalize_ai_candidates({
+            "characters": [
+                {"name": "林澈", "age": "20岁", "gender": "女"},
+                {"name": "林澈", "age": "300岁", "gender": "女性"},
+            ],
+        })
+
+        self.assertEqual(len(candidates["characters"]), 1)
+        candidate = candidates["characters"][0]
+        self.assertEqual(candidate["age"], "20岁")
+        self.assertEqual(candidate["gender"], "女")
+        detail = _candidate_detail_text("characters", candidate)
+        self.assertIn("年龄：20岁", detail)
+        self.assertIn("性别：女", detail)
+        self.assertEqual(
+            _rank_candidate_dossier_characters({"characters": [{
+                "name": "林澈", "age": "20岁", "gender": "女",
+            }]}),
+            [{"name": "林澈", "age": "20岁", "gender": "女"}],
+        )
+
+        project = {
+            "characters": [{"id": "character-1", "name": "林澈", "age": "30岁", "gender": ""}],
+            "lore": [],
+            "foreshadow_items": [],
+            "chapters": [],
+        }
+        _apply_import_candidates(project, candidates, {"characters": [0]})
+        self.assertEqual(project["characters"][0]["age"], "30岁")
+        self.assertEqual(project["characters"][0]["gender"], "女")
+
     def test_candidate_and_review_dossiers_keep_complete_input_fields(self):
         text = "开头" + "保留资料" * 1100 + "末尾关键事实。"
         project = {

@@ -1761,7 +1761,7 @@ def _normalize_ai_candidates(data):
     for item, name in valid_items("characters", "人物", "人物卡", "角色", "角色列表", "character_candidates"):
         normalized_item = {
             "name": name,
-            "age": str(_candidate_field(item, "age", "apparent_age", "public_age", "外显年龄", "年龄") or ""),
+            "age": str(_candidate_field(item, "age", "年龄") or ""),
             "gender": str(_candidate_field(item, "gender", "性别") or ""),
             "role": str(_candidate_field(item, "role", "身份", "角色定位", "人物身份", "定位") or ""),
             "goal": str(_candidate_field(item, "goal", "目标", "人物目标", "动机", "诉求") or ""),
@@ -2389,7 +2389,7 @@ def _candidate_analysis_dossier_text(project):
         detail = "｜".join(
             f"{label}：{str(item.get(key, '') or '').strip()}"
             for label, key in (
-                ("外显年龄", "age"),
+                ("年龄", "age"),
                 ("性别", "gender"),
                 ("身份", "role"),
                 ("目标", "goal"),

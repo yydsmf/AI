@@ -133,7 +133,7 @@ def main():
                 "missing_in_old": title not in old_sections,
                 "old_preview": old_text[:120],
                 "new_preview": new_text[:120],
-                "source_chars_before_section_limit": sources.get(title, {}).get("source_chars"),
+                "source_chars": sources.get(title, {}).get("source_chars"),
                 "contains_internal_omission": sources.get(title, {}).get("contains_internal_omission", False),
             })
         rows.append({

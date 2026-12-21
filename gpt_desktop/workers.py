@@ -58,7 +58,6 @@ from .novel_utils import (
     CHAPTER_EVENT_HANDOFF_GUIDANCE,
     CHAPTER_PLAN_EVENT_HANDOFF_GUIDANCE,
     _clean_chapter_plan_story_boundary,
-    _clip_context_text,
     _dedupe_volume_handoff_terminal_records,
     _extract_prose_delivery_result,
     _extract_novel_output_delivery_result,
@@ -3317,7 +3316,7 @@ class NovelAnalysisWorker(QThread):
             "正文明确写出人物正在争夺的资源/机缘/位置、要控制或进入的地点、要保护/排除/追杀/阻止的对象，或明确职责与利益诉求时，goal 必须写成当前正文可证实的行动目标；"
             "secret 只有正文直接揭示、承认或由叙述明确确认时才填写，传闻、旁观者猜测、未证实的能力来源和未知境界不得写成 secret；"
             "personality、voice、goal、secret 分别输出，任何一个字段有证据都必须单独保留，不得用‘证据不足’替代有证据字段。"
-            "age 只写正文明确的外显年龄，使用“20岁”“60岁”“300岁”等简洁格式；真实年龄与外显年龄不同时，age 写外显年龄，差异写入 notes；gender 只写正文明确的性别信息，不能按姓名或身份猜测。"
+            "age 和 gender 只记录正文明确的信息；没有依据时留空，不能按姓名或身份猜测。"
             "notes 只写会帮助后续识别和继承的身份、关系、冲突作用、造成的后果或可复用特征，"
             "不要把完整章节流水账塞进 notes。如果是已有主角/高频人物，notes 只写新增且长期有效的档案变化；"
             "如果只是本章发生了什么、短暂情绪、普通互动、重复性性格表现或已有备注的同义复述，就留空字符串。\n"
@@ -4855,7 +4854,7 @@ class NovelCandidatePostprocessWorker(NovelAnalysisWorker):
             "删除人物候选时不能丢失剧情作用，需把该群体造成的围堵、袭击、传话、误判、资源变化等后果保留到 timeline、summary 或 foreshadows.description。\n"
             "3c. 人物字段必须逐项复核后再合并：有稳定直接对白的候选必须保留 voice；正文明确呈现并会影响后文的长期性格变化才保留 personality；有明确争夺对象、行动方向、职责或利益诉求的候选必须保留 goal；只有正文明确揭示的隐情才保留 secret。"
             "不能因为 secret 不明确而清空同一人物已有的 goal 或 voice，也不能把传闻、推测、未知能力来源合并成 secret；字段有正文证据就不得删除。\n"
-            "age 只保留正文明确的外显年龄，使用“20岁”“60岁”“300岁”等简洁格式；真实年龄差异写入 notes；gender 只保留正文明确的信息，不根据姓名或身份猜测。"
+            "age 和 gender 只保留正文明确的信息，没有依据时留空，不根据姓名或身份猜测。"
             "人物的 personality、voice 和 notes 都只保留可迁移的长期资料：固定笑点、固定口头禅、固定动作套路、具体食物/道具/地点、某章行为、一次性反应和临时情绪必须清空，不得为了让人物卡看起来完整而保留。\n"
             "4. 如果候选与已有项目档案是同一对象，请使用已有档案中的规范名称；不确定是否同一对象时分开保留，不要强行合并。\n"
             "5. 伏笔要保守：同一线索才合并；只是相似主题但回收目标不同的伏笔要分开。\n"
@@ -4982,7 +4981,7 @@ class NovelFrameworkImportWorker(NovelAnalysisWorker):
             "人物不只抄原文的人物栏目：凡是在章节中有姓名或稳定称谓、实际参与冲突、救援、谈判、调查、决策或造成长期结果，"
             "并且跨两章出现或承担明显剧情作用的人，都要建立人物档案；一次性路人、无名群体和只被顺带提到的人不要加入。"
             "人物档案各字段保持简短，只写一两句事实，不要为了补人物数量扩写；章节定位优先于人物备注。人物的 personality、voice 和 notes 只保留能跨场景继承的性格类别、表达类别、稳定关系底色和长期变化；固定笑点、固定口头禅、固定动作套路、具体食物/道具/地点、某章行为、出场桥段和一次性反应不要写入人物档案。"
-            "age 只写公众能够观察到的外显年龄，格式如20岁、60岁、300岁；真实年龄与外显年龄不一致时，age写外显年龄，差异写入notes。gender只写原文明确的性别信息，不按姓名或身份猜测；没有依据时留空。"
+            "age和gender只写原文明确的信息，不按姓名或身份猜测；没有依据时留空。"
             "设定留稳定的地点、组织、物品与规则；伏笔留以后需要回答的秘密。"
             "完整的实力体系不能只埋在world_rules里：只要原文出现按顺序的修炼境界、武道等级、天赋等级、"
             "段位或其他能力层级，必须在lore中单独返回完整条目，name要明确写成“高武境界体系”“天赋等级体系”"
@@ -6142,7 +6141,7 @@ class NovelVolumeFrameworkWorker(NovelFrameworkImportWorker):
             "严格按小说模板返回：meta 写项目信息；project_materials.bible 只写本卷新增或变更的圣经内容；"
             "project_materials.world_rules 只写本卷新增或变更的世界规则；上一卷圣经和世界规则由程序本地继承，"
             "不要在这两个字段重复改写上一卷原文。确认窗口和最终项目会显示‘上一卷基础资料 + 本卷新增内容’；"
-            "characters 写主要人物；age 只写公众可观察到的外显年龄，格式如20岁、60岁、300岁，真实年龄差异写在notes；gender只写明确设定，不按姓名或身份猜测。人物的 personality、voice 和 notes 只写能跨场景继承的长期资料，不写固定笑点、固定口头禅、具体道具、固定动作、某章行为或一次性反应；lore 写稳定设定；"
+            "characters 写主要人物；age和gender只填写有明确依据的资料，不按姓名或身份猜测。人物的 personality、voice 和 notes 只写能跨场景继承的长期资料，不写固定笑点、固定口头禅、具体道具、固定动作、某章行为或一次性反应；lore 写稳定设定；"
             "foreshadows 写需要继续追踪的伏笔。上一卷已经发生的时间线和全局摘要不要填入本卷的 timeline/summary，"
             "它们应由本卷正文完成后再产生。\n"
             "交接资料中的reusable_foreshadows才是本卷默认可用的旧伏笔；被标记为deferred的上一卷旧线不在本次请求中，"
@@ -6670,7 +6669,7 @@ class NovelChapterTitleWorker(NovelAnalysisWorker):
     def _analysis_prompt(self):
         return self._title_prompt()
 
-    def _chapter_excerpt(self, text, edge_chars=500):
+    def _chapter_excerpt(self, text):
         text = re.sub(r"\s+", "\n", str(text or "").strip())
         return text
 

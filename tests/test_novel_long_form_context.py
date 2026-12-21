@@ -6444,6 +6444,11 @@ class NovelLongFormContextTests(unittest.TestCase):
             "role", "goal", "personality", "voice", "notes", "secret", "story_known",
             "description", "remaining_secret", "revealed",
         )}
+        fields["role"] = "人物身份完整资料" * 2500 + "人物身份尾项"
+        fields["story_known"] = "故事内公开设定资料" * 1800 + "公开设定尾项"
+        fields["description"] = "伏笔完整描述资料" * 1800 + "伏笔描述尾项"
+        project["bible"] = "小说圣经既定资料" * 1100 + "圣经尾项"
+        project["world_rules"] = "世界规则既定资料" * 900 + "规则尾项"
         project["characters"] = [{"id": "a", "name": "赵明", **{
             key: fields[key] for key in ("role", "goal", "personality", "voice", "notes", "secret")
         }}]
@@ -6453,8 +6458,15 @@ class NovelLongFormContextTests(unittest.TestCase):
             "setup_chapter": "第1章", "description": fields["description"],
             "remaining_secret": fields["remaining_secret"], "revealed": fields["revealed"]}]
         draft = _build_chapter_ai_context(project, 0, "draft")
+        self.assertGreater(len(fields["role"]), 18000)
+        self.assertGreater(len(fields["story_known"]), 14000)
+        self.assertGreater(len(fields["description"]), 12000)
+        self.assertGreater(len(project["bible"]), 8000)
+        self.assertGreater(len(project["world_rules"]), 6000)
         for key in ("role", "goal", "personality", "voice", "notes", "story_known", "description"):
             self.assertIn(fields[key], draft)
+        self.assertIn(project["bible"], draft)
+        self.assertIn(project["world_rules"], draft)
         self.assertNotIn(fields["secret"], draft)
         self.assertNotIn("作者设定不公开", draft)
         self.assertNotIn(fields["remaining_secret"], draft)

@@ -9,6 +9,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from PySide6.QtCore import Qt
+from PySide6.QtMultimedia import QMediaPlayer
 from PySide6.QtWidgets import QMessageBox, QPlainTextEdit
 
 from gpt_desktop.core import load_json_file, save_json_file
@@ -2365,23 +2366,34 @@ class NovelWritingStateTests(unittest.TestCase):
             _project_without_private_notes(project)["chapters"][0],
         )
 
-    def test_normalize_project_uses_first_nonempty_legacy_character_age(self):
+    def test_normalize_project_normalizes_character_age_and_gender(self):
         project = _normalize_project({
             "characters": [
+                {"name": "甲", "age": "20岁", "gender": "", "性别": "女"},
+                {"name": "乙", "年龄": "60岁"},
+                {"name": "丙", "age": "300岁"},
+                {"name": "丁", "apparent_age": "21岁"},
+                {"name": "戊", "public_age": "42岁"},
+                {"name": "己", "外显年龄": "300岁"},
                 {
-                    "name": "甲", "age": "", "apparent_age": "", "public_age": "20岁",
-                    "gender": "", "性别": "女",
+                    "name": "庚", "age": "", "apparent_age": "",
+                    "public_age": "55岁", "外显年龄": "100岁",
                 },
-                {"name": "乙", "age": "", "外显年龄": "60岁"},
-                {"name": "丙", "age": "300岁", "public_age": "20岁"},
+                {"name": "辛", "age": "18岁", "apparent_age": "90岁"},
+                {"name": "壬"},
             ],
         })
 
         self.assertEqual(
             [item["age"] for item in project["characters"]],
-            ["20岁", "60岁", "300岁"],
+            ["20岁", "60岁", "300岁", "21岁", "42岁", "300岁", "55岁", "18岁", ""],
         )
         self.assertEqual(project["characters"][0]["gender"], "女")
+        self.assertTrue(all(
+            field not in character
+            for character in project["characters"]
+            for field in ("apparent_age", "public_age", "外显年龄")
+        ))
 
     def test_normalize_project_assigns_stable_foreshadow_codes(self):
         project = _normalize_project({
@@ -2931,6 +2943,82 @@ class NovelWritingStateTests(unittest.TestCase):
 
         self.assertFalse(tab._can_resume_read_aloud("same-text"))
 
+    def test_read_aloud_stall_restarts_current_segment_once(self):
+        class FakePlayer:
+            def playbackState(self):
+                return QMediaPlayer.PlayingState
+
+            def mediaStatus(self):
+                return QMediaPlayer.BufferedMedia
+
+        class FakeTimer:
+            callbacks = []
+
+            @classmethod
+            def singleShot(cls, delay, callback):
+                cls.callbacks.append((delay, callback))
+
+        FakeTimer.callbacks = []
+        tab = NovelWritingTab.__new__(NovelWritingTab)
+        tab.read_aloud_player = FakePlayer()
+        tab.read_aloud_playback_active = True
+        tab.read_aloud_last_position = 5200
+        tab.read_aloud_last_progress_at = 100.0
+        tab.read_aloud_segment_index = 1
+        tab.read_aloud_segments = [{}, {"text": "当前段"}]
+        tab.read_aloud_stall_segment_index = 1
+        tab.read_aloud_stall_recoveries = 0
+        tab.set_status_tip = lambda _message: None
+        restarted = []
+        tab._play_read_aloud_segment = lambda index, position: restarted.append((index, position))
+
+        with patch("gpt_desktop.novel_writing_tab.time.monotonic", return_value=113.0), patch(
+            "gpt_desktop.novel_writing_tab.QTimer", FakeTimer
+        ):
+            tab._check_read_aloud_playback_stall(5200)
+
+        self.assertEqual(tab.read_aloud_stall_recoveries, 1)
+        self.assertEqual(tab.read_aloud_resume_position, 5200)
+        self.assertEqual(len(FakeTimer.callbacks), 1)
+        _delay, callback = FakeTimer.callbacks[0]
+        callback()
+        self.assertEqual(restarted, [(1, 5200)])
+
+    def test_read_aloud_stall_pauses_after_one_recovery(self):
+        class FakePlayer:
+            def playbackState(self):
+                return QMediaPlayer.PlayingState
+
+            def mediaStatus(self):
+                return QMediaPlayer.BufferedMedia
+
+        tab = NovelWritingTab.__new__(NovelWritingTab)
+        tab.read_aloud_player = FakePlayer()
+        tab.read_aloud_playback_active = True
+        tab.read_aloud_last_position = 5200
+        tab.read_aloud_last_progress_at = 100.0
+        tab.read_aloud_segment_index = 1
+        tab.read_aloud_segments = [{}, {"text": "当前段"}]
+        tab.read_aloud_stall_segment_index = 1
+        tab.read_aloud_stall_recoveries = 1
+        tab.set_status_tip = lambda _message: None
+        stop_calls = []
+
+        def stop(silent=False, keep_resume=True):
+            stop_calls.append((silent, keep_resume))
+            tab.read_aloud_playback_active = False
+
+        tab.stop_read_aloud = stop
+
+        with patch("gpt_desktop.novel_writing_tab.time.monotonic", return_value=113.0):
+            tab._check_read_aloud_playback_stall(5200)
+
+        self.assertEqual(stop_calls, [(True, True)])
+        self.assertFalse(tab.read_aloud_playback_active)
+        self.assertEqual(tab.read_aloud_segment_index, 1)
+        self.assertEqual(tab.read_aloud_resume_position, 5200)
+        self.assertTrue(tab.read_aloud_segments[1]["playback_stalled"])
+
     def test_read_aloud_rate_is_generation_only(self):
         tab = NovelWritingTab.__new__(NovelWritingTab)
         tab.config = {"novel": {"read_aloud_rate": "+20%"}}
@@ -3054,6 +3142,247 @@ class NovelWritingStateTests(unittest.TestCase):
         self.assertTrue(FakeWorker.instances[0].started)
         self.assertIsNone(tab.read_aloud_pending_segment)
         self.assertNotIn("等待上一段语音生成线程结束", "\n".join(statuses))
+
+    def test_read_aloud_dialogue_gender_uses_nearby_speaker_and_pronoun_evidence(self):
+        tab = NovelWritingTab.__new__(NovelWritingTab)
+        tab.current_project = {
+            "characters": [
+                {"id": "jiang", "name": "江白", "gender": "男", "role": "男主角"},
+                {"id": "qiao", "name": "乔苗苗", "gender": "女", "role": "乔家千金，女主角"},
+                {"id": "zhou", "name": "周守礼", "gender": "男", "role": "乔家大管家，人称周伯"},
+            ]
+        }
+        text = (
+            "乔苗苗咬牙道：‘我乔苗苗丑话说在前头！’\n\n"
+            "江白坐在椅子里，笑道：‘小姐您这脾气真急！’他摇头晃脑地啧啧了两声，"
+            "‘不过这茶确实够劲！’\n\n"
+            "乔苗苗接过帕子，她乔苗苗三个字就倒过来写！‘你……你少得意！’"
+        )
+        speakers = []
+        previous = None
+        alternate = None
+        for voice_type, start, end in tab._read_aloud_voice_spans(text):
+            if voice_type != "dialogue":
+                continue
+            speaker = tab._read_aloud_dialogue_speaker(
+                text, start, end, previous, alternate
+            )
+            speakers.append(speaker)
+            if speaker.get("speaker_type") == "character":
+                if previous and previous.get("speaker_id") != speaker.get("speaker_id"):
+                    alternate = previous
+                previous = speaker
+            else:
+                previous = None
+
+        self.assertEqual(
+            [(speaker["speaker_name"], speaker["gender"]) for speaker in speakers],
+            [("乔苗苗", "female"), ("江白", "male"), ("江白", "male"), ("乔苗苗", "female")],
+        )
+
+    def test_read_aloud_speaker_rules_use_current_character_cards(self):
+        tab = NovelWritingTab.__new__(NovelWritingTab)
+        tab.current_project = {
+            "characters": [
+                {"id": "lead", "name": "林知夏", "gender": "女", "role": "顾家千金，女主角"},
+                {"id": "traveler", "name": "沈砚舟", "gender": "男", "role": "游方郎中"},
+                {"id": "steward", "name": "许长安", "gender": "男", "role": "沈府大管家，人称许叔"},
+                {"id": "attendant", "name": "杜若", "gender": "女", "role": "侍女"},
+            ]
+        }
+        records = tab._read_aloud_character_records()
+
+        text = "林知夏皱眉道：‘我林知夏说了算！’"
+        span = next(
+            (start, end)
+            for kind, start, end in tab._read_aloud_voice_spans(text)
+            if kind == "dialogue"
+        )
+        self_named = tab._read_aloud_dialogue_speaker(text, *span)
+        self_intro_text = "沈砚舟笑道：‘我叫沈砚舟，先走一步。’"
+        self_intro_span = next(
+            (start, end)
+            for kind, start, end in tab._read_aloud_voice_spans(self_intro_text)
+            if kind == "dialogue"
+        )
+        self_intro = tab._read_aloud_dialogue_speaker(self_intro_text, *self_intro_span)
+        steward_intro_text = "许长安抬手道：‘老朽许长安，忝为府中管家。’"
+        steward_intro_span = next(
+            (start, end)
+            for kind, start, end in tab._read_aloud_voice_spans(steward_intro_text)
+            if kind == "dialogue"
+        )
+        steward_intro = tab._read_aloud_dialogue_speaker(steward_intro_text, *steward_intro_span)
+
+        steward_alias = tab._read_aloud_vocative_records("许叔", records)
+        miss_title = tab._read_aloud_vocative_records("小姐", records)
+        compound_vocative = tab._read_aloud_leading_vocative("杜若姑娘，等一下！", records)
+        surname_vocative = tab._read_aloud_leading_vocative("沈小友，借一步说话。", records)
+        subject_text = "冲在前头的林知夏猛地刹住脚：‘停下！’"
+        subject_span = next(
+            (start, end)
+            for kind, start, end in tab._read_aloud_voice_spans(subject_text)
+            if kind == "dialogue"
+        )
+        modified_subject = tab._read_aloud_dialogue_speaker(subject_text, *subject_span)
+        object_text = "沈砚舟盯了许长安最后一眼，语气严厉地说道：‘你先出去。’"
+        object_span = next(
+            (start, end)
+            for kind, start, end in tab._read_aloud_voice_spans(object_text)
+            if kind == "dialogue"
+        )
+        object_subject = tab._read_aloud_dialogue_speaker(object_text, *object_span)
+        next_speaker_text = "沈砚舟笑道：‘小姐，请听我说。’许长安听完猛地拍桌怒道：‘胡闹！’"
+        next_speaker_spans = [
+            (start, end)
+            for kind, start, end in tab._read_aloud_voice_spans(next_speaker_text)
+            if kind == "dialogue"
+        ]
+        first_speaker = tab._read_aloud_dialogue_speaker(next_speaker_text, *next_speaker_spans[0])
+
+        self.assertEqual((self_named["speaker_name"], self_named["gender"]), ("林知夏", "female"))
+        self.assertEqual((self_intro["speaker_name"], self_intro["gender"]), ("沈砚舟", "male"))
+        self.assertEqual((steward_intro["speaker_name"], steward_intro["gender"]), ("许长安", "male"))
+        self.assertEqual((modified_subject["speaker_name"], modified_subject["gender"]), ("林知夏", "female"))
+        self.assertEqual(object_subject["speaker_name"], "沈砚舟")
+        self.assertEqual(first_speaker["speaker_name"], "沈砚舟")
+        self.assertEqual([record["name"] for record in steward_alias], ["许长安"])
+        self.assertEqual([record["name"] for record in miss_title], ["林知夏"])
+        self.assertEqual(compound_vocative[1]["name"], "杜若")
+        self.assertEqual(surname_vocative[1]["name"], "沈砚舟")
+
+        tab.current_project["characters"].append(
+            {"id": "second-lead", "name": "顾明月", "gender": "女", "role": "顾家千金，女主角"}
+        )
+        ambiguous_records = tab._read_aloud_character_records()
+        self.assertEqual(
+            tab._read_aloud_leading_vocative("小姐，先停一下。", ambiguous_records),
+            None,
+        )
+
+    def test_read_aloud_does_not_assign_guard_reply_to_name_in_previous_self_intro(self):
+        tab = NovelWritingTab.__new__(NovelWritingTab)
+        tab.current_project = {
+            "characters": [
+                {"id": "jiang", "name": "江白", "gender": "男", "role": "主角"},
+            ]
+        }
+        text = (
+            "江白笑着说：‘我叫江白，想问管事的在不在？’"
+            "门卫侧身让开：‘周管家在会客厅等您。’"
+        )
+        dialogue_spans = [
+            (start, end)
+            for voice_type, start, end in tab._read_aloud_voice_spans(text)
+            if voice_type == "dialogue"
+        ]
+        first = tab._read_aloud_dialogue_speaker(text, *dialogue_spans[0])
+        second = tab._read_aloud_dialogue_speaker(text, *dialogue_spans[1], first)
+
+        self.assertEqual(first["speaker_name"], "江白")
+        self.assertEqual(second["speaker_type"], "passerby")
+        self.assertEqual(second["gender"], "unknown")
+
+    def test_read_aloud_pronoun_subject_wins_over_named_object(self):
+        tab = NovelWritingTab.__new__(NovelWritingTab)
+        tab.current_project = {
+            "characters": [
+                {"id": "jiang", "name": "江白", "gender": "男", "role": "主角"},
+                {"id": "qiao", "name": "乔苗苗", "gender": "女", "role": "女主角"},
+                {"id": "zhou", "name": "周守礼", "gender": "男", "role": "大管家"},
+            ]
+        }
+
+        male_text = (
+            "江白笑道：‘这事还得再商量。’他眼珠子一转，笑呵呵冲周守礼伸出三根手指头晃了晃："
+            "‘周伯，我刚才说的就是这个。’"
+        )
+        male_spans = [
+            (start, end)
+            for kind, start, end in tab._read_aloud_voice_spans(male_text)
+            if kind == "dialogue"
+        ]
+        first = tab._read_aloud_dialogue_speaker(male_text, *male_spans[0])
+        second = tab._read_aloud_dialogue_speaker(male_text, *male_spans[1], first)
+
+        female_text = "乔苗苗被江白逗得脸颊发红，她扭头瞪着江白：‘你少得意！’"
+        female_span = next(
+            (start, end)
+            for kind, start, end in tab._read_aloud_voice_spans(female_text)
+            if kind == "dialogue"
+        )
+        female = tab._read_aloud_dialogue_speaker(female_text, *female_span)
+
+        self.assertEqual(first["speaker_name"], "江白")
+        self.assertEqual(second["speaker_name"], "江白")
+        self.assertEqual(female["speaker_name"], "乔苗苗")
+        self.assertEqual(female["gender"], "female")
+
+    def test_read_aloud_written_text_after_colon_stays_narration(self):
+        tab = NovelWritingTab.__new__(NovelWritingTab)
+        spans = tab._read_aloud_voice_spans(
+            "纸条上写着几个大字：‘一天不花掉几十万就浑身难受！’"
+        )
+
+        self.assertEqual([voice_type for voice_type, _start, _end in spans], ["narration"])
+
+    def test_read_aloud_five_chapter_gender_edges_use_real_segment_path(self):
+        tab = NovelWritingTab.__new__(NovelWritingTab)
+        tab.current_project = {
+            "characters": [
+                {"id": "jiang", "name": "江白", "gender": "男", "role": "男主角"},
+                {"id": "qiao", "name": "乔苗苗", "gender": "女", "role": "乔家千金，女主角"},
+                {"id": "zhou", "name": "周守礼", "gender": "男", "role": "乔家前院大管家，人称周伯"},
+                {"id": "zheng", "name": "郑小彤", "gender": "女", "role": "乔苗苗贴身助理兼闺蜜"},
+            ]
+        }
+        cases = (
+            (
+                "江白单手拎着包袱，仰头打量着门庭：‘这院子……修得真阔气啊。’",
+                "male",
+            ),
+            (
+                "冲在前头的乔苗苗猛地刹住脚：‘慌什么！洒了再倒不就行了！’",
+                "female",
+            ),
+            (
+                "乔苗苗清了清嗓子接着往下甩狠话：‘还有！我最讨厌做饭！’",
+                "female",
+            ),
+            (
+                "江白笑呵呵冲周守礼伸出三根手指头晃了晃：‘周伯，刚才我开口只要一点路费。’",
+                "male",
+            ),
+            (
+                "躲在一旁的郑小彤猛地伸出手：‘小姐！千万别！这杯里头放了——’"
+                "乔苗苗一把夺过茶盏：‘闭嘴！谁不敢了！’",
+                "female",
+            ),
+            (
+                "老管家指着婚书，声音一字一顿：‘老祖宗留下的规矩，讲究一个敬字。’"
+                "江白正听着，没忍住偏过头打了个绵长的大哈欠：‘哈——啊——’",
+                "male",
+            ),
+            (
+                "江白脸上挂着傻乐，右手不紧不慢地抬了起来：‘这么金贵的老物件，折出死印子多可惜啊！’",
+                "male",
+            ),
+        )
+
+        for text, expected_gender in cases:
+            segments = tab._split_read_aloud_segments(
+                text, target_chars=200000, max_chars=200000
+            )
+            dialogue_spans = [
+                span
+                for segment in segments
+                for span in segment.get("speaker_spans", [])
+            ]
+            self.assertTrue(dialogue_spans, text)
+            self.assertTrue(
+                all(span.get("gender") == expected_gender for span in dialogue_spans),
+                (text, dialogue_spans),
+            )
 
     def test_previous_writing_worker_is_retained_until_finished(self):
         old_worker = object()

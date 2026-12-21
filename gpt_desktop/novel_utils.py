@@ -638,13 +638,7 @@ def _prepare_character_candidate(item, default_notes="AI 分析候选"):
         notes = f"{notes}\n别称：{name}" if notes else f"别称：{name}"
     return {
         "name": canonical_name,
-        "age": str(
-            item.get("age", "")
-            or item.get("apparent_age", "")
-            or item.get("public_age", "")
-            or item.get("外显年龄", "")
-            or item.get("年龄", "")
-        ),
+        "age": str(item.get("age", "") or item.get("年龄", "")),
         "gender": str(item.get("gender", "") or item.get("性别", "")),
         "role": role,
         "goal": str(item.get("goal", "") or ""),
@@ -1109,7 +1103,6 @@ def _derive_mainline_pressure_curve(
 def _mainline_pressure_context(
     project,
     chapter_index=None,
-    limit=3600,
     include_guidance=True,
     preserve_full_fields=False,
 ):
@@ -1141,7 +1134,6 @@ def _mainline_pressure_context(
                 _as_text(curve.get("core_result"))
                 or _project_core_motive_text(
                     project,
-                    limit=1200,
                     preserve_full_fields=preserve_full_fields,
                 )
             ),
@@ -1236,7 +1228,7 @@ def _mainline_pressure_context(
 
 
 def _mainline_pressure_memory_guidance(project, chapter_index):
-    context = _mainline_pressure_context(project, chapter_index, limit=2200)
+    context = _mainline_pressure_context(project, chapter_index)
     return (
         "【主线因果记忆】\n"
         "资料整理、更新和修复只保存正文已经发生的主线因果：当前目标、正在施压的人物或关系、"
@@ -2290,7 +2282,7 @@ def _character_identity_fields_from_item(item):
         return {}
 
     aliases = {
-        "age": ("age", "apparent_age", "public_age", "外显年龄", "年龄"),
+        "age": ("age", "年龄"),
         "gender": ("gender", "性别"),
         "role": ("role", "identity", "character_role", "身份", "角色定位", "人物身份", "定位"),
         "goal": ("goal", "target", "motive", "motivation", "objective", "目标", "人物目标", "动机", "诉求"),
@@ -3140,17 +3132,22 @@ def _normalize_project(data):
     if isinstance(chars, list):
         base["characters"] = [c for c in chars if isinstance(c, dict)]
         for char in base["characters"]:
+            legacy_age_fields = ("apparent_age", "public_age", "外显年龄")
+            if not str(char.get("age", "") or "").strip():
+                char["age"] = char.get("年龄", "")
+                if not str(char.get("age", "") or "").strip():
+                    char["age"] = next(
+                        (
+                            char.get(field)
+                            for field in legacy_age_fields
+                            if str(char.get(field, "") or "").strip()
+                        ),
+                        "",
+                    )
+            for legacy_age_field in legacy_age_fields:
+                char.pop(legacy_age_field, None)
             if not str(char.get("id", "") or "").strip():
                 char["id"] = uuid.uuid4().hex
-            if not str(char.get("age", "") or "").strip():
-                char["age"] = next(
-                    (
-                        char.get(field)
-                        for field in ("apparent_age", "public_age", "外显年龄", "年龄")
-                        if str(char.get(field, "") or "").strip()
-                    ),
-                    "",
-                )
             if not str(char.get("gender", "") or "").strip():
                 char["gender"] = char.get("性别", "")
             for key in (
@@ -4073,11 +4070,6 @@ def _clip_lines_head(lines, limit):
     return "\n".join(kept).strip()
 
 
-def _select_lines_by_char_budget(lines, limit, omitted_label="条"):
-    """Compatibility wrapper that no longer drops selected context lines."""
-    return [str(line or "").strip() for line in (lines or []) if str(line or "").strip()]
-
-
 def _semantic_text_units(value):
     text = _clean_empty_numbered_list_items(_dedupe_text_lines(value))
     if not text:
@@ -4429,19 +4421,6 @@ def _append_text_without_duplicate_overlap(existing, addition):
     return (existing + "\n\n" + addition).strip()
 
 
-def _tail_text_window(value, limit=1800):
-    text = str(value or "").strip()
-    if not text:
-        return ""
-    limit = int(limit or 0)
-    if limit <= 0 or len(text) <= limit:
-        return text
-    marker = "……（前文已省略，以下为结尾原文）……\n"
-    if limit <= len(marker) + 80:
-        return text[-limit:].lstrip()
-    return marker + text[-(limit - len(marker)):].lstrip()
-
-
 def _name_in_text(name, text):
     name = _clean_entity_name(name)
     if not name:
@@ -4780,7 +4759,7 @@ def _active_character_summary_lines(project, limit=12):
     for _score, _index, name, char, stat in selected:
         detail_parts = []
         for label, field in (
-            ("外显年龄", "age"),
+            ("年龄", "age"),
             ("性别", "gender"),
             ("身份", "role"),
             ("目标", "goal"),
@@ -6869,10 +6848,8 @@ def _strip_volume_handoff_outline_metadata(value, *, keep_legacy_draft_fields=Fa
 def _chapter_reference_line(
     index,
     chap,
-    summary_limit=360,
-    facts_limit=520,
     include_outline_fallback=False,
-    text_fallback_limit=0,
+    include_text_fallback=False,
 ):
     chap = chap if isinstance(chap, dict) else {}
     title = str(chap.get("title", "") or "").strip() or f"章节 {index}"
@@ -6889,7 +6866,7 @@ def _chapter_reference_line(
         )
         if outline:
             parts.append("提纲：" + outline)
-    if not (summary or key_facts) and text_fallback_limit:
+    if not (summary or key_facts) and include_text_fallback:
         body_text = _dedupe_text_lines(chap.get("text", ""))
         if body_text:
             parts.append("正文：" + body_text)
@@ -6904,7 +6881,7 @@ def _build_previous_inheritance_text(chapters, chapter_index, compact_for_draft=
     for index, chap in enumerate(chapters[:chapter_index], 1):
         if not isinstance(chap, dict):
             continue
-        line = _chapter_reference_line(index, chap, summary_limit=220, facts_limit=420, text_fallback_limit=260)
+        line = _chapter_reference_line(index, chap, include_text_fallback=True)
         if line:
             previous_lines.append(line)
             if _is_timeline_milestone(chap, line):
@@ -6959,7 +6936,7 @@ def _build_project_summary_draft(project, through_index=None):
     for index, chap in enumerate(chapters, 1):
         if not isinstance(chap, dict):
             continue
-        line = _chapter_reference_line(index, chap, summary_limit=220, facts_limit=360, text_fallback_limit=280)
+        line = _chapter_reference_line(index, chap, include_text_fallback=True)
         if line:
             events.append((index, line, _is_timeline_milestone(chap, line)))
     if not events:
@@ -7019,10 +6996,8 @@ def _build_project_timeline_draft(project, through_index=None):
         line = _chapter_reference_line(
             index,
             chap,
-            summary_limit=180,
-            facts_limit=260,
             include_outline_fallback=False,
-            text_fallback_limit=240,
+            include_text_fallback=True,
         )
         if line:
             linked = chap.get("linked_characters", [])
@@ -7209,7 +7184,7 @@ def _rank_open_foreshadow_lines(
 
 
 def _build_open_foreshadow_queue(
-    project, selected_items=None, limit=0, current_order=None, include_desc=True
+    project, selected_items=None, current_order=None, include_desc=True
 ):
     project = project if isinstance(project, dict) else {}
     selected_keys = set()
@@ -7517,10 +7492,8 @@ def _recent_chapter_context(chapters, chapter_index, window=6, project=None):
         line = _chapter_reference_line(
             index,
             item,
-            summary_limit=260,
-            facts_limit=420,
             include_outline_fallback=False,
-            text_fallback_limit=320,
+            include_text_fallback=True,
         )
         if line:
             parts.append(line)
@@ -7649,10 +7622,8 @@ def _record_recent_context_map(
             line = _chapter_reference_line(
                 index + 1,
                 chap,
-                summary_limit=140,
-                facts_limit=220,
                 include_outline_fallback=False,
-                text_fallback_limit=180,
+                include_text_fallback=True,
             )
             if line:
                 lines.append(line)
@@ -7693,8 +7664,6 @@ def _build_future_plan_text(
         line = _chapter_reference_line(
             index,
             item,
-            summary_limit=220,
-            facts_limit=320,
             include_outline_fallback=True,
         )
         if line:
@@ -7714,8 +7683,6 @@ def _build_future_plan_text(
             line = _chapter_reference_line(
                 index,
                 item,
-                summary_limit=160,
-                facts_limit=220,
                 include_outline_fallback=True,
             )
             if line:
@@ -7787,7 +7754,7 @@ def _build_chapter_continuation_text(chapters, chapter_index):
     return "\n\n".join(parts)
 
 
-def _build_next_chapter_anchor_text(chapters, chapter_index, limit=0):
+def _build_next_chapter_anchor_text(chapters, chapter_index):
     # A complete future chapter is not a safe continuation anchor: it can
     # leak future events, reveal dialogue prematurely, and duplicate the
     # future-plan section.  The next chapter's planned boundary is already
@@ -9592,7 +9559,7 @@ def _procedural_plot_guard_guidance(compact=False):
     )
 
 
-def _project_core_motive_text(project, limit=None, preserve_full_fields=False):
+def _project_core_motive_text(project, preserve_full_fields=False):
     """Choose one existing mainline source for runtime writing context."""
     project = project if isinstance(project, dict) else {}
     contract = project.get("creative_intent_contract", {})
@@ -9617,14 +9584,11 @@ def _project_core_motive_text(project, limit=None, preserve_full_fields=False):
     for value in candidates:
         text = _dedupe_text_lines(str(value or "").strip())
         if text:
-            # ``limit`` remains a compatibility argument for older callers.
-            # Request-size enforcement belongs to the final provider payload
-            # gate, so the selected story core must stay complete here.
             return text
     return ""
 
 
-def _chapter_mainline_focus(project, chapter_index, limit=None):
+def _chapter_mainline_focus(project, chapter_index):
     """Summarize only the current chapter's existing mainline handoff."""
     project = project if isinstance(project, dict) else {}
     chapters = project.get("chapters", [])
@@ -12354,7 +12318,7 @@ def _long_form_update_contract_example(project, chapter_index):
                     "state": "当前动态状态，不重写永久身份、长期目标、秘密或语言",
                     "changes": ["本章长期变化"],
                     "canon": {
-                        "age": "正文明确的外显年龄，如20岁；真实年龄差异写入notes",
+                        "age": "正文明确的人物年龄，如20岁；没有依据时留空",
                         "gender": "正文明确的性别；无证据留空",
                         "role": "正文明确的身份",
                         "goal": "正文明确的目标；无证据留空",
@@ -12573,7 +12537,7 @@ def _long_form_compact_update_contract_instructions(project, chapter_index):
         '物件状态用key标识物件；对应设定卡时另填lore_ref为已有L引用或本次新建的NL临时key，不能把物件key当作设定引用。'
         "人物卡：只为有明确姓名或稳定称谓、后续会再次出场或持续影响关系/主线的具体人物create；一次性路人、无名群体和只完成单章功能的人物不要建卡。新人物create使用NC临时key，新设定create使用NL临时key，并填写稳定名称和canon；人物canon的role、goal、secret、personality、voice、notes逐项只填写最终正文能够支持的内容，不能为了填满字段猜测。人物字段必须独立判断：直接对白足够辨识时必须提取voice；正文明确呈现出可长期保留的性格变化时才提取personality；明确争夺资源/机缘、控制或进入地点、保护/排除/追杀/阻止对象、职责或利益诉求时必须提取goal；只有正文明确揭示的隐情才提取secret。personality和voice都只保留能够迁移到其它场景的长期特点，notes只保留稳定关系底色、长期身份变化或后文必须继承的资料；固定笑点、固定口头禅、固定动作套路、具体食物/道具/地点、某章行为、出场桥段、一次性反应和临时情绪不得写入人物卡。不能因为secret无证据而连带留空goal、personality或voice。"
         "已有人物若正文补出了此前空缺的身份、目标、秘密、人物性格/特点或语言风格，使用identity_patch逐项补齐；程序保留已有内容，并只追加正文有证据的新补充，不覆盖或替换旧资料。"
-        "年龄只写正文明确的外显年龄，格式如20岁、60岁、300岁；真实年龄与外显年龄不一致时，age写外显年龄，差异写入notes。gender只写正文明确的性别，不按姓名或身份猜测。age和gender仅在原卡字段为空时通过identity_patch补入，已有值保留。"
+        "age和gender只记录正文明确的信息，不按姓名或身份猜测；没有依据时留空。age和gender仅在原卡字段为空时通过identity_patch补入，已有值保留。"
         "如果正文把已有的姓名未明或临时称谓人物正式命名，必须沿用原人物ref并用update填写name为正式姓名，"
         "不得新建第二张人物卡；只有正文没有对应旧人物时才create。"
         "临时称谓人物正式命名时必须输出："
@@ -12764,7 +12728,7 @@ def _long_form_update_contract_instructions(project, chapter_index, compact=Fals
             "state_lifecycle_review.scope必须为current_chapter；复核本章已选及本章触及的物件、冲突和任务。"
         )
         + "record_updates只记录动态状态和本章变化；新人物使用canon逐项填写正文有证据的身份、目标、秘密、人物性格/特点、语言风格和长期备注，不能猜测。人物字段必须独立判断：直接对白足够辨识时必须提取voice；正文明确呈现出可长期保留的性格变化时才提取personality；明确争夺资源/机缘、控制或进入地点、保护/排除/追杀/阻止对象、职责或利益诉求时必须提取goal；只有正文明确揭示的隐情才提取secret。personality和voice都只保留能够迁移到其它场景的长期特点，notes只保留稳定关系底色、长期身份变化或后文必须继承的资料；固定笑点、固定口头禅、固定动作套路、具体食物/道具/地点、某章行为、出场桥段、一次性反应和临时情绪不得写入人物卡。不能因为secret无证据而连带留空goal、personality或voice。已有角色只在正文补出原卡空缺信息时使用identity_patch逐项补齐，程序保留已有内容并追加明确的新补充，不覆盖或替换旧资料。"
-        + "年龄只写正文明确的外显年龄，格式如20岁、60岁、300岁；真实年龄差异写入notes。性别只写正文明确的信息，不按姓名或身份猜测。已有卡片的age和gender仅在字段为空时补入，不覆盖已有值。"
+        + "年龄和性别只写正文明确的信息，不按姓名或身份猜测。已有卡片的age和gender仅在字段为空时补入，不覆盖已有值。"
         "已有临时人物在正文中获得正式姓名时，必须用原ref加name完成同一ID升级，evidence_quote包含姓名并支持同一人；不能把正式姓名另建为新人物。"
         "所有fact_updates、record_updates和foreshadow_updates必须附带最终正文中连续逐字出现的8-60字evidence_quote。"
         "keep不改写事实，可不填evidence_quote；其余事实操作必须有逐字证据。"
@@ -18553,7 +18517,7 @@ def _compact_memory_repair_update_for_context(
     return payload
 
 
-def _assemble_bounded_long_form_context(
+def _assemble_long_form_context(
     source_sections,
     output_requirements,
     stable_titles=None,
@@ -18567,7 +18531,7 @@ def _assemble_bounded_long_form_context(
         if str(title or "").strip()
     }
     source_items = []
-    for raw_title, raw_content, _raw_limit, _raw_keep_tail in source_sections:
+    for raw_title, raw_content in source_sections:
         title = str(raw_title or "").strip()
         if not title:
             continue
@@ -18688,14 +18652,12 @@ def _build_long_form_memory_patch_context(
         "也不要输出commentary或连续输出多个JSON对象。"
     )
     sections = [
-        ("任务", "修复已完成终稿所附状态事务中的指定字段，修复后程序会重新执行完整校验。", 800, False),
+        ("任务", "修复已完成终稿所附状态事务中的指定字段，修复后程序会重新执行完整校验。"),
         (
             "原结果问题",
             "\n".join(f"- {str(item)}" for item in validation_errors or [])
             or "- 状态事务未通过校验",
-            8000,
-            False,
-        ),
+            ),
         (
             "当前章节",
             "第{}章《{}》\n原规划提纲：{}".format(
@@ -18703,17 +18665,13 @@ def _build_long_form_memory_patch_context(
                 chapter.get("title", "") if isinstance(chapter, dict) else "",
                 chapter.get("outline", "") if isinstance(chapter, dict) else "",
             ),
-            7000,
-            False,
-        ),
-        ("实体称谓与关系边界", _entity_naming_guidance(project), 2600, False),
-        ("最终正文", final_text, 40000, True),
+            ),
+        ("实体称谓与关系边界", _entity_naming_guidance(project)),
+        ("最终正文", final_text),
         (
             "待修复的原正文字段",
             json.dumps(original_bundle, ensure_ascii=False, separators=(",", ":")),
-            6000,
-            False,
-        ),
+            ),
     ]
     if targets["memory_fields"]:
         patch_selection = _active_foreshadow_selection(
@@ -18730,21 +18688,15 @@ def _build_long_form_memory_patch_context(
             (
                 "当前章节伏笔路由",
                 _build_long_form_selection_index(project, chapter_index, patch_selection),
-                12000,
-                False,
-            ),
+                ),
             (
                 "待修复的原状态字段",
                 json.dumps(original_memory, ensure_ascii=False, separators=(",", ":")),
-                20000,
-                False,
-            ),
+                ),
             (
                 "机械引用清单",
                 json.dumps(manifest, ensure_ascii=False, separators=(",", ":")),
-                18000,
-                False,
-            ),
+                ),
         ])
     if "next_chapter_memory" in targets["memory_fields"]:
         sections.append((
@@ -18753,10 +18705,8 @@ def _build_long_form_memory_patch_context(
                 next_chapter.get("title", "") if isinstance(next_chapter, dict) else "",
                 next_chapter.get("outline", "") if isinstance(next_chapter, dict) else "",
             ),
-            6000,
-            False,
-        ))
-    return _assemble_bounded_long_form_context(
+            ))
+    return _assemble_long_form_context(
         sections,
         requirements,
         stable_titles={
@@ -18822,46 +18772,38 @@ def _build_long_form_memory_repair_context(
         "long_form_memory严格执行以下契约：\n" + contract
     )
     source_sections = [
-        ("任务", "只修复本章提纲、摘要、关键事实和长篇记忆增量，不得重写正文，不得新增正文没有发生的事件。", 700, False),
-        ("原结果问题", error_text, 6000, False),
+        ("任务", "只修复本章提纲、摘要、关键事实和长篇记忆增量，不得重写正文，不得新增正文没有发生的事件。"),
+        ("原结果问题", error_text),
         (
             "当前章节",
             f"第{chapter_index + 1}章《{chapter.get('title', '')}》\n"
             f"原规划提纲：{chapter.get('outline', '')}",
-            7000,
-            False,
-        ),
-        ("主线压力递进", _mainline_pressure_context(project, chapter_index, limit=2600), 2600, False),
-        ("实体称谓与关系边界", _entity_naming_guidance(project), 2600, False),
-        ("最终正文", final_text, 40000, True),
+            ),
+        ("主线压力递进", _mainline_pressure_context(project, chapter_index)),
+        ("实体称谓与关系边界", _entity_naming_guidance(project)),
+        ("最终正文", final_text),
         (
             "原长篇记忆增量",
             json.dumps(compact_memory_update, ensure_ascii=False, separators=(",", ":")),
-            16000,
-            False,
-        ),
-        ("当前状态快照", memory_sections["当前状态快照"], 24000, False),
+            ),
+        ("当前状态快照", memory_sections["当前状态快照"]),
         (
             "AI资料更新与下一章选择索引",
             _build_long_form_selection_index(
                 project, chapter_index, repair_selection, include_fact_details=False, separate_archives=True
             ),
-            40000,
-            False,
-        ),
-        ("当前活跃事实", memory_sections["活跃连续性事实"], 48000, False),
+            ),
+        ("当前活跃事实", memory_sections["活跃连续性事实"]),
         (
             "下一章边界",
             f"标题：{next_chapter.get('title', '')}\n提纲：{next_chapter.get('outline', '')}",
-            5500,
-            False,
-        ),
-        ("已有实际提纲", outline, 5000, False),
-        ("已有摘要", summary, 3000, False),
-        ("已有关键事实", key_facts, 6000, False),
-        ("近期阶段档案", memory_sections["近期阶段档案"], 16000, True),
+            ),
+        ("已有实际提纲", outline),
+        ("已有摘要", summary),
+        ("已有关键事实", key_facts),
+        ("近期阶段档案", memory_sections["近期阶段档案"]),
     ]
-    return _assemble_bounded_long_form_context(
+    return _assemble_long_form_context(
         source_sections,
         output_requirements,
         stable_titles={
@@ -19001,36 +18943,30 @@ def _build_long_form_memory_finalize_context(project, chapter_index, final_text)
          if visible_archives else ""),
     ) if part)
     source_sections = [
-        ("任务", task, 3600, False),
+        ("任务", task),
         (
             "当前章节",
             f"第{chapter_index + 1}章《{chapter.get('title', '')}》\n"
             f"原规划提纲（只用于核对执行，不是事实来源）："
             f"{_strip_static_foreshadow_outline_fields(chapter.get('outline', ''))}",
-            7000,
-            False,
-        ),
-        ("主线压力递进", _mainline_pressure_context(project, chapter_index, limit=2600), 2600, False),
-        ("最终正文", final_text, 40000, True),
+            ),
+        ("主线压力递进", _mainline_pressure_context(project, chapter_index)),
+        ("最终正文", final_text),
         (
             "AI资料更新与下一章选择索引",
             selection_index,
-            None,
-            False,
-        ),
-        ("本章已选活跃事实详情", selected_memory["活跃连续性事实"], 30000, False),
+            ),
+        ("本章已选活跃事实详情", selected_memory["活跃连续性事实"]),
         (
             "下一章边界（只用于选择需继承资料）",
             f"标题：{next_chapter.get('title', '')}\n"
             f"提纲：{_strip_static_foreshadow_outline_fields(next_chapter.get('outline', ''))}\n"
             "初始规划关联人物（仅弱参考）："
             + "、".join(_normalize_name_list(next_chapter.get("linked_characters", []))),
-            6000,
-            False,
-        ),
-        ("近期阶段档案", selected_memory["近期阶段档案"], 16000, True),
+            ),
+        ("近期阶段档案", selected_memory["近期阶段档案"]),
     ]
-    return _assemble_bounded_long_form_context(
+    return _assemble_long_form_context(
         source_sections,
         output_requirements,
         stable_titles={
@@ -19174,21 +19110,20 @@ def _build_chapter_prose_review_context(project, chapter_index, final_text, *, p
          f"第{chapter_index + 1}章《{chapter.get('title', '')}》\n"
          f"提纲（仅用于理解当前情境，不作为已发生事实）："
          f"{_strip_static_foreshadow_outline_fields(chapter.get('outline', ''))}",
-         7000,
-         False),
-        ("相关连续性资料", selected_memory.get("活跃连续性事实", ""), 12000, False),
-        ("最终正文", final_text, 40000, True),
+         ),
+        ("相关连续性资料", selected_memory.get("活跃连续性事实", "")),
+        ("最终正文", final_text),
     ]
     if dialogue_reference:
         dialogue_guidance = _style_dialogue_review_guidance()
         # Keep the manually curated sample in the stable prefix. It is loaded
         # from the style cache and never rebuilt from the current chapter.
         source_sections = [
-            ("正文审读规则与真实例句", review_guidance, len(review_guidance), False),
-            ("文风对白仿写重点", dialogue_guidance, len(dialogue_guidance), False),
-            ("文风对白参照", dialogue_reference, len(dialogue_reference), False),
-            ("实体称谓与关系边界", _entity_naming_guidance(project), 4000, False),
-            ("任务", task, 1400, False),
+            ("正文审读规则与真实例句", review_guidance),
+            ("文风对白仿写重点", dialogue_guidance),
+            ("文风对白参照", dialogue_reference),
+            ("实体称谓与关系边界", _entity_naming_guidance(project)),
+            ("任务", task),
             *review_sections,
         ]
         stable_titles = {
@@ -19199,20 +19134,20 @@ def _build_chapter_prose_review_context(project, chapter_index, final_text, *, p
         }
     else:
         source_sections = [
-            ("任务", task, 1400, False),
-            ("正文审读规则与真实例句", review_guidance, len(review_guidance), False),
-            ("当前章节规划参考", review_sections[0][1], 7000, False),
-            ("实体称谓与关系边界", _entity_naming_guidance(project), 4000, False),
-            ("相关连续性资料", review_sections[1][1], 12000, False),
-            ("最终正文", final_text, 40000, True),
+            ("任务", task),
+            ("正文审读规则与真实例句", review_guidance),
+            ("当前章节规划参考", review_sections[0][1]),
+            ("实体称谓与关系边界", _entity_naming_guidance(project)),
+            ("相关连续性资料", review_sections[1][1]),
+            ("最终正文", final_text),
         ]
         stable_titles = {
             "正文审读规则与真实例句",
             "实体称谓与关系边界",
         }
     if sources:
-        source_sections.insert(-1, ("跨章核对原文", _continuity_source_text(sources), None, False))
-    return _assemble_bounded_long_form_context(
+        source_sections.insert(-1, ("跨章核对原文", _continuity_source_text(sources)))
+    return _assemble_long_form_context(
         source_sections,
         output_requirements,
         stable_titles=stable_titles,
@@ -19904,10 +19839,10 @@ def _build_long_form_memory_reconcile_context(
         "long_term_events中的storage对应数组，不能只写state_patch或state_retirements。"
     )
     source_sections = [
-        ("任务", "只审查第十章边界的状态语义，不审正文文风，不改正文。", 900, False),
-        ("最终正文", final_text, 40000, True),
-        ("原本已通过校验的状态增量", json.dumps(proposed, ensure_ascii=False, separators=(",", ":")), 26000, False),
-        ("调用前状态快照", memory_sections["当前状态快照"], 24000, False),
+        ("任务", "只审查第十章边界的状态语义，不审正文文风，不改正文。"),
+        ("最终正文", final_text),
+        ("原本已通过校验的状态增量", json.dumps(proposed, ensure_ascii=False, separators=(",", ":"))),
+        ("调用前状态快照", memory_sections["当前状态快照"]),
         (
             "状态引用索引",
             "\n\n".join(part for part in (
@@ -19916,19 +19851,15 @@ def _build_long_form_memory_reconcile_context(
                     project, chapter_index, include_fact_details=False
                 ),
             ) if part),
-            34000,
-            False,
-        ),
-        ("最近十章正文、摘要与关键事实（仅供比对，禁止作为证据）", recent_ten_text, 64000, True),
-        ("已选活跃事实", memory_sections["活跃连续性事实"], 16000, False),
+            ),
+        ("最近十章正文、摘要与关键事实（仅供比对，禁止作为证据）", recent_ten_text),
+        ("已选活跃事实", memory_sections["活跃连续性事实"]),
         (
             "章节边界",
             f"第{chapter_index + 1}章《{chapter.get('title', '')}》\n当前修订号：{memory.get('revision', 0)}",
-            1800,
-            False,
-        ),
+            ),
     ]
-    return _assemble_bounded_long_form_context(
+    return _assemble_long_form_context(
         source_sections,
         output_requirements,
         stable_titles={
@@ -21976,7 +21907,7 @@ def _build_chapter_ai_context(project, chapter_index, action):
         if not name:
             continue
         fields = [
-            ("外显年龄", "age"),
+            ("年龄", "age"),
             ("性别", "gender"),
             ("身份", "role"),
             ("目标", "goal"),
@@ -22427,7 +22358,6 @@ def _build_chapter_ai_context(project, chapter_index, action):
         "章节提纲是创作计划，不等同于已经发生的事实；如与已确认正文事实冲突，保留本章剧情目标，并按已确认时间顺序、人物视角和物件状态自然调整细节。",
         "不得改写已发生事实；如果资料冲突，优先保留更具体、更新、更接近当前章节的记录。",
         "续写时要继承人物公开目标、故事内已知动机、人物性格/特点、称呼和语言风格，以及伤势、物品、地点、关系和情绪变化。",
-        "人物卡age记录公众可观察到的外显年龄；notes中真实年龄与外显年龄的差异属于作者资料，只有当前剧情允许揭示且有上下文依据时才能写入正文，不得自动暴露。",
         "人物卡中的人物性格/特点、语言风格和长期备注只作为可跨场景继承的长期参考，不是本章剧情任务；固定笑点、固定口头禅、固定动作、具体食物/道具/地点、某次行为和一次性反应不应被重复放大，人物的说话和行动随当前场景、关系、压力和结果自然变化。",
         "跨章开头必须继承上一章结尾状态：时间、天气、地点、人物位置、人物手中物品、身体状态和未完成动作不能凭空回退。",
         "上一章结尾原文已经发布，不能把末句、对白、声音、动作落点、结论或情绪再次原样或同义写出；"
@@ -22625,7 +22555,6 @@ def _build_chapter_ai_context(project, chapter_index, action):
     open_foreshadows = "" if planned_foreshadow_routing or selected_foreshadow_ids else _build_open_foreshadow_queue(
         project,
         selected_foreshadows,
-        limit=4500,
         current_order=current_story_order,
         include_desc=action not in story_layer_actions,
     )
@@ -22656,7 +22585,7 @@ def _build_chapter_ai_context(project, chapter_index, action):
         f"故事核心：{_dedupe_text_lines(meta.get('premise', ''))}",
     ])
     chapter_mainline_focus = _chapter_mainline_focus(project, chapter_index)
-    pressure_context = _mainline_pressure_context(project, chapter_index, limit=3200)
+    pressure_context = _mainline_pressure_context(project, chapter_index)
     mainline_focus = "\n".join([
         f"本书当前核心方向：{core_motive or '沿用当前项目已确认的故事核心，不另起总目标。'}",
         f"本章承接的主线问题：{chapter_mainline_focus or '从当前章节提纲中的具体处境和行动开始。'}",
@@ -22666,26 +22595,24 @@ def _build_chapter_ai_context(project, chapter_index, action):
     ])
     style_sections = []
     common_sections = [
-        ("项目核心信息", core_project_info, 1200, False),
-        ("本章写作重心", mainline_focus, 3600, False),
-        ("长篇进度 / 节奏", long_form_progress, 1200, False),
-        ("长篇继承规则", inheritance_rules, 1500, False),
+        ("项目核心信息", core_project_info),
+        ("本章写作重心", mainline_focus),
+        ("长篇进度 / 节奏", long_form_progress),
+        ("长篇继承规则", inheritance_rules),
         (
             "本次任务",
             task_text,
-            6000 if action == "summary" else 4000 if action == "draft" else 2200,
-            False,
-        ),
+            ),
         ("项目基础", "\n".join([
             f"项目总目标字数：{_target_words_label(meta.get('target_words', ''))}",
-        ]), 500, False),
+        ])),
     ]
     if pressure_context:
-        common_sections.insert(2, ("主线压力递进", pressure_context, 3200, False))
+        common_sections.insert(2, ("主线压力递进", pressure_context))
     if chapter_ending_guidance and action in {"draft", "outline", "script_to_novel"}:
         common_sections.insert(
             2,
-            ("收尾窗口要求", chapter_ending_guidance, 2600, False),
+            ("收尾窗口要求", chapter_ending_guidance),
         )
     if action == "draft":
         common_sections.insert(
@@ -22695,9 +22622,7 @@ def _build_chapter_ai_context(project, chapter_index, action):
                 _build_chapter_execution_hard_constraints(
                     runtime_project, chapter_index, memory_selection
                 ),
-                4200,
-                False,
-            ),
+                ),
         )
         common_sections.append((
             "终稿长篇记忆回填要求",
@@ -22710,26 +22635,22 @@ def _build_chapter_ai_context(project, chapter_index, action):
                     "当前不是阶段边界，阶段档案返回null。"
                 )
             ),
-            800,
-            False,
-        ))
+            ))
     if action == "draft":
-        common_sections.insert(3, ("本章写作长度", chapter_length_section, 500, False))
+        common_sections.insert(3, ("本章写作长度", chapter_length_section))
         if style_reference:
             style_sections.extend([
                 ("仿写使用说明", _build_full_style_imitation_guidance(
                     style_reference, include_expression_guidance=False,
-                ), 1800, False),
-                ("正文风格参考", style_reference, len(style_reference) + 64, False),
+                )),
+                ("正文风格参考", style_reference),
             ])
         # Keep this after the raw sample so direct drafting receives it even
         # when the style-finalize pass is intentionally skipped.
         style_sections.append((
             "正文自然表达边界",
             _natural_expression_guidance(style_active=bool(style_reference)),
-            1200,
-            False,
-        ))
+            ))
     memory_view = runtime_project
     memory_sections = _long_form_memory_sections(memory_view, memory_selection)
     continuity_context = _build_targeted_continuity_context(
@@ -22744,33 +22665,33 @@ def _build_chapter_ai_context(project, chapter_index, action):
             continuity_context = "\n".join(filter(None, (continuity_context, _continuity_source_text(sources))))
     if reverse_from_body:
         knowledge_sections = [
-            ("小说圣经", _dedupe_text_lines(project.get("bible", "")) or "暂无", 8000, True),
-            ("世界观 / 规则", _dedupe_text_lines(project.get("world_rules", "")) or "暂无", 6000, True),
-            ("当前状态快照", memory_sections["当前状态快照"], 18000, True),
-            ("全局紧凑状态目录", memory_sections["全局紧凑状态目录"], None, False),
-            ("活跃连续性事实", memory_sections["活跃连续性事实"], 80000, True),
-            ("近期阶段档案", memory_sections["近期阶段档案"], 18000, True),
-            ("前文继承摘要", previous_summary, 15000, True),
-            ("近几章连续性", recent_context_section, 10000, True),
-            ("历史连续性依据", continuity_context, 5000, False),
-            ("本章相关人物", "\n".join(character_lines) or "暂无", 18000, False),
-            ("本章相关设定", "\n".join(lore_lines) or "暂无", 14000, False),
+            ("小说圣经", _dedupe_text_lines(project.get("bible", "")) or "暂无"),
+            ("世界观 / 规则", _dedupe_text_lines(project.get("world_rules", "")) or "暂无"),
+            ("当前状态快照", memory_sections["当前状态快照"]),
+            ("全局紧凑状态目录", memory_sections["全局紧凑状态目录"]),
+            ("活跃连续性事实", memory_sections["活跃连续性事实"]),
+            ("近期阶段档案", memory_sections["近期阶段档案"]),
+            ("前文继承摘要", previous_summary),
+            ("近几章连续性", recent_context_section),
+            ("历史连续性依据", continuity_context),
+            ("本章相关人物", "\n".join(character_lines) or "暂无"),
+            ("本章相关设定", "\n".join(lore_lines) or "暂无"),
         ]
     else:
         knowledge_sections = [
-            ("小说圣经", _dedupe_text_lines(project.get("bible", "")) or "暂无", 8000, True),
-            ("世界观 / 规则", _dedupe_text_lines(project.get("world_rules", "")) or "暂无", 6000, True),
-            ("当前状态快照", memory_sections["当前状态快照"], 18000, True),
-            ("全局紧凑状态目录", memory_sections["全局紧凑状态目录"], None, False),
-            ("活跃连续性事实", memory_sections["活跃连续性事实"], 80000, True),
-            ("近期阶段档案", memory_sections["近期阶段档案"], 18000, True),
-            ("续写承接点", continuation_text or "暂无", 8000, True),
-            ("前文继承摘要", previous_summary, 15000 if action == "draft" else 15000, True),
-            ("近几章连续性", recent_context_section, 10000, True),
-            ("历史连续性依据", continuity_context, 5000, False),
-            ("本章相关人物", "\n".join(character_lines) or "暂无", 18000, False),
-            ("本章相关设定", "\n".join(lore_lines) or "暂无", 14000, False),
-            ("本章相关伏笔", foreshadow_context, 12000, True),
+            ("小说圣经", _dedupe_text_lines(project.get("bible", "")) or "暂无"),
+            ("世界观 / 规则", _dedupe_text_lines(project.get("world_rules", "")) or "暂无"),
+            ("当前状态快照", memory_sections["当前状态快照"]),
+            ("全局紧凑状态目录", memory_sections["全局紧凑状态目录"]),
+            ("活跃连续性事实", memory_sections["活跃连续性事实"]),
+            ("近期阶段档案", memory_sections["近期阶段档案"]),
+            ("续写承接点", continuation_text or "暂无"),
+            ("前文继承摘要", previous_summary),
+            ("近几章连续性", recent_context_section),
+            ("历史连续性依据", continuity_context),
+            ("本章相关人物", "\n".join(character_lines) or "暂无"),
+            ("本章相关设定", "\n".join(lore_lines) or "暂无"),
+            ("本章相关伏笔", foreshadow_context),
         ]
     if action == "summary":
         knowledge_sections.insert(
@@ -22780,25 +22701,21 @@ def _build_chapter_ai_context(project, chapter_index, action):
                 _build_long_form_selection_index(
                     project, chapter_index, include_fact_details=False, separate_archives=True
                 ),
-                52000,
-                False,
-            ),
+                ),
         )
     if action == "draft":
         if chapter_index == 0 and volume_opening_handoff:
             knowledge_sections.insert(
                 4,
-                ("上一卷卷末承接事实", volume_opening_handoff, 12000, True),
+                ("上一卷卷末承接事实", volume_opening_handoff),
             )
-        knowledge_sections.insert(4, ("后续规划参考", future_plan_text, 5000, True))
+        knowledge_sections.insert(4, ("后续规划参考", future_plan_text))
         if next_chapter_anchor_text:
-            knowledge_sections.insert(5, ("后章衔接点", next_chapter_anchor_text, 900, False))
+            knowledge_sections.insert(5, ("后章衔接点", next_chapter_anchor_text))
     current_section_item = (
         "当前章节",
         current_section,
-        34000 if action == "summary" else 32000,
-        True,
-    )
+        )
     current_first_actions = {
         "outline",
         "draft",
@@ -22839,7 +22756,7 @@ def _build_chapter_ai_context(project, chapter_index, action):
     seen_context_lines = set()
     raw_context_titles = {"当前章节", "正文风格参考", "正文自然表达边界"}
     emitted_prose_task = ""
-    for title, content, _section_limit, _keep_tail in sections:
+    for title, content in sections:
         seen_before_section = (
             set(seen_context_lines) if title == "本章相关人物" else None
         )

@@ -2351,6 +2351,18 @@ class NovelCreationWizardPersistenceTests(unittest.TestCase):
         self.assertIn("不能作为人物卡的语言风格结论", guidance)
         self.assertIn("限制“话少”是为了避免正文模型把它误读成短句", guidance)
 
+    def test_creation_prompts_fill_reasonable_age_for_every_character(self):
+        guidance = wizard.CREATION_CHARACTER_PROFILE_GUIDANCE
+        self.assertIn("为每个人物填写一个符合其身份、人生阶段、经历与故事时间线的年龄", guidance)
+        self.assertIn("即使作者没有明确提供，也应根据人物设定合理补全，不要留空", guidance)
+        for prompt in (wizard.STEP_PROMPTS["bible"], wizard.STEP_PROMPTS["story_assets"]):
+            with self.subTest(prompt=prompt[:80]):
+                self.assertIn(
+                    "为每个人物填写一个符合其身份、人生阶段、经历与故事时间线的年龄",
+                    prompt,
+                )
+                self.assertNotIn("年龄没有明确依据时留空", prompt)
+
     def test_character_name_prefix_is_moved_to_role_without_rewriting_role(self):
         cases = (
             ("陶大姑陶秀兰", "陶秀兰", "陶大姑"),

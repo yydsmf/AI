@@ -1807,6 +1807,8 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
     request_settings = Signal()
     _READ_ALOUD_LOOKAHEAD = 3
     _READ_ALOUD_MAX_CONCURRENT = 1
+    _READ_ALOUD_STALL_TIMEOUT_SECONDS = 12
+    _READ_ALOUD_MAX_STALL_RECOVERIES = 1
     _READ_ALOUD_DEFAULT_VOICE = "zh-CN-XiaoxiaoNeural"
     _READ_ALOUD_DEFAULT_DIALOGUE_VOICE = "zh-CN-YunxiNeural"
     _READ_ALOUD_DEFAULT_FEMALE_VOICE = "zh-CN-XiaoxiaoNeural"
@@ -2008,6 +2010,10 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
         self.read_aloud_segment_dialogue_voice = ""
         self.read_aloud_segment_female_voice = ""
         self.read_aloud_segment_passerby_voice = ""
+        self.read_aloud_last_position = 0
+        self.read_aloud_last_progress_at = 0.0
+        self.read_aloud_stall_segment_index = -1
+        self.read_aloud_stall_recoveries = 0
         self.read_aloud_active_range = None
         self.read_aloud_active_range_key = None
         self.read_aloud_scope = "current"
@@ -3658,7 +3664,7 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
         self.char_notes = PlainTextEdit()
         self._wide_field(self.char_notes)
         self._expand_text_edit(self.char_notes, 110)
-        self.char_notes.setPlaceholderText("只写长期关系底色、稳定身份变化和后续必须继承的事实；真实年龄与外显年龄不同时也写在这里。不要写固定笑点、具体剧情动作、道具或一次性反应。")
+        self.char_notes.setPlaceholderText("只写长期关系底色、稳定身份变化和后续必须继承的事实。不要写固定笑点、具体剧情动作、道具或一次性反应。")
         for w in (self.char_name, self.char_age, self.char_gender, self.char_role, self.char_goal, self.char_secret, self.char_personality, self.char_voice):
             w.textChanged.connect(self._mark_character_dirty)
         self.char_notes.textChanged.connect(self._mark_character_dirty)
@@ -7023,8 +7029,13 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
         text_hash = self._read_aloud_hash(text)
         if self._can_resume_read_aloud(text_hash):
             self.read_aloud_playback_active = True
-            for segment in self.read_aloud_segments[self.read_aloud_segment_index:]:
+            for index, segment in enumerate(
+                self.read_aloud_segments[self.read_aloud_segment_index:],
+                start=self.read_aloud_segment_index,
+            ):
                 segment.pop("error", None)
+                if index == self.read_aloud_segment_index:
+                    segment.pop("playback_stalled", None)
             self._set_read_aloud_running(True)
             self._ensure_read_aloud_segment(self.read_aloud_segment_index, autoplay=True, start_position=self.read_aloud_resume_position)
             return
@@ -7041,6 +7052,8 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
         self.read_aloud_segment_index = 0
         self.read_aloud_resume_position = 0
         self.read_aloud_elapsed_seconds = 0
+        self.read_aloud_stall_segment_index = -1
+        self.read_aloud_stall_recoveries = 0
         self.read_aloud_segment_voice = self._current_read_aloud_voice()
         self.read_aloud_segment_dialogue_voice = self._current_read_aloud_dialogue_voice()
         self.read_aloud_segment_female_voice = self._read_aloud_female_voice_from_config()
@@ -7059,7 +7072,7 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
             if keep_resume:
                 self.read_aloud_resume_position = max(0, int(self.read_aloud_player.position()))
                 self._sync_read_aloud_current_file()
-            self.read_aloud_player.stop()
+            self._release_read_aloud_player()
         elif not keep_resume:
             self.read_aloud_resume_position = 0
         self.read_aloud_timer.stop()
@@ -7085,12 +7098,19 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
             and current_segment.get("error")
             and not current_segment.get("ready")
         )
+        resume_stalled_segment = bool(
+            isinstance(current_segment, dict) and current_segment.get("playback_stalled")
+        )
         if not (
             text_hash
             and text_hash == self.read_aloud_text_hash
             and self.read_aloud_segments
             and 0 <= self.read_aloud_segment_index < len(self.read_aloud_segments)
-            and (self.read_aloud_resume_position > 0 or retry_failed_segment)
+            and (
+                self.read_aloud_resume_position > 0
+                or retry_failed_segment
+                or resume_stalled_segment
+            )
             and getattr(self, "read_aloud_segment_voice", "zh-CN-XiaoxiaoNeural")
             == self._current_read_aloud_voice()
             and getattr(
@@ -7166,12 +7186,110 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
             name = str(item.get("name", "") or "").strip()
             if not name:
                 continue
+            role = str(item.get("role", "") or "").strip()
+            aliases = {name}
+            if len(name) >= 3 and name[1] in "小大老":
+                aliases.add(name[1:])
+            declared_aliases = item.get("aliases", item.get("alias", []))
+            if isinstance(declared_aliases, str):
+                declared_aliases = re.split(r"[，、,；;|]", declared_aliases)
+            if isinstance(declared_aliases, (list, tuple, set)):
+                aliases.update(
+                    str(alias or "").strip()
+                    for alias in declared_aliases
+                    if str(alias or "").strip()
+                )
+            for alias_match in re.finditer(
+                r"(?:人称|大家都唤|唤作|又名|别名|绰号|外号)\s*([^，。；;、\s]{1,8})",
+                role,
+            ):
+                aliases.add(alias_match.group(1).strip())
             records.append({
                 "id": str(item.get("id", "") or "").strip() or f"character:{index}",
                 "name": name,
                 "gender": self._read_aloud_normalize_gender(item.get("gender", "")),
+                "role": role,
+                "aliases": sorted(aliases, key=len, reverse=True),
             })
         return records
+
+    @staticmethod
+    def _read_aloud_record_names(record):
+        return {
+            str(name or "").strip()
+            for name in (record.get("name", ""), *record.get("aliases", ()))
+            if str(name or "").strip()
+        }
+
+    @staticmethod
+    def _read_aloud_role_matches_title(record, title):
+        role = str(record.get("role", "") or "")
+        if title in {"小姐", "大小姐"}:
+            return (
+                record.get("gender") == "female"
+                and bool(re.search(r"(?:女主角|女主(?!播)|千金|大小姐)", role))
+            )
+        if title in {"管家", "老管家", "大管家", "总管"}:
+            return bool(re.search(r"(?:管家|总管)", role))
+        if title in {"师父", "师傅", "师尊"}:
+            return bool(re.search(r"(?:师父|师傅|师尊)", role))
+        return False
+
+    @classmethod
+    def _read_aloud_vocative_records(cls, vocative, records):
+        direct = [
+            record for record in records
+            if vocative in cls._read_aloud_record_names(record)
+        ]
+        if direct:
+            return direct
+        return [
+            record for record in records
+            if cls._read_aloud_role_matches_title(record, vocative)
+        ]
+
+    @classmethod
+    def _read_aloud_leading_vocative(cls, text, records):
+        source = re.sub(
+            r"^(?:(?:哎哟|哎呀|哎)(?:喂)?|喂|嗯)[！!，,：:\s]*", "", str(text or "")
+        ).lstrip()
+        candidates = []
+        for record in records:
+            names = cls._read_aloud_record_names(record)
+            forms = set(names)
+            if record.get("gender") == "female":
+                forms.update(f"{name}姑娘" for name in names)
+            elif record.get("gender") == "male":
+                forms.update(
+                    f"{name}{title}"
+                    for name in names
+                    for title in ("公子", "先生", "小友")
+                )
+                name = str(record.get("name", "") or "")
+                if len(name) >= 2:
+                    forms.add(f"{name[0]}小友")
+                    if cls._read_aloud_role_matches_title(record, "管家"):
+                        forms.add(f"{name[0]}管家")
+            for form in forms:
+                if form and re.match(
+                    rf"^{re.escape(form)}(?=[，,、：:！!？?\s您你]|$)", source
+                ):
+                    candidates.append((len(form), form, record))
+        for title in ("大小姐", "小姐", "老管家", "大管家", "管家", "师父", "师傅", "师尊"):
+            if re.match(rf"^{re.escape(title)}(?=[，,、：:！!？?\s您你]|$)", source):
+                candidates.extend(
+                    (len(title), title, record)
+                    for record in cls._read_aloud_vocative_records(title, records)
+                )
+        if not candidates:
+            return None
+        longest = max(item[0] for item in candidates)
+        matches = [item for item in candidates if item[0] == longest]
+        record_ids = {item[2].get("id") for item in matches}
+        if len(record_ids) != 1:
+            return None
+        _length, form, record = matches[0]
+        return form, record
 
     def _read_aloud_voice_profile_signature(self):
         profile = [
@@ -7183,14 +7301,15 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
     @staticmethod
     def _read_aloud_context_has_passerby_marker(text):
         return bool(re.search(
-            r"(?:路人|群众|众人|有人|陌生人|队员|巡查队员|年轻队员|另一名队员|两名队员|几名队员|齐声|喊话的是)",
+            r"(?:路人|群众|众人|有人|陌生人|门卫|仆役|下人|丫鬟|护卫|队员|巡查队员|"
+            r"年轻队员|另一名队员|两名队员|几名队员|齐声|喊话的是)",
             str(text or ""),
         ))
 
     @staticmethod
     def _read_aloud_context_has_speech_marker(text):
         return bool(re.search(
-            r"(?:说|问|答|喊|叫|道|嚷|嘀咕|应道|回应|回道|交代|吩咐|下令|招手|嗓门|声音|耳麦|频道|传来|念叨|安抚|拍着)",
+            r"(?:说|问|答|喊|叫|道|嚷|嘀咕|应道|应声|应着|连连应着|回应|回道|交代|关切|吩咐|下令|扬声|开口|出声|发话|喝道|斜了.{0,8}一眼|招手|嗓门|声音|耳麦|频道|传来|念叨|碎碎念|念念有词|嘴里|安抚|拍着)",
             str(text or ""),
         ))
 
@@ -7209,6 +7328,32 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
             "gender": "unknown",
             "confidence": "unknown",
         }
+
+    @staticmethod
+    def _read_aloud_gendered_passerby_speaker(gender):
+        speaker = NovelWritingTab._read_aloud_passerby_speaker()
+        speaker["gender"] = gender
+        speaker["confidence"] = "high"
+        return speaker
+
+    @staticmethod
+    def _read_aloud_explicit_voice_gender(text):
+        source = str(text or "")
+        female = re.search(
+            r"(?:女人|女性)(?:的)?(?:声音|嗓音)|(?:女声|女生|女音)|娇喝|"
+            r"(?:她|女)(?:清冷|温柔|尖细|低沉|利落)[^。！？!?；;\n]{0,12}声音",
+            source,
+        )
+        male = re.search(
+            r"(?:男人|男性)(?:的)?(?:声音|嗓音)|(?:男声|男生|男音)|"
+            r"(?:他|男)(?:清朗|浑厚|低沉|粗犷|沙哑)[^。！？!?；;\n]{0,12}声音",
+            source,
+        )
+        if female and not male:
+            return "female"
+        if male and not female:
+            return "male"
+        return "unknown"
 
     def _read_aloud_nearest_character(self, text, records):
         source = str(text or "")
@@ -7230,138 +7375,582 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
             "confidence": confidence,
         }
 
-    def _read_aloud_dialogue_speaker(self, source, span_start, span_end, previous=None):
+    @staticmethod
+    def _read_aloud_name_is_object(text, name_start):
+        before = str(text or "")[max(0, name_start - 42):name_start]
+        return bool(re.search(
+            r"的\s*$|"
+            r"(?:对|向|朝|冲|往|给|把|被|看着|瞪着|瞪了|盯着|盯了|望着|瞧着|看了|瞥了|望了|"
+            r"递到(?:了)?|递给|递向|送到|交给|扯|拽|拉|抓|挠在了|落在了|撞上|躲在|跟在|没等|"
+            r"身后|身前|面前|(?:身后|身前|一侧)的|"
+            r"斜了.{0,8}一眼|瞥了.{0,8}一眼|指着|拉住|拽住|拍了拍|"
+            r"问|叫住|喊住|冲着.{0,32}的)\s*$",
+            before,
+        ))
+
+    def _read_aloud_context_speaker(self, context, previous=None, require_speech=False):
+        source = str(context or "")[-360:]
+        if not source.strip():
+            return None
+
+        carried_subject = re.match(r"^(?:说完|随后|接着|然后)[，,]?(他|她)", source.strip())
+        if carried_subject and previous and previous.get("speaker_type") == "character":
+            expected_gender = "female" if carried_subject.group(1) == "她" else "male"
+            if previous.get("gender") == expected_gender:
+                return dict(previous, confidence="medium")
+        if re.search(r"(?:心里|心下|暗自)[^。！？!?]{0,12}嘀咕[：:].*[。！？!?]\s*$", source):
+            return None
+
+        ignored_aliases = {"师父", "师傅", "老头子"}
+        speech_pattern = re.compile(
+            r"(?:说|问|答|喊|叫|道|嚷|嘀咕|应了一声|答应一声|应道|应声|应着|回应|回道|交代|关切|吩咐|下令|"
+            r"扬声|开口|出声|发话|喝道|念叨|碎碎念|念念有词|啧啧|提醒|劝|叮嘱|接话|接了一句|"
+            r"回嘴|斥了一句|骂了一句|喝了一句|斥责|解释|宣布|嘟囔|感叹|念了起来|嚎了一句|喊了一句|直劝|嗓音|声音|"
+            r"清了清嗓子|语气.{0,12}(?:说|问|道))"
+        )
+        action_pattern = re.compile(
+            r"(?:语气|转头|抬头|抬眼|站起|站起来|坐下|瞪着|盯着|看向|望向|指着|指向|冲着|朝着|扭头|"
+            r"咬牙|笑着|笑呵呵|笑眯眯|笑嘻嘻|笑得|冷笑|皱眉|挑眉|一把甩开|甩开|刹住|叉腰|接过|拍桌|拍巴掌|拍了拍|拍大腿|摇头|点头|"
+            r"抬手|伸手|伸长脖子|探过脖子|放下|捧着|端着|站在|坐在|一愣|顿了顿|压着嗓子|小声|低声|"
+            r"直劝|转身|回头|收回手|挠了挠|摆出|连忙|赶紧|急得|怒道|脸色|眼圈|咬牙切齿|悲壮|闻言|"
+            r"听见|听完|开口|继续|说道|溜达到|啧啧称奇|撇嘴|冷哼|哼了一声|扑过去|递给|拎起|"
+            r"摊开|摊手|把手|一拍|咳了一声|清了清嗓子|应声|应着|气得|脸皮一紧|耳根|脸红|"
+            r"一把夺过|夺过|咽口水|呛咳|呛了一口茶|扯着|扇风|抬起头|猛地抬起|往前挪|颤巍巍|"
+            r"伸手拦|伸出手|把茶盏|仰起|端起|递到|举起|张了张嘴|脸涨得|胡子直颤|脸色发白|摆了摆手|"
+            r"神色|肃穆|捧出|端茶|打量|拍着胸口|搓着手|话锋一转|叹气摇头|一边说|甩袖子|眼皮|"
+            r"低头|看了看|七窍生烟|喝断|板着脸|一字一顿|沉着嗓子|拖长了尾音|眉心|冷眼|挥手|"
+            r"搁回|摆了摆手|抬起下巴|原本就被|脸皮抽动|压下火气|指着婚书|递了过去|"
+            r"喷出来|拍着胸口|搓着手|话锋一转|眉头猛地拧紧|话头戛然而止|打哈欠|插了一嘴|"
+            r"伸出两根手指|敲了敲|一边拼命|眼泪汪汪|呛得直跺脚|抬手示意|听得一怔|"
+            r"心虚|一把拉|一把拽|长长吸了一口气|慢条斯理|一甩袖子|扶着桌沿|猛地|吓得|"
+            r"拖长了调子|走到桌前|停下|把话头|往上一抬|弯腰|美滋滋|放回|笑呵呵地|眼珠子一转|"
+            r"一脸替人着想|一脸诚恳|站得笔直|腰杆挺直|话头一转|回过神|抬眼看|听着|正听着|"
+            r"脸上挂|傻乐|抬起来|打了个.{0,4}哈欠)"
+        )
+        if source.rstrip().endswith(("：", ":")):
+            for title in ("老管家", "大管家", "管家", "总管"):
+                title_records = self._read_aloud_vocative_records(
+                    title, self._read_aloud_character_records()
+                )
+                if (
+                    len(title_records) == 1
+                    and re.search(rf"{re.escape(title)}(?!的)", source)
+                    and re.search(r"(?:沉声拍板|拍板|厉声喝道|沉声道)\s*[：:]\s*$", source)
+                ):
+                    return self._read_aloud_character_speaker(
+                        title_records[0], confidence="high"
+                    )
+            named_subjects = []
+            for record in self._read_aloud_character_records():
+                name = record.get("name", "")
+                for match in re.finditer(re.escape(name), source):
+                    tail = source[match.end():]
+                    subject_after_modifier = bool(
+                        re.search(r"的\s*$", source[max(0, match.start() - 12):match.start()])
+                        and re.match(action_pattern, tail[:36])
+                    )
+                    if name and (
+                        not self._read_aloud_name_is_object(source, match.start())
+                        or subject_after_modifier
+                    ):
+                        named_subjects.append((match.start(), record))
+            if named_subjects:
+                record = max(named_subjects, key=lambda item: item[0])[1]
+                return self._read_aloud_character_speaker(record, confidence="high")
+            for title in ("老管家", "大管家", "管家", "总管"):
+                title_match = re.search(rf"{re.escape(title)}(?!的)", source)
+                title_records = self._read_aloud_vocative_records(
+                    title, self._read_aloud_character_records()
+                )
+                if (
+                    title_match
+                    and len(title_records) == 1
+                    and not self._read_aloud_name_is_object(source, title_match.start())
+                ):
+                    return self._read_aloud_character_speaker(
+                        title_records[0], confidence="medium"
+                    )
+
+        candidates = []
+        for record in self._read_aloud_character_records():
+            aliases = {
+                record.get("name", ""),
+                *(alias for alias in record.get("aliases", ()) if alias not in ignored_aliases),
+            }
+            for name in aliases:
+                if not name:
+                    continue
+                for match in re.finditer(re.escape(name), source):
+                    if self._read_aloud_name_is_object(source, match.start()):
+                        continue
+                    if source.rstrip().endswith((f"{name}：", f"{name}:")):
+                        candidates.append((len(source), record, "high"))
+                        continue
+                    tail = source[match.end():]
+                    speech_match = speech_pattern.search(tail[:150])
+                    if speech_match and not re.search(
+                        r"[。！？!?；;“”]", tail[:speech_match.start()]
+                    ) and not re.search(
+                        r"[。！？!?；;“”]", tail[speech_match.end():]
+                    ):
+                        candidates.append((match.end() + speech_match.end(), record, "high"))
+                    elif (
+                        not require_speech
+                        and source.rstrip().endswith(("：", ":", "，", ","))
+                        and action_pattern.search(tail)
+                    ):
+                        action_match = action_pattern.search(tail)
+                        candidates.append((match.end() + action_match.end(), record, "medium"))
+                    elif not require_speech and action_pattern.search(tail[:100]):
+                        action_match = action_pattern.search(tail[:100])
+                        candidates.append((match.end() + action_match.end(), record, "medium"))
+
+        pronoun_pattern = re.compile(
+            r"(?P<pronoun>他|她)(?!的)(?:(?![。！？!?；;“”]).){0,45}?"
+            r"(?:说|问|答|喊|叫|道|嚷|应声|回应|开口|出声|扬声|提醒|劝|嘀咕|直劝|"
+            r"瞪着|盯着|看向|望向|冲着|指着|转身|抬手|一把甩开|伸手|收回手|摆出|继续|"
+            r"站起来|溜达到|伸长脖子|啧啧称奇|挑眉|刹住|叉腰|拍桌|拍巴掌|递给|摊开|冷哼|眼珠子一转|"
+            r"拎起|撇嘴|起身|抬起|压着嗓子|一拍巴掌|呛咳|扯着|扇风|一把夺过|夺过|"
+            r"咽口水|脸皮一紧|耳根|脸红|抬起头|猛地抬起|往前挪|张了张嘴|举手|喝断|"
+            r"瞧着|打量|端茶|拍着胸口|搓着手|七窍生烟|扯领口|喘气|喷出来|打哈欠|插了一嘴|"
+            r"伸出两根手指|敲了敲|一边拼命|眼泪汪汪|呛得直跺脚|拍着胸口|搓着手|慢条斯理|"
+            r"一甩袖子|眉头猛地拧紧|话头戛然而止|拖长了调子|走到桌前|停下|把话头|往上一抬|"
+            r"弯腰|美滋滋|放回|笑呵呵|站得笔直|腰杆挺直|回过神|抬眼看|听着|正听着|脸上挂|"
+            r"摇头晃脑|点头|笑呵呵地|啧啧了两声|"
+            r"傻乐|抬起来|打了个.{0,4}哈欠)"
+        )
+        for match in pronoun_pattern.finditer(source):
+            before = source[max(0, match.start() - 12):match.start()]
+            if re.search(r"(?:把|将|对|向|朝|冲|看着|瞪着|盯着|望着|瞧着|指着)\s*$", before):
+                continue
+            expected_gender = "female" if match.group("pronoun") == "她" else "male"
+            antecedents = []
+            for record in self._read_aloud_character_records():
+                if record.get("gender") != expected_gender:
+                    continue
+                for name in {
+                    record.get("name", ""),
+                    *(alias for alias in record.get("aliases", ()) if alias not in ignored_aliases),
+                }:
+                    if not name:
+                        continue
+                    for name_match in re.finditer(re.escape(name), source[:match.start()]):
+                        if not self._read_aloud_name_is_object(source, name_match.start()):
+                            antecedents.append((name_match.start(), record))
+            if antecedents:
+                record = max(antecedents, key=lambda item: item[0])[1]
+                candidates.append((match.end(), record, "medium"))
+            elif (
+                previous
+                and previous.get("speaker_type") == "character"
+                and previous.get("gender") == expected_gender
+                and not any(
+                    name and name in source
+                    and not self._read_aloud_name_is_object(source, source.find(name))
+                    for record in self._read_aloud_character_records()
+                    for name in (record.get("name", ""), *record.get("aliases", ()))
+                    if name not in ignored_aliases
+                )
+            ):
+                record = next(
+                    (item for item in self._read_aloud_character_records()
+                     if item.get("id") == previous.get("speaker_id")),
+                    None,
+                )
+                if record:
+                    candidates.append((match.end(), record, "medium"))
+
+        if candidates:
+            _event_end, record, confidence = max(candidates, key=lambda item: item[0])
+            return self._read_aloud_character_speaker(record, confidence=confidence)
+        return None
+
+    def _read_aloud_pronoun_speaker(self, source, span_start, pronoun_match):
+        pronoun = pronoun_match.group("pronoun")
+        expected_gender = "female" if pronoun == "她" else "male"
+        source = str(source or "")
+        previous_quote_end = max(
+            source.rfind(mark, 0, span_start)
+            for mark in ("”", "’", "」", "』", '"')
+        )
+        nearby_start = max(0, span_start - 360, previous_quote_end + 1)
+        nearby_parts = [part for part in source[nearby_start:span_start].split("\n\n") if part.strip()]
+        nearby = nearby_parts[-1] if nearby_parts else ""
+        nearby_records = [
+            record for record in self._read_aloud_character_records()
+            if record["gender"] == expected_gender and record["name"] in nearby
+        ]
+        record = self._read_aloud_context_character(nearby, nearby_records)
+        if record:
+            return self._read_aloud_character_speaker(record, confidence="medium")
+        return None
+
+    @staticmethod
+    def _read_aloud_context_character(text, records, require_speech=False):
+        source = str(text or "")
+        candidates = []
+        speech_pattern = re.compile(
+            r"(?:说|问|答|喊|叫|道|嚷|嘀咕|应道|应声|应着|回应|回道|交代|关切|"
+            r"吩咐|下令|扬声|开口|出声|发话|喝道|念叨|碎碎念|念念有词|啧啧|"
+            r"笑道|冷笑道|低声道|大声喊|压低声音|声音洪亮|挤出几个字|语气.{0,12}(?:严厉|肃穆|郑重)|"
+            r"念了起来|清了清嗓子|接着往下|吹嘘|嗓门|声音)"
+        )
+        action_pattern = re.compile(
+            r"(?:抬头|抬眼|抬手|转头|转身|冷笑|笑着|笑呵呵|笑眯眯|笑嘻嘻|咬牙|瞪|"
+            r"指着|指向|扬声|开口|接过|一把|猛地|板着脸|压低声音|低声|皱眉|啧啧|"
+            r"挺直|心虚|摇头晃脑|站起身|抬了抬|拍桌|拍在扶手|大步流星|双手抱胸|盯着|"
+            r"听得|急得|跺脚|张了张嘴|一怔|低头|看了看|下意识|往后仰|脸色|苦着一张小脸|"
+            r"咽口水|吸溜|扬起下巴|硬撑着|递给|自己则|悠哉悠哉|翘起二郎腿|脸上挂|"
+            r"倒是半点不生分|热心地顺手|已经手脚麻利|捧着|递到|笑得|端着|纹丝不动|"
+            r"嘴角|一脸|老脸|气得|直颤|涨得通红|一张老脸|瞪了|一边|抹眼泪|"
+            r"吸溜着鼻子|指向|硬撑着|扬起下巴|眼珠子一转|伸出三根手指头|晃了晃)"
+        )
+        for record in records:
+            for name in record.get("aliases", (record.get("name", ""),)):
+                name = str(name or "")
+                if name in {"小姐", "大小姐", "管家", "老管家", "大管家", "师父", "师傅", "老头子"}:
+                    continue
+                if not name:
+                    continue
+                for match in re.finditer(re.escape(name), source):
+                    if NovelWritingTab._read_aloud_name_is_object(source, match.start()):
+                        continue
+                    tail = source[match.end():]
+                    speech_match = speech_pattern.search(tail[:100])
+                    if speech_match:
+                        score = 100 - min(70, speech_match.start())
+                        if tail.rstrip().endswith(("：", ":")):
+                            score += 100
+                        candidates.append((score, match.start(), record))
+                        continue
+                    if require_speech:
+                        continue
+                    action_match = action_pattern.search(tail[:55])
+                    if action_match:
+                        score = 35 - min(25, action_match.start() // 2)
+                        candidates.append((score, match.start(), record))
+        if not candidates:
+            return None
+        return max(candidates, key=lambda item: (item[0], item[1]))[2]
+
+    def _read_aloud_dialogue_speaker(
+        self, source, span_start, span_end, previous=None, alternate=None,
+        previous_dialogue_text=None,
+    ):
         records = self._read_aloud_character_records()
         if not records:
             return self._read_aloud_passerby_speaker()
 
         quote_text = source[span_start + 1:span_end - 1].strip()
-        previous_quote_end = max(
-            source.rfind(mark, 0, span_start)
-            for mark in ("”", "’", "」", "』", '"')
+        if re.match(r"^哎[！!，,：:]?\s*(?:马上|这就|奴才这就)", quote_text):
+            return self._read_aloud_passerby_speaker()
+        previous_dialogue_spans = [
+            (left, right)
+            for kind, left, right in self._read_aloud_voice_spans(source)
+            if kind == "dialogue" and right <= span_start
+        ]
+        previous_quote_end = previous_dialogue_spans[-1][1] if previous_dialogue_spans else -1
+        prefix_source = (
+            source[max(0, span_start - 360):span_start]
+            if previous_quote_end < 0
+            else source[max(0, span_start - 360, previous_quote_end):span_start]
         )
-        same_paragraph = (
-            previous_quote_end >= 0
-            and "\n\n" not in source[previous_quote_end + 1:span_start]
-        )
-        prefix = source[max(0, span_start - 1000):span_start]
-        has_paragraph_break = prefix.endswith("\n\n")
-        prefix_trimmed = prefix.rstrip("\n")
-        prefix_clause = prefix_trimmed.rsplit("\n\n", 1)[-1] if prefix_trimmed else ""
-        if has_paragraph_break and not prefix_clause.rstrip().endswith(("：", ":")):
-            prefix_clause = ""
-        prefix_matches = []
-        for record in records:
-            for match in re.finditer(re.escape(record["name"]), prefix_clause):
-                prefix_matches.append((match.start(), record))
-        prefix_matches.sort(key=lambda item: item[0])
+        prefix_context = prefix_source
+        next_quote = self._read_aloud_next_quote_start(source, span_end)
+        suffix = source[span_end:min(next_quote, span_end + 220)].lstrip(" \t\r\n，,：:")
+        suffix_clause = re.split(r"[。！？!?；;\n]", suffix, maxsplit=1)[0]
 
-        if prefix_matches:
-            route_position = min(
-                (match.start() for match in re.finditer(
-                    r"(?:路人|群众|众人|队员|巡查队员|年轻队员|另一名队员|两名队员|几名队员)",
-                    prefix_clause,
-                )),
-                default=-1,
+        response_speakers = []
+        for record in records:
+            for name in self._read_aloud_record_names(record):
+                if not name:
+                    continue
+                for match in re.finditer(re.escape(name), suffix):
+                    if self._read_aloud_name_is_object(suffix, match.start()):
+                        continue
+                    tail = suffix[match.end():match.end() + 48]
+                    response_match = re.search(
+                        r"(?:应了一声|答应一声|连忙应道|应声|回了一声)", tail
+                    )
+                    if response_match and not re.search(
+                        r"[。！？!?；;“”]", tail[:response_match.start()]
+                    ):
+                        response_speakers.append((match.end() + response_match.end(), record))
+        if response_speakers:
+            _event_end, record = max(response_speakers, key=lambda item: item[0])
+            return self._read_aloud_character_speaker(record, confidence="high")
+
+        if re.match(r"^(?:哎|嗯|是|好|来了)[！!，,：:\s]*(?:马上|這就|这就|奴才这就|我这就)?", quote_text) and re.match(
+            r"^(?:仆役|下人|门卫|丫鬟|小厮|护卫)(?:[^。！？!?；;\n]{0,30})(?:答应|应声|应道|如蒙大赦|转身|小跑)",
+            suffix_clause,
+        ):
+            return self._read_aloud_passerby_speaker()
+
+        self_intro = re.search(
+            r"(?:我叫|我姓|我正是|我是|在下|本人名为|老朽|老夫)\s*([\u4e00-\u9fff]{2,4})",
+            quote_text,
+        )
+        if self_intro:
+            named = next(
+                (record for record in records if record["name"] == self_intro.group(1)),
+                None,
             )
-            attributed = []
-            for name_position, record in prefix_matches:
-                tail = prefix_clause[name_position + len(record["name"]):]
-                compact_tail = tail.rstrip()
-                score = 0
-                if compact_tail.endswith(("：", ":")):
-                    score += 100
-                speech_match = re.search(
-                    r"(?:说|问|答|喊|叫|道|嚷|嘀咕|应道|回应|回道|交代|吩咐|下令|招手|嗓门|声音|耳麦|频道|传来|念叨|安抚|拍着)",
+            if named:
+                return self._read_aloud_character_speaker(named)
+
+        for record in records:
+            name = str(record.get("name", "") or "")
+            if name and re.match(rf"^我\s*{re.escape(name)}(?=[，,。！!？?\s]|$)", quote_text):
+                return self._read_aloud_character_speaker(record)
+        if "本小姐" in quote_text[:48]:
+            title_records = self._read_aloud_vocative_records("小姐", records)
+            if len(title_records) == 1:
+                return self._read_aloud_character_speaker(title_records[0])
+        if quote_text.startswith("老朽"):
+            stewards = [
+                record for record in records
+                if record["gender"] == "male"
+                and self._read_aloud_role_matches_title(record, "管家")
+            ]
+            if len(stewards) == 1 and re.search(
+                r"(?:老管家|大管家|管家|总管)", f"{prefix_context} {quote_text}"
+            ):
+                return self._read_aloud_character_speaker(stewards[0])
+
+        prefix_speaker = self._read_aloud_context_speaker(prefix_context, previous)
+        suffix_speaker = (
+            None
+            if suffix_clause.rstrip().endswith(("：", ":"))
+            else self._read_aloud_context_speaker(suffix_clause)
+        )
+        previous_record = next(
+            (
+                record for record in records
+                if previous and record.get("id") == previous.get("speaker_id")
+            ),
+            None,
+        )
+        leading_vocative = self._read_aloud_leading_vocative(quote_text, records)
+        vocative_target_record = leading_vocative[1] if leading_vocative else None
+        if (
+            vocative_target_record
+            and suffix_speaker
+            and suffix_speaker.get("speaker_type") == "character"
+            and suffix_speaker.get("speaker_id") != vocative_target_record.get("id")
+        ):
+            return suffix_speaker
+        previous_names = (
+            {previous_record.get("name", ""), *previous_record.get("aliases", ())}
+            if previous_record else set()
+        )
+        if previous_record:
+            previous_names.add(previous_record.get("name", ""))
+        addresses_previous = any(
+            name and re.match(rf"^{re.escape(name)}(?=[，,、：:！!？?\s]|$)", quote_text)
+            for name in previous_names
+        )
+        if (
+            addresses_previous
+            and previous
+            and suffix_speaker
+            and suffix_speaker.get("speaker_type") == "character"
+            and suffix_speaker.get("speaker_id") != previous.get("speaker_id")
+        ):
+            return suffix_speaker
+        if (
+            previous
+            and previous.get("speaker_type") == "character"
+            and leading_vocative
+            and leading_vocative[0] in {"小姐", "大小姐"}
+            and suffix_speaker
+            and suffix_speaker.get("speaker_type") == "character"
+            and suffix_speaker.get("speaker_id") != previous.get("speaker_id")
+            and suffix_speaker.get("confidence") == "high"
+            and not suffix_clause.rstrip().endswith(("：", ":"))
+        ):
+            previous_record = next(
+                (record for record in records if record.get("id") == previous.get("speaker_id")),
+                None,
+            )
+            if previous_record and self._read_aloud_role_matches_title(previous_record, "小姐"):
+                return suffix_speaker
+        if (
+            suffix_speaker
+            and suffix_speaker.get("confidence") == "high"
+            and not suffix_clause.rstrip().endswith(("：", ":"))
+            and re.search(r"(?:嗓音|声音|声线|斥了一句|骂了一句|喝了一句)", suffix_clause)
+            and (not prefix_speaker or prefix_speaker.get("confidence") != "high")
+        ):
+            return suffix_speaker
+        if prefix_speaker:
+            return prefix_speaker
+
+        vocative_target = leading_vocative[1] if leading_vocative else None
+        if vocative_target and previous and previous.get("speaker_type") == "character":
+            if vocative_target.get("id") == previous.get("speaker_id"):
+                if alternate and alternate.get("speaker_type") == "character":
+                    return dict(alternate, confidence="medium")
+            else:
+                return dict(previous, confidence="medium")
+        if re.search(r"(?:老管家|大管家|管家|总管)", prefix_context) and re.search(
+            r"(?:老祖宗|老朽|规矩)", quote_text[:80]
+        ):
+            stewards = [
+                record for record in records
+                if self._read_aloud_role_matches_title(record, "管家")
+            ]
+            if len(stewards) == 1:
+                return self._read_aloud_character_speaker(stewards[0], confidence="medium")
+
+        if suffix_speaker:
+            return suffix_speaker
+        suffix_gender = self._read_aloud_explicit_voice_gender(suffix_clause)
+        if suffix_gender in {"female", "male"}:
+            return self._read_aloud_gendered_passerby_speaker(suffix_gender)
+        if not prefix_context.strip():
+            first_context_candidates = []
+            for record in records:
+                name = record.get("name", "")
+                for match in re.finditer(re.escape(name), suffix):
+                    if not name or self._read_aloud_name_is_object(suffix, match.start()):
+                        continue
+                    tail = suffix[match.end():match.end() + 80]
+                    if re.search(
+                        r"(?:猛地|一把|连忙|笑|冷笑|吓得|脸|神色|抬|转|站|坐|低|咬|皱|"
+                        r"气得|嗓音|声音|清了清嗓子|打了个.{0,4}哈欠|听着|脸上挂|抬起来|"
+                        r"单手|另一只|仰头|嘴里)",
+                        tail,
+                    ):
+                        first_context_candidates.append((match.start(), record))
+            if first_context_candidates:
+                record = min(first_context_candidates, key=lambda item: item[0])[1]
+                return self._read_aloud_character_speaker(record, confidence="medium")
+        for record in records:
+            aliases = {record.get("name", ""), *record.get("aliases", ())}
+            for name in aliases:
+                if not name or not suffix.startswith(name):
+                    continue
+                tail = suffix[len(name):]
+                speech_match = re.match(
+                    r"[^。！？!?；;“”\n]{0,24}?"
+                    r"(?:说|问|答|喊|叫|道|嚷|嘀咕|应道|回应|回道|解释|补充|提醒)",
                     tail,
                 )
                 if speech_match:
-                    score += 60
-                    score -= min(25, speech_match.start() // 5)
-                before_name = prefix_clause[max(0, name_position - 16):name_position]
-                if re.search(r"(?:对|向|朝|给|把|拽|拉|扶|推|看|问|拍|拍着|看着|护着|带着|扶着|拽着|拉着|抱着|推着|和|与|及|、)\s*$", before_name):
-                    score -= 80
-                if score > 0:
-                    attributed.append((score, name_position, record))
-            if attributed:
-                _score, name_position, record = max(
-                    attributed, key=lambda item: (item[0], item[1])
+                    return self._read_aloud_character_speaker(record, confidence="high")
+
+        previous_dialogue = str(previous_dialogue_text or "")
+        if previous_dialogue_text is None and previous_dialogue_spans:
+            previous_quote_start, previous_quote_end = previous_dialogue_spans[-1]
+            previous_dialogue = source[previous_quote_start + 1:previous_quote_end - 1].strip()
+        previous_addressee = None
+        for record in records:
+            for name in self._read_aloud_record_names(record):
+                if not name:
+                    continue
+                starts_as_vocative = re.match(
+                    rf"^{re.escape(name)}(?=[，,、：:！!？?\s您你]|$)",
+                    previous_dialogue,
                 )
-                if route_position < 0 or name_position < route_position:
-                    return self._read_aloud_character_speaker(record)
-                return self._read_aloud_passerby_speaker()
-            if route_position >= 0:
-                return self._read_aloud_passerby_speaker()
-        elif self._read_aloud_context_has_passerby_marker(prefix_clause):
+                is_called_out = name in previous_dialogue[:100] and re.search(
+                    rf"{re.escape(name)}[^。！？!?；;]{{0,8}}(?:快|帮|給|给我|来|过来|拿|别)",
+                    previous_dialogue,
+                )
+                if starts_as_vocative or is_called_out:
+                    if previous_addressee is None or len(name) > len(previous_addressee[0]):
+                        previous_addressee = (name, record)
+        if previous_dialogue and previous_addressee is None:
+            previous_addressee = self._read_aloud_leading_vocative(previous_dialogue, records)
+        reply = re.match(
+            r"^(?:慌什么|你(?:[、，,]?你|这|别|少|想|怎么|又|还)|我(?:哪|这|才|不是|也|躲)|"
+            r"什么|谁|哪能|哪有|闭嘴|住手|胡说|哼|哦|嗯|行|好|可不是|那依|先|"
+            r"意思|对|没错|不敢|这倒是|这不是|但是|可是|对了|打住|荒唐|快点|慢着|"
+            r"别急|还愣着|怎么|哎|哎呀|哈|啊|咳|配合|这么|那可|明白|硬来|本小姐)",
+            quote_text,
+        )
+        if previous_addressee and reply and (
+            not prefix_context.strip()
+            or re.search(r"(?:唬得|吓得|惊得|愣住|一愣|一怔|猛地一顿)", prefix_context[-120:])
+        ):
+            return self._read_aloud_character_speaker(previous_addressee[1], confidence="medium")
+
+        explicit_gender = self._read_aloud_explicit_voice_gender(prefix_context)
+        if explicit_gender in {"female", "male"}:
+            return self._read_aloud_gendered_passerby_speaker(explicit_gender)
+        if any(
+            re.search(r"(?:小姑娘|姑娘|女孩|少女|女孩子)", context[-320:])
+            for context in (prefix_context,)
+        ):
+            return self._read_aloud_gendered_passerby_speaker("female")
+        if any(
+            re.search(r"(?:老者|老汉|老先生|男人|男子|男孩|小伙|老头子)", context[-320:])
+            for context in (prefix_context,)
+        ):
+            return self._read_aloud_gendered_passerby_speaker("male")
+
+        if self._read_aloud_context_has_passerby_marker(prefix_context):
             return self._read_aloud_passerby_speaker()
 
-        pronoun_match = re.search(
-            r"(?:他|她)(?:就|又|便|却|还|才|直接|顺手|抬手|收回|低声|放缓|站在|看着|说道|问道|道|撑着|故意|赶紧|连连|抬头|转身|走近|一把)",
-            prefix_clause,
-        )
-        if pronoun_match:
-            pronoun = pronoun_match.group(0)[0]
-            if not self._read_aloud_context_has_passerby_marker(
-                prefix_clause[pronoun_match.end():]
-            ):
-                nearby = source[max(0, span_start - 600):span_start]
-                nearby_records = [
-                    record for record in records
-                    if record["gender"] == ("female" if pronoun == "她" else "male")
-                    and record["name"] in nearby
-                ]
-                record = self._read_aloud_nearest_character(nearby, nearby_records)
-                if record:
-                    return self._read_aloud_character_speaker(record)
-
-        if same_paragraph and previous and previous.get("speaker_type") == "character":
-            inherited = dict(previous)
-            inherited["confidence"] = "medium"
-            return inherited
-
-        next_quote = self._read_aloud_next_quote_start(source, span_end)
-        suffix_end = min(len(source), max(span_end + 220, next_quote))
-        suffix = source[span_end:suffix_end]
-        if next_quote > span_end:
-            suffix = suffix[: next_quote - span_end]
-        suffix_matches = []
-        for record in records:
-            for match in re.finditer(re.escape(record["name"]), suffix):
-                suffix_matches.append((match.start(), record))
-        suffix_matches.sort(key=lambda item: item[0])
-        if suffix_matches:
-            first_name_position, first_record = suffix_matches[0]
-            target_marker = re.search(
-                rf"(?:{re.escape(first_record['name'])}|{re.escape(first_record['name'][0])}(?:队长|大爷|老|师父|先生|女士))",
+        if previous and previous.get("speaker_type") == "character":
+            if re.match(r"^哎[！!，,：:]?\s*(?:马上|这就|奴才这就)", quote_text):
+                return self._read_aloud_passerby_speaker()
+            continuation = re.match(
+                r"^(?:还有|而且|再说|再说了|再者|另外|您想想|您瞧瞧|您看|"
+                r"不过|所以|要不说|这门婚事|那我就|放心|说起来|俗话说得好|"
+                r"行行行|其三|收了|那是|哪能|这倒是|明白)",
                 quote_text,
             )
-            if target_marker:
-                suffix_matches = suffix_matches[1:]
-                if not suffix_matches:
-                    first_name_position = -1
-                else:
-                    first_name_position, first_record = suffix_matches[0]
-            route_position = min(
-                (match.start() for match in re.finditer(
-                    r"(?:路人|群众|众人|队员|巡查队员|年轻队员|另一名队员|两名队员|几名队员|齐声|喊话的是)",
-                    suffix,
-                )),
-                default=-1,
-            )
-            attribution = suffix[first_name_position:] if first_name_position >= 0 else ""
-            if first_name_position < 0:
-                pass
-            elif route_position >= 0 and route_position < first_name_position:
-                return self._read_aloud_passerby_speaker()
-            elif (
-                first_name_position <= 42
-                or self._read_aloud_context_has_speech_marker(attribution[:80])
+            if continuation and not prefix_context.strip():
+                return dict(previous, confidence="medium")
+            if (
+                continuation
+                and not self._read_aloud_context_speaker(prefix_context, previous)
+                and not any(
+                    record.get("id") != previous.get("speaker_id")
+                    and any(
+                        name and name in prefix_context
+                        and not self._read_aloud_name_is_object(
+                            prefix_context, prefix_context.find(name)
+                        )
+                        for name in (record.get("name", ""), *record.get("aliases", ()))
+                    )
+                    for record in records
+                )
             ):
-                return self._read_aloud_character_speaker(first_record)
+                return dict(previous, confidence="medium")
 
-        if self._read_aloud_context_has_passerby_marker(prefix + suffix) or re.search(
-            r"(?:跑啊|救命|快来人|防线破了|着火了)", quote_text
-        ):
+            addressee = None
+            for record in records:
+                aliases = self._read_aloud_record_names(record)
+                for name in aliases:
+                    if not name or name in {"管家", "老管家", "大管家", "总管", "师父", "师傅"}:
+                        continue
+                    match = re.search(re.escape(name), quote_text[:24])
+                    if match and (addressee is None or len(name) > len(addressee[0])):
+                        addressee = (name, record)
+            if addressee is None:
+                addressee = self._read_aloud_leading_vocative(quote_text, records)
+            if (
+                addressee
+                and addressee[1].get("id") == previous.get("speaker_id")
+            ):
+                if alternate and alternate.get("speaker_type") == "character":
+                    return dict(alternate, confidence="medium")
+                return dict(previous, confidence="medium")
+
+            quick_reply = re.match(
+                r"^(?:看什么看|你(?:这|别|少|想|怎么|又|还)|我(?:哪|这|才|不是|也|躲)|"
+                r"什么|谁|哪能|哪有|闭嘴|住手|胡说|哼|哦|嗯|行|好|可不是|那依|意思|"
+                r"对|没错|不敢|这倒是|这不是|但是|可是|对了|打住|荒唐|快点|慢着|别急|"
+                r"还愣着|怎么|哈|啊|咳|配合|这么|这哪叫|先|俗话|那我|放心|那可|明白|硬来)",
+                quote_text,
+            )
+            if quick_reply and not prefix_context.strip() and alternate:
+                return dict(alternate, confidence="medium")
+            if quick_reply and not prefix_context.strip() and not alternate:
+                return dict(previous, confidence="medium")
+
+        if re.search(r"(?:跑啊|救命|快来人|防线破了|着火了)", quote_text):
             return self._read_aloud_passerby_speaker()
         return self._read_aloud_passerby_speaker()
 
@@ -7369,30 +7958,53 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
         if voice_type != "dialogue":
             return self._current_read_aloud_voice()
         speaker = speaker if isinstance(speaker, dict) else {}
-        if speaker.get("speaker_type") == "passerby":
-            return self._read_aloud_passerby_voice_from_config()
         if speaker.get("gender") == "female":
             return self._read_aloud_female_voice_from_config()
+        if speaker.get("gender") == "male":
+            return self._current_read_aloud_dialogue_voice()
+        if (
+            speaker.get("speaker_type") == "passerby"
+            or speaker.get("gender") not in {"male", "female"}
+        ):
+            return self._read_aloud_passerby_voice_from_config()
         return self._current_read_aloud_dialogue_voice()
 
     def _split_read_aloud_segments(self, text, target_chars=850, max_chars=1200):
         source = str(text or "")
         segments = []
         previous_speaker = None
+        alternate_speaker = None
+        previous_dialogue_text = None
         for voice_type, span_start, span_end in self._read_aloud_voice_spans(source):
             span_text = source[span_start:span_end]
             span_segments = self._split_read_aloud_text_segments(
                 span_text, target_chars=target_chars, max_chars=max_chars
             )
             speaker = (
-                self._read_aloud_dialogue_speaker(source, span_start, span_end, previous_speaker)
+                self._read_aloud_dialogue_speaker(
+                    source,
+                    span_start,
+                    span_end,
+                    previous_speaker,
+                    alternate_speaker,
+                    previous_dialogue_text,
+                )
                 if voice_type == "dialogue"
                 else None
             )
             if speaker and speaker.get("speaker_type") == "character":
+                if (
+                    previous_speaker
+                    and previous_speaker.get("speaker_type") == "character"
+                    and previous_speaker.get("speaker_id") != speaker.get("speaker_id")
+                ):
+                    alternate_speaker = previous_speaker
                 previous_speaker = speaker
             elif speaker:
                 previous_speaker = None
+            if voice_type == "dialogue":
+                quote_text = source[span_start + 1:span_end].rstrip("，。！？；：、…,.!?;:")
+                previous_dialogue_text = quote_text[:-1] if quote_text.endswith(("”", "’", "」", "』", '"')) else quote_text
             tts_voice = self._read_aloud_voice_for_segment(voice_type, speaker)
             for segment in span_segments:
                 segment["start"] += span_start
@@ -7491,10 +8103,17 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
         quoted_text = source[quote_start + 1:quote_close].rstrip()
         while quoted_text and quoted_text[-1] in "”’」』\"":
             quoted_text = quoted_text[:-1].rstrip()
+        if re.fullmatch(r"(?:砰|啪|咚|笃|哐当|轰|咔|嚓|扑通|咯噔)(?:[、，,。！？!?…—\-]*\s*(?:砰|啪|咚|笃|哐当|轰|咔|嚓|扑通|咯噔))*[。！？!?…—\-]*", quoted_text):
+            return False
+        prefix = source[:quote_start]
+        if prefix.rstrip().endswith(("：", ":")) and re.search(
+            r"(?:纸上|纸条|牌子|屏幕|大字|字迹|写着|写就|写满|显示着)[^：:\n]{0,80}[：:]\s*$",
+            prefix[-120:],
+        ):
+            return False
         if quoted_text and quoted_text[-1] in "。！？!?…．.—–":
             return True
 
-        prefix = source[:quote_start]
         if prefix.rstrip().endswith(("：", ":")):
             return True
 
@@ -7718,6 +8337,15 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
         message = str(message or "").strip()
         if message and "重试" in message:
             self.set_status_tip(f"第 {index + 1}/{len(self.read_aloud_segments)} 段：{message}")
+        elif (
+            getattr(self, "read_aloud_playback_active", False)
+            and self.read_aloud_player is not None
+            and index != self.read_aloud_segment_index
+        ):
+            self.set_status_tip(
+                f"正在朗读第 {self.read_aloud_segment_index + 1}/{len(self.read_aloud_segments)} 段；"
+                f"后台正在生成第 {index + 1} 段语音..."
+            )
         else:
             self.set_status_tip(
                 f"正在生成第 {index + 1}/{len(self.read_aloud_segments)} 段语音..."
@@ -7747,6 +8375,13 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
         start_position = int(segment.pop("start_position", 0) or 0)
         if autoplay and index == self.read_aloud_segment_index:
             self._play_read_aloud_segment(index, start_position)
+        elif getattr(self, "read_aloud_playback_active", False):
+            current_index = getattr(self, "read_aloud_segment_index", 0)
+            if self.read_aloud_player is not None:
+                status = f"正在朗读第 {current_index + 1}/{len(self.read_aloud_segments)} 段"
+            else:
+                status = f"当前等待第 {current_index + 1}/{len(self.read_aloud_segments)} 段"
+            self.set_status_tip(f"{status}；第 {index + 1} 段语音已准备好。")
         else:
             self.set_status_tip(f"第 {index + 1}/{len(self.read_aloud_segments)} 段语音已准备好。")
 
@@ -7884,11 +8519,7 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
             self.read_aloud_segment_index = index
             self._ensure_read_aloud_segment(index, autoplay=True, start_position=start_position)
             return
-        if self.read_aloud_player is not None:
-            try:
-                self.read_aloud_player.stop()
-            except Exception:
-                pass
+        self._release_read_aloud_player()
         audio_output = QAudioOutput(self)
         audio_output.setVolume(1.0)
         player = QMediaPlayer(self)
@@ -7906,6 +8537,11 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
         self.read_aloud_file = path
         self.read_aloud_segment_index = index
         self.read_aloud_elapsed_seconds = max(0, int(start_position or 0)) // 1000
+        if getattr(self, "read_aloud_stall_segment_index", -1) != index:
+            self.read_aloud_stall_segment_index = index
+            self.read_aloud_stall_recoveries = 0
+        self.read_aloud_last_position = max(0, int(start_position or 0))
+        self.read_aloud_last_progress_at = time.monotonic()
         self.read_aloud_timer.start()
         self._scroll_read_aloud_to_segment(index, start_position)
         player.play()
@@ -7915,6 +8551,115 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
         else:
             self.set_status_tip(f"正在朗读第 {index + 1}/{len(self.read_aloud_segments)} 段。")
         self._prefetch_next_read_aloud_segment()
+
+    def _release_read_aloud_player(self):
+        player = getattr(self, "read_aloud_player", None)
+        audio_output = getattr(self, "read_aloud_audio_output", None)
+        self.read_aloud_player = None
+        self.read_aloud_audio_output = None
+        if player is not None:
+            for signal, slot in (
+                (player.mediaStatusChanged, self._on_read_aloud_media_status_changed),
+                (player.errorOccurred, self._on_read_aloud_player_error),
+            ):
+                try:
+                    signal.disconnect(slot)
+                except (RuntimeError, TypeError):
+                    pass
+            try:
+                player.stop()
+                player.setSource(QUrl())
+                player.setAudioOutput(None)
+            except (RuntimeError, TypeError):
+                pass
+            try:
+                player.deleteLater()
+            except RuntimeError:
+                pass
+        if audio_output is not None:
+            try:
+                audio_output.deleteLater()
+            except RuntimeError:
+                pass
+
+    def _check_read_aloud_playback_stall(self, position):
+        player = getattr(self, "read_aloud_player", None)
+        if player is None or not getattr(self, "read_aloud_playback_active", False):
+            return
+        now = time.monotonic()
+        position = max(0, int(position or 0))
+        previous_position = max(0, int(getattr(self, "read_aloud_last_position", 0) or 0))
+        if position != previous_position:
+            self.read_aloud_last_position = position
+            self.read_aloud_last_progress_at = now
+        try:
+            playback_state = player.playbackState()
+            media_status = player.mediaStatus()
+        except RuntimeError:
+            return
+        if media_status in (QMediaPlayer.EndOfMedia, QMediaPlayer.InvalidMedia, QMediaPlayer.NoMedia):
+            return
+        try:
+            is_playing = playback_state == QMediaPlayer.PlayingState
+            is_waiting = playback_state in (
+                QMediaPlayer.PausedState,
+                QMediaPlayer.StoppedState,
+            ) and media_status in (
+                QMediaPlayer.LoadingMedia,
+                QMediaPlayer.LoadedMedia,
+                QMediaPlayer.BufferingMedia,
+                QMediaPlayer.BufferedMedia,
+                QMediaPlayer.StalledMedia,
+            )
+        except AttributeError:
+            return
+        if not (is_playing or is_waiting):
+            return
+        stalled_seconds = now - float(getattr(self, "read_aloud_last_progress_at", now) or now)
+        if stalled_seconds < self._READ_ALOUD_STALL_TIMEOUT_SECONDS:
+            return
+
+        index = int(getattr(self, "read_aloud_segment_index", 0) or 0)
+        if not 0 <= index < len(self.read_aloud_segments):
+            return
+        segment = self.read_aloud_segments[index]
+        recoveries = (
+            int(getattr(self, "read_aloud_stall_recoveries", 0) or 0)
+            if getattr(self, "read_aloud_stall_segment_index", -1) == index
+            else 0
+        )
+        if recoveries < self._READ_ALOUD_MAX_STALL_RECOVERIES:
+            self.read_aloud_stall_segment_index = index
+            self.read_aloud_stall_recoveries = recoveries + 1
+            self.read_aloud_resume_position = position
+            self.read_aloud_last_progress_at = now
+            self.set_status_tip(
+                f"第 {index + 1}/{len(self.read_aloud_segments)} 段播放停滞，正在释放播放器并自动恢复..."
+            )
+            QTimer.singleShot(
+                0,
+                lambda: self._restart_stalled_read_aloud_segment(index, position),
+            )
+            return
+
+        segment["playback_stalled"] = True
+        self.read_aloud_resume_position = position
+        self.stop_read_aloud(silent=True, keep_resume=True)
+        self.read_aloud_segment_index = index
+        self.read_aloud_resume_position = position
+        self.set_status_tip(
+            f"第 {index + 1}/{len(self.read_aloud_segments)} 段连续无播放进度，朗读已暂停；"
+            "点击“朗读”可从此处继续。"
+        )
+
+    def _restart_stalled_read_aloud_segment(self, index, position):
+        if (
+            not getattr(self, "read_aloud_playback_active", False)
+            or index != getattr(self, "read_aloud_segment_index", -1)
+            or not 0 <= index < len(self.read_aloud_segments)
+        ):
+            return
+        self._play_read_aloud_segment(index, position)
 
     def _prefetch_next_read_aloud_segment(self):
         self._schedule_read_aloud_prefetch()
@@ -7949,10 +8694,7 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
     def _finish_read_aloud(self, message):
         self.read_aloud_playback_active = False
         self._retire_read_aloud_worker()
-        if self.read_aloud_player is not None:
-            self.read_aloud_player.stop()
-        self.read_aloud_player = None
-        self.read_aloud_audio_output = None
+        self._release_read_aloud_player()
         self.read_aloud_resume_position = 0
         self.read_aloud_segment_index = 0
         self.read_aloud_timer.stop()
@@ -8109,6 +8851,7 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
             return
         segment = self.read_aloud_segments[index]
         position = max(0, int(self.read_aloud_player.position())) if self.read_aloud_player is not None else 0
+        self._check_read_aloud_playback_stall(position)
         active_range = self._read_aloud_range_for_position(segment, position)
         if active_range is not None:
             self._set_read_aloud_highlight(active_range, center=True)
@@ -10896,7 +11639,6 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
                 project,
                 max(0, int(reference_start_index or 1) - 1)
                 if reference_start_index is not None else None,
-                limit=3600,
                 include_guidance=False,
                 preserve_full_fields=True,
             ),
@@ -19947,9 +20689,6 @@ class NovelWritingTab(SimpleModelBarMixin, QWidget):
             record["name"] = str(item.get("name", "") or "").strip() or record["name"]
             record["age"] = str(
                 item.get("age", "")
-                or item.get("apparent_age", "")
-                or item.get("public_age", "")
-                or item.get("外显年龄", "")
                 or item.get("年龄", "")
             ).strip()
             record["gender"] = str(
